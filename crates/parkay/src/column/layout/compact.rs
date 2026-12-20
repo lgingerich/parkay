@@ -223,35 +223,29 @@ fn compact_fixed_1_simd<S: fearless_simd::Simd>(
             continue;
         }
         let data = u8x16::from_slice(simd, src_16);
+        let out = &mut dst[dst_pos..dst_pos + 28];
 
         let n0 = usize::from(byte0 & 0x0F);
-        if n0 != 0 {
-            let idx = u8x16::from_slice(simd, &COMPACT1_SHUFFLE[n0]);
-            data.swizzle_dyn(idx)
-                .store_slice(&mut dst[dst_pos..dst_pos + 16]);
-            dst_pos += n0.count_ones() as usize;
-        }
+        let idx0 = u8x16::from_slice(simd, &COMPACT1_SHUFFLE[n0]);
+        data.swizzle_dyn(idx0).store_slice(&mut out[..16]);
+        let mut off = n0.count_ones() as usize;
+
         let n1 = usize::from(byte0 >> 4);
-        if n1 != 0 {
-            let idx = u8x16::from_slice(simd, &COMPACT1_SHUFFLE[n1]) + step4;
-            data.swizzle_dyn(idx)
-                .store_slice(&mut dst[dst_pos..dst_pos + 16]);
-            dst_pos += n1.count_ones() as usize;
-        }
+        let idx1 = u8x16::from_slice(simd, &COMPACT1_SHUFFLE[n1]) + step4;
+        data.swizzle_dyn(idx1).store_slice(&mut out[off..off + 16]);
+        off += n1.count_ones() as usize;
+
         let n2 = usize::from(byte1 & 0x0F);
-        if n2 != 0 {
-            let idx = u8x16::from_slice(simd, &COMPACT1_SHUFFLE[n2]) + step8;
-            data.swizzle_dyn(idx)
-                .store_slice(&mut dst[dst_pos..dst_pos + 16]);
-            dst_pos += n2.count_ones() as usize;
-        }
+        let idx2 = u8x16::from_slice(simd, &COMPACT1_SHUFFLE[n2]) + step8;
+        data.swizzle_dyn(idx2).store_slice(&mut out[off..off + 16]);
+        off += n2.count_ones() as usize;
+
         let n3 = usize::from(byte1 >> 4);
-        if n3 != 0 {
-            let idx = u8x16::from_slice(simd, &COMPACT1_SHUFFLE[n3]) + step12;
-            data.swizzle_dyn(idx)
-                .store_slice(&mut dst[dst_pos..dst_pos + 16]);
-            dst_pos += n3.count_ones() as usize;
-        }
+        let idx3 = u8x16::from_slice(simd, &COMPACT1_SHUFFLE[n3]) + step12;
+        data.swizzle_dyn(idx3).store_slice(&mut out[off..off + 16]);
+        off += n3.count_ones() as usize;
+
+        dst_pos += off;
     }
 
     (processed_bytes, dst_pos)
@@ -288,20 +282,18 @@ fn compact_fixed_2_simd<S: fearless_simd::Simd>(
             continue;
         }
         let data = u8x16::from_slice(simd, src_16);
+        let out = &mut dst[dst_pos..dst_pos + 24];
+
         let low_nibble = usize::from(byte & 0x0F);
-        if low_nibble != 0 {
-            let idx = u8x16::from_slice(simd, &COMPACT2_LOW_SHUFFLE[low_nibble]);
-            data.swizzle_dyn(idx)
-                .store_slice(&mut dst[dst_pos..dst_pos + 16]);
-            dst_pos += (low_nibble.count_ones() as usize) * 2;
-        }
+        let idx_low = u8x16::from_slice(simd, &COMPACT2_LOW_SHUFFLE[low_nibble]);
+        data.swizzle_dyn(idx_low).store_slice(&mut out[..16]);
+        let low_bytes = (low_nibble.count_ones() as usize) * 2;
+
         let high_nibble = usize::from(byte >> 4);
-        if high_nibble != 0 {
-            let idx = u8x16::from_slice(simd, &COMPACT2_HIGH_SHUFFLE[high_nibble]);
-            data.swizzle_dyn(idx)
-                .store_slice(&mut dst[dst_pos..dst_pos + 16]);
-            dst_pos += (high_nibble.count_ones() as usize) * 2;
-        }
+        let idx_high = u8x16::from_slice(simd, &COMPACT2_HIGH_SHUFFLE[high_nibble]);
+        data.swizzle_dyn(idx_high)
+            .store_slice(&mut out[low_bytes..low_bytes + 16]);
+        dst_pos += low_bytes + (high_nibble.count_ones() as usize) * 2;
     }
 
     (processed, dst_pos)
@@ -337,22 +329,21 @@ fn compact_fixed_4_simd<S: fearless_simd::Simd>(
             dst_pos += 32;
             continue;
         }
+        let out = &mut dst[dst_pos..dst_pos + 32];
+
         let low_nibble = usize::from(byte & 0x0F);
-        if low_nibble != 0 {
-            let data = u8x16::from_slice(simd, &src_32[..16]);
-            let idx = u8x16::from_slice(simd, &COMPACT4_SHUFFLE[low_nibble]);
-            data.swizzle_dyn(idx)
-                .store_slice(&mut dst[dst_pos..dst_pos + 16]);
-            dst_pos += (low_nibble.count_ones() as usize) * 4;
-        }
+        let data_low = u8x16::from_slice(simd, &src_32[..16]);
+        let idx_low = u8x16::from_slice(simd, &COMPACT4_SHUFFLE[low_nibble]);
+        data_low.swizzle_dyn(idx_low).store_slice(&mut out[..16]);
+        let low_bytes = (low_nibble.count_ones() as usize) * 4;
+
         let high_nibble = usize::from(byte >> 4);
-        if high_nibble != 0 {
-            let data = u8x16::from_slice(simd, &src_32[16..32]);
-            let idx = u8x16::from_slice(simd, &COMPACT4_SHUFFLE[high_nibble]);
-            data.swizzle_dyn(idx)
-                .store_slice(&mut dst[dst_pos..dst_pos + 16]);
-            dst_pos += (high_nibble.count_ones() as usize) * 4;
-        }
+        let data_high = u8x16::from_slice(simd, &src_32[16..32]);
+        let idx_high = u8x16::from_slice(simd, &COMPACT4_SHUFFLE[high_nibble]);
+        data_high
+            .swizzle_dyn(idx_high)
+            .store_slice(&mut out[low_bytes..low_bytes + 16]);
+        dst_pos += low_bytes + (high_nibble.count_ones() as usize) * 4;
     }
 
     (processed, dst_pos)
@@ -388,19 +379,60 @@ fn compact_fixed_8_simd<S: fearless_simd::Simd>(
             dst_pos += 64;
             continue;
         }
+        let out = &mut dst[dst_pos..dst_pos + 64];
+        let mut off = 0_usize;
         let mut shift = 0_u32;
         let mut src_off = 0_usize;
-        // Bounded: 4 two-row pairs per mask byte.
+        // Bounded: 4 two-row pairs per mask byte; `off <= 48`, so `off + 16 <= 64`.
         while src_off < 64 {
             let pair = usize::from((byte >> shift) & 0x03);
             let data = u8x16::from_slice(simd, &src_64[src_off..src_off + 16]);
             let idx = u8x16::from_slice(simd, &COMPACT8_SHUFFLE[pair]);
-            data.swizzle_dyn(idx)
-                .store_slice(&mut dst[dst_pos..dst_pos + 16]);
-            dst_pos += ((pair & 1) + (pair >> 1)) * 8;
+            data.swizzle_dyn(idx).store_slice(&mut out[off..off + 16]);
+            off += ((pair & 1) + (pair >> 1)) * 8;
             shift += 2;
             src_off += 16;
         }
+        dst_pos += off;
+    }
+
+    (processed, dst_pos)
+}
+
+/// Compacts byte-aligned 16-byte rows branchlessly, writing each 16-byte row
+/// unconditionally into `dst` and advancing `dst_pos` by `0` or `16` per mask bit.
+#[inline]
+fn compact_fixed_16_branchless(src: &[u8], mask_bytes: &[u8], dst: &mut [u8]) -> (usize, usize) {
+    let (src_chunks, _) = src.as_chunks::<128>();
+    debug_assert!(mask_bytes.len() <= src_chunks.len());
+
+    let mut processed = 0_usize;
+    let mut dst_pos = 0_usize;
+
+    // Bounded: each iteration consumes one mask byte (8 rows = 128 source bytes) while at least
+    // 128 destination bytes remain so all eight unconditional 16-byte stores stay in bounds.
+    for (&byte, src_128) in mask_bytes.iter().zip(src_chunks) {
+        if dst.len() - dst_pos < 128 {
+            break;
+        }
+        processed += 1;
+        if byte == 0 {
+            continue;
+        }
+        if byte == 0xFF {
+            dst[dst_pos..dst_pos + 128].copy_from_slice(src_128);
+            dst_pos += 128;
+            continue;
+        }
+        let out = &mut dst[dst_pos..dst_pos + 128];
+        let (rows, _) = src_128.as_chunks::<16>();
+        let mut off = 0_usize;
+        // Bounded: 8 rows per mask byte; `off <= bit * 16 <= 112`, so `off + 16 <= 128`.
+        for (bit, row) in rows.iter().enumerate() {
+            out[off..off + 16].copy_from_slice(row);
+            off += usize::from((byte >> bit) & 1) * 16;
+        }
+        dst_pos += off;
     }
 
     (processed, dst_pos)
@@ -432,42 +464,71 @@ fn compact_fixed<const WIDTH: usize>(
     let mut written = 0_usize;
     let mut pos = 0_usize;
 
-    // Fast path when `mask_start` is byte-aligned: portable SIMD byte-shuffle for 1/2/4/8-byte
-    // rows when hardware shuffle is available, then stream 64-bit mask words for remaining words.
-    if mask_start.is_multiple_of(8) {
-        let min_rows = if WIDTH == 1 { 16 } else { 8 };
-        if matches!(WIDTH, 1 | 2 | 4 | 8) && count >= min_rows {
-            let level = fearless_simd::Level::new();
-            if has_hardware_swizzle(level) {
-                let full_bytes = count >> 3;
-                let mask_byte = mask_start >> 3;
-                let mask_slice = &mask[mask_byte..mask_byte + full_bytes];
-                let (bytes_processed, dst_bytes) = match WIDTH {
-                    1 => fearless_simd::dispatch!(
-                        level,
-                        simd => compact_fixed_1_simd(simd, src, mask_slice, dst)
-                    ),
-                    2 => fearless_simd::dispatch!(
-                        level,
-                        simd => compact_fixed_2_simd(simd, src, mask_slice, dst)
-                    ),
-                    4 => fearless_simd::dispatch!(
-                        level,
-                        simd => compact_fixed_4_simd(simd, src, mask_slice, dst)
-                    ),
-                    8 => fearless_simd::dispatch!(
-                        level,
-                        simd => compact_fixed_8_simd(simd, src, mask_slice, dst)
-                    ),
-                    _ => unreachable!(),
-                };
-                pos = bytes_processed * 8;
-                written = dst_bytes / WIDTH;
+    // Peel any leading sub-byte bits so the remaining body is byte-aligned for SIMD,
+    // branchless 16-byte compaction, and 64-bit word streaming.
+    let bit_rem = mask_start & 7;
+    if bit_rem != 0 {
+        let peel = (8 - bit_rem).min(count);
+        let peel_mask = (1_u64 << peel) - 1;
+        let word = u64::from(mask[mask_start >> 3] >> bit_rem) & peel_mask;
+        written += compact_fixed_word(src, dst, WIDTH, word, peel_mask, peel);
+        pos = peel;
+    }
+
+    // Aligned fast path: portable branchless SIMD byte-shuffle for 1/2/4/8-byte rows,
+    // branchless 16-byte compaction for 16-byte rows, then 64-bit mask word streaming for
+    // remaining full words.
+    let aligned_remaining = count - pos;
+    if aligned_remaining > 0 {
+        debug_assert!((mask_start + pos).is_multiple_of(8));
+        if WIDTH == 16 && aligned_remaining >= 8 {
+            let full_bytes = aligned_remaining >> 3;
+            let mask_byte = (mask_start + pos) >> 3;
+            let mask_slice = &mask[mask_byte..mask_byte + full_bytes];
+            let (bytes_processed, dst_bytes) = compact_fixed_16_branchless(
+                &src[pos * WIDTH..],
+                mask_slice,
+                &mut dst[written * WIDTH..],
+            );
+            pos += bytes_processed * 8;
+            written += dst_bytes / WIDTH;
+        } else {
+            let min_rows = if WIDTH == 1 { 16 } else { 8 };
+            if matches!(WIDTH, 1 | 2 | 4 | 8) && aligned_remaining >= min_rows {
+                let level = fearless_simd::Level::new();
+                if has_hardware_swizzle(level) {
+                    let full_bytes = aligned_remaining >> 3;
+                    let mask_byte = (mask_start + pos) >> 3;
+                    let mask_slice = &mask[mask_byte..mask_byte + full_bytes];
+                    let src_aligned = &src[pos * WIDTH..];
+                    let dst_aligned = &mut dst[written * WIDTH..];
+                    let (bytes_processed, dst_bytes) = match WIDTH {
+                        1 => fearless_simd::dispatch!(
+                            level,
+                            simd => compact_fixed_1_simd(simd, src_aligned, mask_slice, dst_aligned)
+                        ),
+                        2 => fearless_simd::dispatch!(
+                            level,
+                            simd => compact_fixed_2_simd(simd, src_aligned, mask_slice, dst_aligned)
+                        ),
+                        4 => fearless_simd::dispatch!(
+                            level,
+                            simd => compact_fixed_4_simd(simd, src_aligned, mask_slice, dst_aligned)
+                        ),
+                        8 => fearless_simd::dispatch!(
+                            level,
+                            simd => compact_fixed_8_simd(simd, src_aligned, mask_slice, dst_aligned)
+                        ),
+                        _ => unreachable!(),
+                    };
+                    pos += bytes_processed * 8;
+                    written += dst_bytes / WIDTH;
+                }
             }
         }
 
-        let remaining = count - pos;
-        let full_words = remaining >> 6;
+        let word_remaining = count - pos;
+        let full_words = word_remaining >> 6;
         let mask_byte = (mask_start + pos) >> 3;
         let (chunks, _) = mask[mask_byte..mask_byte + full_words * 8].as_chunks::<8>();
         for chunk in chunks {
@@ -728,6 +789,42 @@ pub(in crate::column) fn compact_byte_views(
         let window = (count - pos).min(BITS_AT_WINDOW);
         let window_mask = (1_u64 << window) - 1;
         let mut word = bits_at(mask, mask_start + pos) & window_mask;
+        if word == 0 {
+            pos += window;
+            continue;
+        }
+        if word == window_mask {
+            let view_bytes = window * 16;
+            let dst_view_start = written * 16;
+            if dst_view_start + view_bytes > dst_views.len() {
+                return None;
+            }
+            let src_view_start = pos * 16;
+            let dst_window = &mut dst_views[dst_view_start..dst_view_start + view_bytes];
+            dst_window.copy_from_slice(&src_views[src_view_start..src_view_start + view_bytes]);
+            let (views, _) = dst_window.as_chunks_mut::<16>();
+            for view in views {
+                let len = u32::from_le_bytes([view[0], view[1], view[2], view[3]]) as usize;
+                if len > 12 {
+                    let src_off =
+                        u32::from_le_bytes([view[12], view[13], view[14], view[15]]) as usize;
+                    if dst_pos.checked_add(len)? > dst_values.len() {
+                        return None;
+                    }
+                    let new_off = u64::from(dst_base_offset) + dst_pos as u64;
+                    if new_off + len as u64 > offset_max {
+                        return None;
+                    }
+                    copy_bytes_slack(src_values, src_off, dst_values, dst_pos, len);
+                    view[8..12].copy_from_slice(&buf_idx_bytes);
+                    view[12..16].copy_from_slice(&(new_off as u32).to_le_bytes());
+                    dst_pos += len;
+                }
+            }
+            written += window;
+            pos += window;
+            continue;
+        }
         while word != 0 {
             let bit = word.trailing_zeros() as usize;
             word &= word - 1;
@@ -888,11 +985,36 @@ mod tests {
                 check_tight(&mask, 0, 40);
             }
 
-            // Multi-word mask containing all 256 byte patterns with aligned offsets and non-byte tails.
+            // Multi-word mask containing all 256 byte patterns with aligned and unaligned
+            // bit offsets (0..=7, 8, 64) and non-byte tails.
             let all_patterns: Vec<u8> = (0_u8..=255).collect();
-            for mask_offset in [0_u32, 8, 64] {
-                for row_count in [8_u32, 13, 64, 65, 255, 2048 - mask_offset] {
+            for mask_offset in [0_u32, 1, 2, 3, 4, 5, 6, 7, 8, 64] {
+                for row_count in [
+                    1_u32,
+                    3,
+                    7,
+                    8,
+                    13,
+                    16,
+                    17,
+                    63,
+                    64,
+                    65,
+                    255,
+                    2048 - mask_offset,
+                ] {
                     check_tight(&all_patterns, mask_offset, row_count);
+                }
+            }
+
+            // 0%, sparse, dense, and 100% masks across every unaligned bit offset (1..=7)
+            // with exact tight destination capacity.
+            for pattern in [0x00_u8, 0x01, 0x80, 0x55, 0xFE, 0xFF] {
+                let mask = vec![pattern; 34];
+                for mask_offset in 0_u32..=7 {
+                    for row_count in [1_u32, 5, 7, 8, 15, 16, 64, 129, 256] {
+                        check_tight(&mask, mask_offset, row_count);
+                    }
                 }
             }
         }
@@ -901,6 +1023,7 @@ mod tests {
         check_width::<2>();
         check_width::<4>();
         check_width::<8>();
+        check_width::<16>();
     }
 
     #[test]
@@ -1010,6 +1133,139 @@ mod tests {
                     ),
                     None
                 );
+            }
+        }
+    }
+
+    fn encode_test_view(bytes: &[u8], offset: u32, buffer_index: u32) -> [u8; 16] {
+        let mut view = [0_u8; 16];
+        let len = u32::try_from(bytes.len()).unwrap();
+        view[0..4].copy_from_slice(&len.to_le_bytes());
+        if bytes.len() <= 12 {
+            view[4..4 + bytes.len()].copy_from_slice(bytes);
+        } else {
+            view[4..8].copy_from_slice(&bytes[..4]);
+            view[8..12].copy_from_slice(&buffer_index.to_le_bytes());
+            view[12..16].copy_from_slice(&offset.to_le_bytes());
+        }
+        view
+    }
+
+    fn build_test_byte_views(row_count: usize) -> (Vec<u8>, Vec<u8>, Vec<Vec<u8>>) {
+        let shared_long = b"shared-dictionary-payload-bytes";
+        let mut src_values = shared_long.to_vec();
+        let mut src_views = Vec::with_capacity(row_count * 16);
+        let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(row_count);
+        for i in 0..row_count {
+            let payload = match i % 5 {
+                0 => Vec::new(),
+                1 => format!("s{i:02}").into_bytes(),
+                2 => format!("inline-12-{i:02}").into_bytes(),
+                3 => format!("out-of-line-view-value-{i:03}").into_bytes(),
+                _ => shared_long.to_vec(),
+            };
+            let off = if i % 5 == 4 {
+                0
+            } else if payload.len() > 12 {
+                let start = u32::try_from(src_values.len()).unwrap();
+                src_values.extend_from_slice(&payload);
+                start
+            } else {
+                0
+            };
+            src_views.extend_from_slice(&encode_test_view(&payload, off, 99));
+            payloads.push(payload);
+        }
+        (src_values, src_views, payloads)
+    }
+
+    #[test]
+    fn compact_byte_views_handles_all_ones_runs_mixed_and_room_checks() {
+        let row_count = 130_usize;
+        let (src_values, src_views, payloads) = build_test_byte_views(row_count);
+
+        let all_zero = vec![0x00_u8; 18];
+        let all_one = vec![0xFF_u8; 18];
+        let mut mixed = vec![0xFF_u8; 18];
+        mixed[8] = 0b1010_0101;
+        mixed[9] = 0x00;
+        mixed[10] = 0b0001_1000;
+        let sparse = vec![0x01_u8; 18];
+
+        let base_offset = 40_u32;
+        let dst_buf_idx = 7_u32;
+        let n = u32::try_from(row_count).unwrap();
+
+        for mask in [&all_zero, &all_one, &mixed, &sparse] {
+            for mask_offset in 0_u32..=7 {
+                let mut exp_values = Vec::new();
+                let mut exp_views = Vec::new();
+                for (i, payload) in payloads.iter().enumerate() {
+                    if bit_at(mask, mask_offset as usize + i) {
+                        let off = if payload.len() > 12 {
+                            let new_off = base_offset + u32::try_from(exp_values.len()).unwrap();
+                            exp_values.extend_from_slice(payload);
+                            new_off
+                        } else {
+                            0
+                        };
+                        exp_views.extend_from_slice(&encode_test_view(payload, off, dst_buf_idx));
+                    }
+                }
+                let exp_rows = u32::try_from(exp_views.len() / 16).unwrap();
+                let mut dst_values = vec![0xCC_u8; exp_values.len()];
+                let mut dst_views = vec![0xDD_u8; exp_views.len()];
+                let res = compact_byte_views(
+                    &src_values,
+                    &src_views,
+                    mask,
+                    mask_offset,
+                    n,
+                    &mut dst_values,
+                    &mut dst_views,
+                    base_offset,
+                    dst_buf_idx,
+                );
+                assert_eq!(res, Some((exp_rows, exp_values.len())));
+                assert_eq!(dst_values, exp_values);
+                assert_eq!(dst_views, exp_views);
+
+                if !exp_views.is_empty() {
+                    let mut short_views = vec![0_u8; exp_views.len() - 1];
+                    let mut vals = vec![0_u8; exp_values.len()];
+                    assert_eq!(
+                        compact_byte_views(
+                            &src_values,
+                            &src_views,
+                            mask,
+                            mask_offset,
+                            n,
+                            &mut vals,
+                            &mut short_views,
+                            base_offset,
+                            dst_buf_idx,
+                        ),
+                        None
+                    );
+                }
+                if !exp_values.is_empty() {
+                    let mut short_values = vec![0_u8; exp_values.len() - 1];
+                    let mut views = vec![0_u8; exp_views.len()];
+                    assert_eq!(
+                        compact_byte_views(
+                            &src_values,
+                            &src_views,
+                            mask,
+                            mask_offset,
+                            n,
+                            &mut short_values,
+                            &mut views,
+                            base_offset,
+                            dst_buf_idx,
+                        ),
+                        None
+                    );
+                }
             }
         }
     }

@@ -21,7 +21,9 @@ use super::{DEFAULT_BATCH_SIZE, ParquetFile};
 use crate::ArrowError;
 use crate::decoder::{CompiledBatchPredicate, RowGroupDecoder};
 use crate::filter::pipeline::{FilterStep, RowGroupFilterController, RowGroupFilterPlan};
-use crate::filter::{BatchPredicate, CompiledFilter, DynamicRowFilter, FilterPredicate, RowFilter};
+use crate::filter::{
+    BatchPredicate, CompiledFilter, DeferredPredicate, DynamicRowFilter, RowFilter,
+};
 use crate::schema::{ArrowSchemaPlan, Projection};
 
 use crate::filter::pipeline::check_page_index_limit;
@@ -290,7 +292,7 @@ impl RowGroupScanState {
         &mut self,
         rg_idx: u32,
         selection: Option<Vec<u8>>,
-        deferred_filters: Vec<(u32, Vec<FilterPredicate>)>,
+        deferred_filters: Vec<(u32, Vec<DeferredPredicate>)>,
         offset_indexes: &mut HashMap<u32, OffsetIndex>,
     ) -> Result<RowGroupDecoder, ArrowError> {
         seed_preloaded_offset_indexes(&mut self.preloaded_offset_indexes, rg_idx, offset_indexes);
@@ -672,7 +674,7 @@ pub(crate) fn selection_for_sub_range(
 /// Filter and selection configuration attached to a [`RowGroupDecoder`].
 pub(crate) struct RowGroupDecodeConfig<'a> {
     pub(crate) selection: Option<Vec<u8>>,
-    pub(crate) deferred_filters: Vec<(u32, Vec<FilterPredicate>)>,
+    pub(crate) deferred_filters: Vec<(u32, Vec<DeferredPredicate>)>,
     pub(crate) batch_predicates: &'a [CompiledBatchPredicate],
     pub(crate) read_options: ReadOptions,
 }

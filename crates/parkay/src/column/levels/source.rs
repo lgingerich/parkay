@@ -602,6 +602,26 @@ fn fill_byte_run_block(
     )
 }
 
+/// Out-of-line `bit_width >= 3` block fill for [`ByteRleDecoder`], keeping the `bit_width == 2`
+/// fast path in [`ByteRleDecoder::fill_block`] small and free of extra code-size pressure.
+#[inline(never)]
+fn fill_byte_run_block_rle(
+    decoder: &mut ByteRleDecoder,
+    input: &[u8],
+    count: u32,
+    level_max: u8,
+    block: &mut LevelBlock,
+) -> Result<(), RleError> {
+    if count == BLOCK_ENTRY_COUNT_MAX
+        && decoder.try_decode_full_block_bytes(input, &mut block.bytes, level_max)?
+    {
+        block.form = LevelForm::Bytes;
+        block.count = BLOCK_ENTRY_COUNT_MAX;
+        return Ok(());
+    }
+    fill_byte_run_block(decoder, input, count, level_max, block)
+}
+
 impl LevelSource for ByteRleDecoder {
     #[inline]
     fn fill_block(
@@ -633,7 +653,7 @@ impl LevelSource for ByteRleDecoder {
             block.set_bit_planes2(bit0, bit1, written);
             Ok(())
         } else {
-            fill_byte_run_block(self, input, count, level_max, block)
+            fill_byte_run_block_rle(self, input, count, level_max, block)
         }
     }
 

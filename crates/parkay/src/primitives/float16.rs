@@ -19,6 +19,13 @@ impl Float16 {
         Self(bits)
     }
 
+    /// Returns the raw IEEE 754 binary16 bit pattern.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn to_bits(self) -> u16 {
+        self.0
+    }
+
     /// Decodes an IEEE 754 binary16 value from its little-endian 2-byte representation.
     #[inline]
     #[must_use]

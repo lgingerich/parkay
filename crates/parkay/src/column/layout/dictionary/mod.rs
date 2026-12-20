@@ -24,7 +24,7 @@ use super::{
 use crate::encoding::ValueWidth;
 use crate::encoding::rle::{IntRleDecoder, RleChunk, RleRawChunk};
 use crate::errors::{PageReadError, RleError};
-use crate::primitives::{count_ones_bits, unpack_groups_u32};
+use crate::primitives::{count_ones_bits, unpack_groups_checked_u32, unpack_groups_u32};
 
 /// Number of indices unpacked per block during fused RLE + gather loops.
 pub(in crate::column) const INDEX_BLOCK_LEN: usize = 512;
@@ -108,9 +108,25 @@ fn decode_dense<E: DenseEmit>(
                         let chunk_vals = chunk_groups * 8;
                         let packed_slice =
                             &bytes[group_done * bw..(group_done + chunk_groups) * bw];
-                        unpack_groups_u32(packed_slice, &mut index_buf[..chunk_vals], bit_width);
-                        if !bounded {
-                            validate_u32_indices(&index_buf[..chunk_vals], dict_len)?;
+                        if bounded {
+                            unpack_groups_u32(
+                                packed_slice,
+                                &mut index_buf[..chunk_vals],
+                                bit_width,
+                            );
+                        } else {
+                            unpack_groups_checked_u32(
+                                packed_slice,
+                                &mut index_buf[..chunk_vals],
+                                bit_width,
+                                dict_len,
+                            )
+                            .map_err(|value| {
+                                RleError::ValueOutOfRange {
+                                    value,
+                                    max: dict_len.saturating_sub(1),
+                                }
+                            })?;
                         }
                         let dst_start = (done + group_done * 8) * w;
                         emit.emit_values(
@@ -123,27 +139,6 @@ fn decode_dense<E: DenseEmit>(
                 }
             }
         }
-    }
-    Ok(())
-}
-
-/// Validates that every `u32` index in `values` is strictly less than `max_exclusive`.
-fn validate_u32_indices(values: &[u32], max_exclusive: u32) -> Result<(), RleError> {
-    if max_exclusive == 0 {
-        if let Some(&first) = values.first() {
-            return Err(RleError::ValueOutOfRange {
-                value: first,
-                max: 0,
-            });
-        }
-        return Ok(());
-    }
-    let max_val = values.iter().copied().fold(0_u32, u32::max);
-    if max_val >= max_exclusive {
-        return Err(RleError::ValueOutOfRange {
-            value: max_val,
-            max: max_exclusive - 1,
-        });
     }
     Ok(())
 }

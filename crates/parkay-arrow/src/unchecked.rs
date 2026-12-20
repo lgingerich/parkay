@@ -4,6 +4,7 @@
 //! `unsafe` block wraps an `arrow-array` or `arrow-buffer` `*_unchecked` constructor whose
 //! invariants `parkay` core has already established while decoding the page:
 //!
+//! - Validity bitmaps have exact `null_count` zero bits tracked during level decoding.
 //! - UTF-8 bytes were validated in-place via `simdutf8` (`ReadOptions::with_validate_utf8(true)`).
 //! - Offsets (`i32` / `i64`) are monotonic, start at `0`, and end at the data/child length.
 //! - German-style views (`u128`) have zero-padded inline payloads (`<= 12` bytes), valid
@@ -47,8 +48,12 @@ fn debug_validate(data: &ArrayData) {
     let _ = data;
 }
 
-/// Wraps a decoded validity bitmap buffer into an optional [`NullBuffer`], dropping the
-/// buffer entirely when `null_count == 0`.
+/// Wraps a decoded validity bitmap buffer into an optional [`NullBuffer`] without
+/// rescanning set bits, dropping the buffer entirely when `null_count == 0`.
+///
+/// # Preconditions (caller / `parkay` invariant)
+/// - `buffer` holds at least `slot_count.div_ceil(8)` bytes whose first `slot_count` bits
+///   contain exactly `null_count` zero bits.
 pub(crate) fn null_buffer(
     buffer: Buffer,
     slot_count: usize,
@@ -68,13 +73,15 @@ pub(crate) fn null_buffer(
         slot_count.div_ceil(8)
     );
     let bools = BooleanBuffer::new(buffer, 0, slot_count);
-    let nulls = NullBuffer::new(bools);
     debug_assert_eq!(
-        nulls.null_count(),
+        slot_count - bools.count_set_bits(),
         null_count,
         "parkay null_count disagreed with decoded validity bitmap"
     );
-    Some(nulls)
+    // SAFETY: `null_count <= slot_count`, `bools` has length `slot_count`, and `parkay`
+    // tracks the exact zero-bit count while writing the validity bitmap (verified in debug
+    // builds above).
+    Some(unsafe { NullBuffer::new_unchecked(bools, null_count) })
 }
 
 /// Wraps a decoded `i32` or `i64` offsets buffer produced by `parkay` into an
@@ -374,6 +381,15 @@ mod tests {
         assert!(nulls.is_valid(1));
         assert!(nulls.is_null(2));
         assert!(nulls.is_valid(3));
+
+        // All-null and non-byte-aligned trailing bits (`slot_count = 10`).
+        let all_null = Buffer::from_slice_ref([0x00_u8, 0b1111_1100_u8]);
+        let nulls_all = null_buffer(all_null, 10, 10).unwrap();
+        assert_eq!(nulls_all.len(), 10);
+        assert_eq!(nulls_all.null_count(), 10);
+        for i in 0..10 {
+            assert!(nulls_all.is_null(i));
+        }
     }
 
     #[test]

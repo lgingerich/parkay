@@ -148,6 +148,7 @@ pub(in crate::metadata) fn decode_allowing_encryption(
     decode_inner(footer, limits, schema_shared, true)
 }
 
+#[inline(never)]
 fn decode_inner(
     footer: &[u8],
     limits: Limits,
@@ -157,7 +158,10 @@ fn decode_inner(
     // The footer's length is a `u32` in the file, so every position in it fits one.
     debug_assert!(u32::try_from(footer.len()).is_ok());
     let mut pass = Pass::new(footer, limits, allow_encryption);
-    let mut cursor = pass.resume_after_shared_schema(schema_shared);
+    let mut cursor = match schema_shared {
+        Some(schema) => pass.resume_after_shared_schema(schema),
+        None => FieldCursor::default(),
+    };
     while let Some(field) = cursor.next(&mut pass.reader)? {
         pass.field(field)?;
         pass.field_count += 1;
@@ -238,17 +242,15 @@ impl<'a> Pass<'a> {
     }
 
     /// Starts the pass after the version and schema when this footer begins with the
-    /// bytes `schema_shared` was decoded from. Returns the cursor to read fields with.
+    /// bytes `schema` was decoded from. Returns the cursor to read fields with.
     ///
     /// Equal leading bytes decode to the same fields and end at the same place, because
     /// decoding depends only on the bytes read so far.
-    fn resume_after_shared_schema(&mut self, schema_shared: Option<&Schema>) -> FieldCursor {
-        let Some(schema) = schema_shared else {
-            return FieldCursor::default();
-        };
-        // If the caller passed a tighter depth limit than the one `schema_shared` was
-        // opened under, fall through to `schema_decode` so `SchemaTooDeep` is reported
-        // at the exact offending element.
+    #[inline(never)]
+    fn resume_after_shared_schema(&mut self, schema: &Schema) -> FieldCursor {
+        // If the caller passed a tighter depth limit than the one `schema` was opened
+        // under, fall through to `schema_decode` so `SchemaTooDeep` is reported at the
+        // exact offending element.
         if schema.depth_max() > self.limits.schema_depth_max() {
             return FieldCursor::default();
         }
@@ -296,8 +298,7 @@ impl<'a> Pass<'a> {
             (5, FieldType::List) => {
                 self.seen
                     .mark(5, &self.reader, |off| duplicate_field(STRUCTURE, 5, off))?;
-                self.key_value_metadata = Some(self.reader.offset());
-                self.reader.skip(ElementType::List)?;
+                self.key_value_metadata_skip()?;
             }
             (6, FieldType::Binary) => {
                 self.seen
@@ -317,29 +318,67 @@ impl<'a> Pass<'a> {
             }
             // The encryption algorithm, and the key metadata that signs a plaintext
             // footer. Either means the file has encrypted columns.
-            #[cfg(feature = "encryption")]
-            (8, FieldType::Struct) if self.allow_encryption => {
-                self.seen
-                    .mark(8, &self.reader, |off| duplicate_field(STRUCTURE, 8, off))?;
-                self.encryption_algorithm = Some(encryption_algorithm_decode(&mut self.reader)?);
-            }
-            #[cfg(feature = "encryption")]
-            (9, FieldType::Binary) if self.allow_encryption => {
-                self.seen
-                    .mark(9, &self.reader, |off| duplicate_field(STRUCTURE, 9, off))?;
-                self.footer_signing_key_metadata = Some(Box::from(self.reader.read_binary()?));
-            }
-            (8 | 9, _) => {
-                return Err(FooterError::Unsupported {
-                    feature: Unsupported::Encryption,
-                    offset: self.reader.offset(),
-                });
-            }
-            (_, field_type) => self.reader.skip_field(field_type)?,
+            (8 | 9, _) => self.encryption_field(field)?,
+            (_, field_type) => self.skip_unknown_field(field_type)?,
         }
         Ok(())
     }
 
+    /// Handles fields 8 (`encryption_algorithm`) and 9 (`footer_signing_key_metadata`),
+    /// outlined so encrypted-footer decoding stays off the plaintext `decode_inner` stack.
+    #[cfg(feature = "encryption")]
+    #[cold]
+    #[inline(never)]
+    fn encryption_field(&mut self, field: Field) -> Result<(), FooterError> {
+        const STRUCTURE: Structure = Pass::STRUCTURE;
+        match (field.id(), field.field_type()) {
+            (8, FieldType::Struct) if self.allow_encryption => {
+                self.seen
+                    .mark(8, &self.reader, |off| duplicate_field(STRUCTURE, 8, off))?;
+                self.encryption_algorithm = Some(encryption_algorithm_decode(&mut self.reader)?);
+                return Ok(());
+            }
+            (9, FieldType::Binary) if self.allow_encryption => {
+                self.seen
+                    .mark(9, &self.reader, |off| duplicate_field(STRUCTURE, 9, off))?;
+                self.footer_signing_key_metadata = Some(Box::from(self.reader.read_binary()?));
+                return Ok(());
+            }
+            _ => {}
+        }
+        Err(FooterError::Unsupported {
+            feature: Unsupported::Encryption,
+            offset: self.reader.offset(),
+        })
+    }
+
+    /// Rejects fields 8 and 9 when built without the `encryption` feature, outlined so
+    /// error construction stays off the `decode_inner` hot path.
+    #[cfg(not(feature = "encryption"))]
+    #[cold]
+    #[inline(never)]
+    fn encryption_field(&self, _field: Field) -> Result<(), FooterError> {
+        Err(FooterError::Unsupported {
+            feature: Unsupported::Encryption,
+            offset: self.reader.offset(),
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn skip_unknown_field(&mut self, field_type: FieldType) -> Result<(), FooterError> {
+        self.reader.skip_field(field_type)?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn key_value_metadata_skip(&mut self) -> Result<(), FooterError> {
+        self.key_value_metadata = Some(self.reader.offset());
+        self.reader.skip(ElementType::List)?;
+        Ok(())
+    }
+
+    #[inline(never)]
     fn schema_decode(&mut self) -> Result<(), FooterError> {
         // The schema can be recognized by its bytes in a later footer only if this
         // footer began with its version and then its schema.
@@ -359,6 +398,7 @@ impl<'a> Pass<'a> {
     /// Skips field 7 (`column_orders`), fast-pathing canonical 3-byte `TypeDefined`
     /// entries (`[0x1C, 0x00, 0x00]`) and falling back to [`CompactReader::skip`] on any
     /// non-canonical entry or malformed header so error semantics remain identical.
+    #[inline(never)]
     fn column_orders_skip(&mut self) -> Result<(), FooterError> {
         const TYPE_DEFINED: [u8; 3] = [0x1C, 0x00, 0x00];
         let start = self.reader.position();
@@ -391,6 +431,7 @@ impl<'a> Pass<'a> {
         Ok(())
     }
 
+    #[inline(never)]
     fn row_groups_decode(&mut self) -> Result<(), FooterError> {
         let count = read_list_len(&mut self.reader, ElementType::Struct, Pass::STRUCTURE, 4)?;
         let input_left = self.footer.len() - self.reader.position();
@@ -454,6 +495,7 @@ impl<'a> Pass<'a> {
     }
 
     /// Records where each column chunk of one row group starts, and passes over it.
+    #[inline(never)]
     fn column_chunks_locate(&mut self, row_group: u32) -> Result<(), FooterError> {
         let found = read_list_len(
             &mut self.reader,
@@ -477,7 +519,9 @@ impl<'a> Pass<'a> {
         let start = self.reader.position();
         let end = match &mut self.templates {
             None => chunks_parse(self.footer, start, chunk_positions)?,
-            Some(templates) => templates.chunks_locate(self.footer, start, chunk_positions)?,
+            Some(templates) => {
+                locate_chunks_templated(templates, self.footer, start, chunk_positions)?
+            }
         };
         self.reader = CompactReader::new(self.footer, end);
         // One entry per column chunk, and every chunk took at least a byte.
@@ -486,6 +530,7 @@ impl<'a> Pass<'a> {
     }
 
     /// Checks what can only be checked once the whole footer has been read.
+    #[inline(never)]
     fn finish(self, schema_shared: Option<&Schema>) -> Result<Footer, FooterError> {
         const STRUCTURE: Structure = Pass::STRUCTURE;
         self.seen
@@ -535,6 +580,18 @@ impl<'a> Pass<'a> {
             end_position,
         })
     }
+}
+
+/// Outlined wrapper around [`Templates::chunks_locate`] so SIMD template matching gets a
+/// dedicated register frame instead of spilling SIMD registers across `file_metadata::decode_inner`.
+#[inline(never)]
+fn locate_chunks_templated(
+    templates: &mut Templates,
+    footer: &[u8],
+    start: usize,
+    chunk_positions: &mut [u32],
+) -> Result<usize, FooterError> {
+    templates.chunks_locate(footer, start, chunk_positions)
 }
 
 /// Where the list that starts at `start` ends, by skipping it. Used to cross-check

@@ -14,12 +14,15 @@
 //! dispatch per run) onto the stack, then summed into the output; a miniblock of bit
 //! width 0 is a constant delta, filled without unpacking and skipped in O(1).
 
+use fearless_simd::{Level, dispatch, prelude::*, u8x16, u32x4, u64x2};
+
 use crate::encoding::ScalarCompareOp;
 use crate::errors::DeltaError;
 use crate::primitives::varint::{Uleb128, VarintError, read_uleb128};
 use crate::primitives::{
-    BitsMut, and_bits_word, any_bit_set, fill_bits_preserving, unpack_group_padded,
-    unpack_groups_u32, unpack_groups_u64,
+    BitsMut, PackedU32Sink, PackedU32SinkFactory, PackedU64Sink, PackedU64SinkFactory,
+    and_bits_word, any_bit_set, drive_packed_u32, drive_packed_u64, fill_bits_preserving,
+    unpack_group_padded, unpack_groups_u32, unpack_groups_u64,
 };
 
 /// Values in a bit-packed group: 8, so a group of any bit width ends on a byte.
@@ -425,7 +428,7 @@ impl DeltaDecoder {
         }
     }
 
-    #[inline]
+    #[inline(never)]
     fn eval_typed<V: DeltaEvalInt>(
         &mut self,
         input: &[u8],
@@ -536,8 +539,20 @@ impl DeltaDecoder {
                     0
                 };
                 if group_count > 0 {
-                    if self.bit_width == T::BIT_WIDTH_MAX {
-                        let total_size = group_count * bit_width;
+                    let total_size = group_count * bit_width;
+                    // Pass `&input[position..]` (at least `total_size` bytes) so SIMD
+                    // kernels have a full 16-byte load window even on narrow 4-group
+                    // miniblocks (`bit_width <= 3`).
+                    if let Some(next_last) = sink.packed_groups(
+                        &input[position..],
+                        group_count,
+                        self.bit_width,
+                        min_delta,
+                        last,
+                    ) {
+                        last = next_last;
+                        position += total_size;
+                    } else if self.bit_width == T::BIT_WIDTH_MAX {
                         let groups = T::as_byte_groups(&input[position..position + total_size]);
                         last = sink.full_width_groups(groups, min_delta, last);
                         position += total_size;
@@ -598,6 +613,20 @@ trait DeltaSink<T: DeltaInt> {
     /// Takes the next `deltas` (each less the min delta), and returns the last value
     /// after them.
     fn deltas(&mut self, deltas: &[T], min_delta: T, last: T) -> T;
+    /// Unpacks and consumes `group_count` whole 8-value groups directly from `packed`
+    /// (`packed.len() >= group_count * usize::from(bit_width)`), returning `Some(last)`
+    /// when handled in a fused pass or `None` to fall back to staged unpacking.
+    #[inline]
+    fn packed_groups(
+        &mut self,
+        _packed: &[u8],
+        _group_count: usize,
+        _bit_width: u8,
+        _min_delta: T,
+        _last: T,
+    ) -> Option<T> {
+        None
+    }
     /// Takes whole 8-value groups of full-width little-endian raw deltas directly from
     /// the input slice, and returns the last value after them.
     fn full_width_groups(
@@ -617,12 +646,62 @@ trait DeltaSink<T: DeltaInt> {
 /// Encodes a decoded `DeltaInt` into an output little-endian slot (`[u8; W]`).
 trait DeltaSlot<T: DeltaInt>: Copy {
     fn encode(value: T) -> Self;
+
+    /// Fused bit-unpack + `min_delta` + inclusive prefix-sum directly into `dst` (a
+    /// multiple of 8 slots), returning `Some(last)` when this slot matches `T`'s native
+    /// little-endian width.
+    #[inline]
+    fn unpack_delta_groups(
+        _packed: &[u8],
+        _dst: &mut [Self],
+        _bit_width: u8,
+        _min_delta: T,
+        _last: T,
+    ) -> Option<T> {
+        None
+    }
+
+    /// Constant-stride (`bit_width == 0`) SIMD prefix sum over whole 8-value groups,
+    /// returning `Some(last)` when supported natively.
+    #[inline]
+    fn fill_constant_groups(_dst: &mut [Self], _min_delta: T, _last: T) -> Option<T> {
+        None
+    }
 }
 
 impl DeltaSlot<u32> for [u8; 4] {
     #[inline]
     fn encode(value: u32) -> Self {
         value.to_le_bytes()
+    }
+
+    #[inline]
+    fn unpack_delta_groups(
+        packed: &[u8],
+        dst: &mut [Self],
+        bit_width: u8,
+        min_delta: u32,
+        last: u32,
+    ) -> Option<u32> {
+        if bit_width == 32 {
+            return None;
+        }
+        Some(unpack_delta_u32_groups(
+            packed,
+            dst.as_flattened_mut(),
+            bit_width,
+            min_delta,
+            last,
+        ))
+    }
+
+    #[inline]
+    fn fill_constant_groups(dst: &mut [Self], min_delta: u32, last: u32) -> Option<u32> {
+        Some(fill_delta_const_u32(
+            dst.as_flattened_mut(),
+            min_delta,
+            last,
+        ))
     }
 }
 
@@ -631,6 +710,347 @@ impl DeltaSlot<u64> for [u8; 8] {
     fn encode(value: u64) -> Self {
         value.to_le_bytes()
     }
+
+    #[inline]
+    fn unpack_delta_groups(
+        packed: &[u8],
+        dst: &mut [Self],
+        bit_width: u8,
+        min_delta: u64,
+        last: u64,
+    ) -> Option<u64> {
+        if bit_width == 64 {
+            return None;
+        }
+        Some(unpack_delta_u64_groups(
+            packed,
+            dst.as_flattened_mut(),
+            bit_width,
+            min_delta,
+            last,
+        ))
+    }
+
+    #[inline]
+    fn fill_constant_groups(dst: &mut [Self], min_delta: u64, last: u64) -> Option<u64> {
+        Some(fill_delta_const_u64(
+            dst.as_flattened_mut(),
+            min_delta,
+            last,
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Layer 2 SIMD delta prefix-sum sinks over Layer 1 `drive_packed_u32` / `drive_packed_u64`
+
+/// Broadcasts lane 3 of `v` across all 4 lanes purely in SIMD registers.
+#[inline(always)]
+fn broadcast_lane3_u32x4<S: Simd>(v: u32x4<S>) -> u32x4<S> {
+    let hi = v.zip_high(v);
+    hi.zip_high(hi)
+}
+
+#[inline(always)]
+fn local_prefix_sum_u32x4<S: Simd>(
+    simd: S,
+    deltas: u32x4<S>,
+    min_v: u32x4<S>,
+    zero: u32x4<S>,
+) -> u32x4<S> {
+    let v = deltas + min_v;
+    let v = v + simd.slide_u32x4::<3>(zero, v);
+    v + simd.slide_u32x4::<2>(zero, v)
+}
+
+#[inline(always)]
+fn local_prefix_sum_u64x2<S: Simd>(
+    simd: S,
+    deltas: u64x2<S>,
+    min_v: u64x2<S>,
+    zero: u64x2<S>,
+) -> u64x2<S> {
+    let v = deltas + min_v;
+    v + simd.slide_u64x2::<1>(zero, v)
+}
+
+struct DeltaU32Factory {
+    min_delta: u32,
+    prev: u32,
+}
+
+struct DeltaU32Sink<S: Simd> {
+    min_v: u32x4<S>,
+    zero: u32x4<S>,
+    carry: u32x4<S>,
+}
+
+impl<S: Simd> PackedU32Sink<S> for DeltaU32Sink<S> {
+    type Group = [u8; 32];
+    type State = u32;
+
+    #[inline(always)]
+    fn emit_u32x4_pair(&mut self, simd: S, dst: &mut [u8; 32], lo: u32x4<S>, hi: u32x4<S>) {
+        let p_lo = local_prefix_sum_u32x4(simd, lo, self.min_v, self.zero);
+        let p_hi = local_prefix_sum_u32x4(simd, hi, self.min_v, self.zero);
+        let lo_sum = broadcast_lane3_u32x4(p_lo);
+        let hi_sum = broadcast_lane3_u32x4(p_hi);
+        let group_sum = lo_sum + hi_sum;
+        let out_lo = p_lo + self.carry;
+        let out_hi = p_hi + (self.carry + lo_sum);
+        self.carry += group_sum;
+        out_lo.bitcast::<u8x16<S>>().store_slice(&mut dst[0..16]);
+        out_hi.bitcast::<u8x16<S>>().store_slice(&mut dst[16..32]);
+    }
+
+    #[inline(always)]
+    fn finish_simd(self, _simd: S) -> u32 {
+        self.carry[0]
+    }
+}
+
+impl PackedU32SinkFactory for DeltaU32Factory {
+    const MAX_BIT_WIDTH: u8 = 31;
+    type Group = [u8; 32];
+    type State = u32;
+    type Sink<S: Simd> = DeltaU32Sink<S>;
+    type Output = u32;
+
+    #[inline(always)]
+    fn create<S: Simd>(&self, simd: S) -> Self::Sink<S> {
+        DeltaU32Sink {
+            min_v: u32x4::splat(simd, self.min_delta),
+            zero: u32x4::splat(simd, 0),
+            carry: u32x4::splat(simd, self.prev),
+        }
+    }
+
+    #[inline(always)]
+    fn apply_simd(&mut self, state: u32) {
+        self.prev = state;
+    }
+
+    #[inline(always)]
+    fn emit_scalar_group(&mut self, dst: &mut [u8; 32], values: [u32; 8]) {
+        let mut lanes = [[0_u8; 4]; 8];
+        self.prev = write_delta_group(values, self.min_delta, self.prev, &mut lanes);
+        dst.copy_from_slice(lanes.as_flattened());
+    }
+
+    #[inline(always)]
+    fn finish(self) -> u32 {
+        self.prev
+    }
+}
+
+fn unpack_delta_u32_groups(
+    src: &[u8],
+    dst: &mut [u8],
+    bit_width: u8,
+    min_delta: u32,
+    prev: u32,
+) -> u32 {
+    assert!(dst.len().is_multiple_of(32));
+    let (dst_groups, _) = dst.as_chunks_mut::<32>();
+    drive_packed_u32(
+        src,
+        dst_groups,
+        bit_width,
+        DeltaU32Factory { min_delta, prev },
+    )
+}
+
+#[inline(never)]
+fn fill_delta_const_u32(dst: &mut [u8], min_delta: u32, prev: u32) -> u32 {
+    assert!(dst.len().is_multiple_of(32));
+    let (dst_groups, _) = dst.as_chunks_mut::<32>();
+    if dst_groups.is_empty() {
+        return prev;
+    }
+    if cfg!(target_endian = "little") {
+        #[inline(always)]
+        fn run<S: Simd>(simd: S, dst_groups: &mut [[u8; 32]], min_delta: u32, prev: u32) {
+            let step4 = u32x4::splat(simd, min_delta.wrapping_mul(4));
+            let step8 = u32x4::splat(simd, min_delta.wrapping_mul(8));
+            let mut v0 = u32x4::load_array_ref(
+                simd,
+                &[
+                    prev.wrapping_add(min_delta),
+                    prev.wrapping_add(min_delta.wrapping_mul(2)),
+                    prev.wrapping_add(min_delta.wrapping_mul(3)),
+                    prev.wrapping_add(min_delta.wrapping_mul(4)),
+                ],
+            );
+            let mut v1 = v0 + step4;
+            for dst_group in dst_groups {
+                v0.bitcast::<u8x16<S>>().store_slice(&mut dst_group[0..16]);
+                v1.bitcast::<u8x16<S>>().store_slice(&mut dst_group[16..32]);
+                v0 += step8;
+                v1 += step8;
+            }
+        }
+        let level = Level::new();
+        dispatch!(level, simd => run(simd, dst_groups, min_delta, prev));
+        return prev
+            .wrapping_add(min_delta.wrapping_mul((dst_groups.len() as u32).wrapping_mul(8)));
+    }
+    let mut acc = prev;
+    let (lanes, _) = dst.as_chunks_mut::<4>();
+    for slot in lanes {
+        acc = acc.wrapping_add(min_delta);
+        *slot = acc.to_le_bytes();
+    }
+    acc
+}
+
+struct DeltaU64Factory {
+    min_delta: u64,
+    prev: u64,
+}
+
+struct DeltaU64Sink<S: Simd> {
+    min_v: u64x2<S>,
+    zero: u64x2<S>,
+    carry: u64x2<S>,
+}
+
+impl<S: Simd> PackedU64Sink<S> for DeltaU64Sink<S> {
+    type Group = [u8; 64];
+    type State = u64;
+
+    #[inline(always)]
+    fn emit_u64x2_quad(
+        &mut self,
+        simd: S,
+        dst: &mut [u8; 64],
+        p0: u64x2<S>,
+        p1: u64x2<S>,
+        p2: u64x2<S>,
+        p3: u64x2<S>,
+    ) {
+        let s0 = local_prefix_sum_u64x2(simd, p0, self.min_v, self.zero);
+        let s1 = local_prefix_sum_u64x2(simd, p1, self.min_v, self.zero);
+        let s2 = local_prefix_sum_u64x2(simd, p2, self.min_v, self.zero);
+        let s3 = local_prefix_sum_u64x2(simd, p3, self.min_v, self.zero);
+        let t1 = s1 + s0.zip_high(s0);
+        let t3 = s3 + s2.zip_high(s2);
+        let lo_sum = t1.zip_high(t1);
+        let hi_sum = t3.zip_high(t3);
+        let group_sum = lo_sum + hi_sum;
+        let carry_hi = self.carry + lo_sum;
+        let out0 = s0 + self.carry;
+        let out1 = t1 + self.carry;
+        let out2 = s2 + carry_hi;
+        let out3 = t3 + carry_hi;
+        self.carry += group_sum;
+        out0.bitcast::<u8x16<S>>().store_slice(&mut dst[0..16]);
+        out1.bitcast::<u8x16<S>>().store_slice(&mut dst[16..32]);
+        out2.bitcast::<u8x16<S>>().store_slice(&mut dst[32..48]);
+        out3.bitcast::<u8x16<S>>().store_slice(&mut dst[48..64]);
+    }
+
+    #[inline(always)]
+    fn finish_simd(self, _simd: S) -> u64 {
+        self.carry[0]
+    }
+}
+
+impl PackedU64SinkFactory for DeltaU64Factory {
+    const MAX_BIT_WIDTH: u8 = 57;
+    type Group = [u8; 64];
+    type State = u64;
+    type Sink<S: Simd> = DeltaU64Sink<S>;
+    type Output = u64;
+
+    #[inline(always)]
+    fn create<S: Simd>(&self, simd: S) -> Self::Sink<S> {
+        DeltaU64Sink {
+            min_v: u64x2::splat(simd, self.min_delta),
+            zero: u64x2::splat(simd, 0),
+            carry: u64x2::splat(simd, self.prev),
+        }
+    }
+
+    #[inline(always)]
+    fn apply_simd(&mut self, state: u64) {
+        self.prev = state;
+    }
+
+    #[inline(always)]
+    fn emit_scalar_group(&mut self, dst: &mut [u8; 64], values: [u64; 8]) {
+        let mut lanes = [[0_u8; 8]; 8];
+        self.prev = write_delta_group(values, self.min_delta, self.prev, &mut lanes);
+        dst.copy_from_slice(lanes.as_flattened());
+    }
+
+    #[inline(always)]
+    fn finish(self) -> u64 {
+        self.prev
+    }
+}
+
+fn unpack_delta_u64_groups(
+    src: &[u8],
+    dst: &mut [u8],
+    bit_width: u8,
+    min_delta: u64,
+    prev: u64,
+) -> u64 {
+    assert!(dst.len().is_multiple_of(64));
+    let (dst_groups, _) = dst.as_chunks_mut::<64>();
+    drive_packed_u64(
+        src,
+        dst_groups,
+        bit_width,
+        DeltaU64Factory { min_delta, prev },
+    )
+}
+
+#[inline(never)]
+fn fill_delta_const_u64(dst: &mut [u8], min_delta: u64, prev: u64) -> u64 {
+    assert!(dst.len().is_multiple_of(64));
+    let (dst_groups, _) = dst.as_chunks_mut::<64>();
+    if dst_groups.is_empty() {
+        return prev;
+    }
+    if cfg!(target_endian = "little") {
+        #[inline(always)]
+        fn run<S: Simd>(simd: S, dst_groups: &mut [[u8; 64]], min_delta: u64, prev: u64) {
+            let step2 = u64x2::splat(simd, min_delta.wrapping_mul(2));
+            let step8 = u64x2::splat(simd, min_delta.wrapping_mul(8));
+            let mut v0 = u64x2::load_array_ref(
+                simd,
+                &[
+                    prev.wrapping_add(min_delta),
+                    prev.wrapping_add(min_delta.wrapping_mul(2)),
+                ],
+            );
+            let mut v1 = v0 + step2;
+            let mut v2 = v1 + step2;
+            let mut v3 = v2 + step2;
+            for dst_group in dst_groups {
+                v0.bitcast::<u8x16<S>>().store_slice(&mut dst_group[0..16]);
+                v1.bitcast::<u8x16<S>>().store_slice(&mut dst_group[16..32]);
+                v2.bitcast::<u8x16<S>>().store_slice(&mut dst_group[32..48]);
+                v3.bitcast::<u8x16<S>>().store_slice(&mut dst_group[48..64]);
+                v0 += step8;
+                v1 += step8;
+                v2 += step8;
+                v3 += step8;
+            }
+        }
+        let level = Level::new();
+        dispatch!(level, simd => run(simd, dst_groups, min_delta, prev));
+        return prev
+            .wrapping_add(min_delta.wrapping_mul((dst_groups.len() as u64).wrapping_mul(8)));
+    }
+    let mut acc = prev;
+    let (lanes, _) = dst.as_chunks_mut::<8>();
+    for slot in lanes {
+        acc = acc.wrapping_add(min_delta);
+        *slot = acc.to_le_bytes();
+    }
+    acc
 }
 
 impl DeltaSlot<u32> for [u8; 1] {
@@ -689,6 +1109,27 @@ impl<T: DeltaInt, S: DeltaSlot<T>> DeltaSink<T> for WriteValues<'_, S> {
     }
 
     #[inline]
+    fn packed_groups(
+        &mut self,
+        packed: &[u8],
+        group_count: usize,
+        bit_width: u8,
+        min_delta: T,
+        last: T,
+    ) -> Option<T> {
+        let value_count = group_count * GROUP_VALUE_COUNT;
+        let next = S::unpack_delta_groups(
+            packed,
+            &mut self.dst[..value_count],
+            bit_width,
+            min_delta,
+            last,
+        )?;
+        let _ = self.next(value_count);
+        Some(next)
+    }
+
+    #[inline]
     fn full_width_groups(
         &mut self,
         groups: &[[T::Bytes; GROUP_VALUE_COUNT]],
@@ -708,12 +1149,22 @@ impl<T: DeltaInt, S: DeltaSlot<T>> DeltaSink<T> for WriteValues<'_, S> {
 
     #[inline]
     fn constant(&mut self, count: usize, min_delta: T, last: T) -> T {
+        let dst = self.next(count);
         if min_delta == T::default() {
-            self.next(count).fill(S::encode(last));
+            dst.fill(S::encode(last));
             return last;
         }
+        let whole = count - (count % GROUP_VALUE_COUNT);
         let mut last = last;
-        for value in self.next(count) {
+        let tail = if whole > 0
+            && let Some(next_last) = S::fill_constant_groups(&mut dst[..whole], min_delta, last)
+        {
+            last = next_last;
+            &mut dst[whole..]
+        } else {
+            dst
+        };
+        for value in tail {
             last = last.wrapping_add(min_delta);
             *value = S::encode(last);
         }
@@ -957,21 +1408,22 @@ impl<'a, V: DeltaEvalInt> EvalSink<'a, V> {
     }
 
     /// Pushes `bit_count` (`1..=8`) LSB-first match bits into `pending`, flushing whole
-    /// bytes once byte-aligned.
+    /// bytes once `pending` cannot fit another 8-bit push (`pending_bits > 56`).
     #[inline(always)]
     fn push_bits(&mut self, bits: u8, bit_count: u32) {
         debug_assert!(bit_count > 0 && bit_count <= 8);
         debug_assert!(bit_count == 8 || (bits >> bit_count) == 0);
+        debug_assert!(self.pending_bits <= 56);
         self.pending |= u64::from(bits) << self.pending_bits;
         self.pending_bits += bit_count;
-        if self.pending_bits >= 56 {
+        if self.pending_bits > 56 {
             self.flush_aligned();
         }
     }
 
     /// Aligns to a byte boundary once, then ANDs all complete bytes in `pending` directly
-    /// into `sel_bytes`.
-    #[inline]
+    /// into `sel_bytes`, using a 64-bit word AND when a full 8-byte word is ready.
+    #[inline(never)]
     fn flush_aligned(&mut self) {
         if self.pending_bits == 0 {
             return;
@@ -986,11 +1438,24 @@ impl<'a, V: DeltaEvalInt> EvalSink<'a, V> {
             self.flushed += align;
         }
         let full_bytes = (self.pending_bits >> 3) as usize;
-        if full_bytes > 0 {
+        if full_bytes == 8 {
+            let byte_pos = (self.sel_bit_offset + self.flushed as usize) >> 3;
+            let dst = &mut self.sel_bytes[byte_pos..byte_pos + 8];
+            let word = u64::from_le_bytes([
+                dst[0], dst[1], dst[2], dst[3], dst[4], dst[5], dst[6], dst[7],
+            ]);
+            dst.copy_from_slice(&(word & self.pending).to_le_bytes());
+            self.pending = 0;
+            self.pending_bits = 0;
+            self.flushed += 64;
+        } else if full_bytes > 0 {
             let byte_pos = (self.sel_bit_offset + self.flushed as usize) >> 3;
             let mask_bytes = self.pending.to_le_bytes();
-            for i in 0..full_bytes {
-                self.sel_bytes[byte_pos + i] &= mask_bytes[i];
+            for (dst, &mask) in self.sel_bytes[byte_pos..byte_pos + full_bytes]
+                .iter_mut()
+                .zip(&mask_bytes[..full_bytes])
+            {
+                *dst &= mask;
             }
             let bits_flushed = (full_bytes * 8) as u32;
             debug_assert!(bits_flushed < 64);
@@ -1044,39 +1509,41 @@ impl<V: DeltaEvalInt> DeltaSink<V::Wire> for EvalSink<'_, V> {
         self.push_bits(u8::from(self.op.eval(V::from_wire(value))), 1);
     }
 
-    #[inline]
+    #[inline(never)]
     fn deltas(&mut self, deltas: &[V::Wire], min_delta: V::Wire, last: V::Wire) -> V::Wire {
         let count_u32 = u32::try_from(deltas.len()).unwrap_or(u32::MAX);
         if !self.any_selected(count_u32) {
             self.skip_selection(count_u32);
             return SumValues.deltas(deltas, min_delta, last);
         }
+        let op = self.op;
         let (groups, rest) = deltas.as_chunks::<GROUP_VALUE_COUNT>();
         let mut last = last;
         for &group in groups {
             let partials = delta_group_partials(group, min_delta);
             let vals = partials.map(|p| V::from_wire(last.wrapping_add(p)));
-            self.push_bits(eval_ord_octet(vals, self.op), 8);
+            self.push_bits(eval_ord_octet(vals, op), 8);
             last = last.wrapping_add(partials[7]);
         }
         if !rest.is_empty() {
             let mut tail_byte = 0_u8;
             for (bit, &delta) in rest.iter().enumerate() {
                 last = last.wrapping_add(min_delta.wrapping_add(delta));
-                tail_byte |= u8::from(self.op.eval(V::from_wire(last))) << bit;
+                tail_byte |= u8::from(op.eval(V::from_wire(last))) << bit;
             }
             self.push_bits(tail_byte, rest.len() as u32);
         }
         last
     }
 
-    #[inline]
+    #[inline(never)]
     fn full_width_groups(
         &mut self,
         groups: &[[<V::Wire as DeltaInt>::Bytes; GROUP_VALUE_COUNT]],
         min_delta: V::Wire,
         last: V::Wire,
     ) -> V::Wire {
+        let op = self.op;
         let mut last = last;
         for chunk in groups.chunks(UNPACK_VALUE_COUNT / GROUP_VALUE_COUNT) {
             let chunk_vals = u32::try_from(chunk.len() * GROUP_VALUE_COUNT).unwrap_or(u32::MAX);
@@ -1089,14 +1556,14 @@ impl<V: DeltaEvalInt> DeltaSink<V::Wire> for EvalSink<'_, V> {
                 let group = raw_group.map(V::Wire::from_le);
                 let partials = delta_group_partials(group, min_delta);
                 let vals = partials.map(|p| V::from_wire(last.wrapping_add(p)));
-                self.push_bits(eval_ord_octet(vals, self.op), 8);
+                self.push_bits(eval_ord_octet(vals, op), 8);
                 last = last.wrapping_add(partials[7]);
             }
         }
         last
     }
 
-    #[inline]
+    #[inline(never)]
     fn constant(&mut self, count: usize, min_delta: V::Wire, last: V::Wire) -> V::Wire {
         let count_u32 = u32::try_from(count).unwrap_or(u32::MAX);
         let end_last = last.wrapping_add(min_delta.wrapping_mul_count(count));
@@ -1104,9 +1571,10 @@ impl<V: DeltaEvalInt> DeltaSink<V::Wire> for EvalSink<'_, V> {
             self.skip_selection(count_u32);
             return end_last;
         }
+        let op = self.op;
         // O(1) constant run or monotonic arithmetic-progression miniblock pruning.
         if let Some((lo, hi)) = V::progression_bounds(last, min_delta, count) {
-            match eval_closed_range(lo, hi, self.op) {
+            match eval_closed_range(lo, hi, op) {
                 Some(true) => {
                     self.skip_selection(count_u32);
                     return end_last;
@@ -1135,7 +1603,7 @@ impl<V: DeltaEvalInt> DeltaSink<V::Wire> for EvalSink<'_, V> {
                 let mut byte = 0_u8;
                 for bit in 0..octet {
                     cur = cur.wrapping_add(min_delta);
-                    byte |= u8::from(self.op.eval(V::from_wire(cur))) << bit;
+                    byte |= u8::from(op.eval(V::from_wire(cur))) << bit;
                 }
                 self.push_bits(byte, octet as u32);
                 idx += octet;
@@ -1232,6 +1700,7 @@ fn check_bit_width<T: DeltaInt>(bit_width: u8) -> Result<(), DeltaError> {
 /// Unpacks the group at `position` of `input`, of which the first `value_count` (`1..=8`)
 /// values are needed, padding it with zeros when `input` ends inside it after those
 /// values' bits.
+#[inline(never)]
 fn unpack_group<T: DeltaInt>(
     input: &[u8],
     position: usize,

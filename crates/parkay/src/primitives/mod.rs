@@ -2,7 +2,7 @@
 //! byte copies, and validity-guided spreading.
 //!
 //! Nothing in this module knows about Parquet pages, Thrift, metadata, or encodings;
-//! it depends only on `std`.
+//! it depends only on `std` and `fearless_simd`.
 
 pub(crate) mod bitmap;
 pub(crate) mod bitpack;
@@ -18,11 +18,15 @@ pub(crate) use bitmap::{
     keep_first_n_ones, next_bit_run, not_bits_in_place, or_bits_in_place, select_bit,
     select_nth_one, selection_stats, write_word_bits,
 };
+pub(crate) use bitpack::{
+    PackedU32Sink, PackedU32SinkFactory, PackedU64Sink, PackedU64SinkFactory, drive_packed_u32,
+    drive_packed_u64, unpack_group_padded, unpack_groups_checked_le_bytes_u16,
+    unpack_groups_checked_le_bytes_u32, unpack_groups_checked_u8, unpack_groups_checked_u32,
+    unpack_groups_le_bytes_u16, unpack_groups_le_bytes_u32, unpack_groups_u8, unpack_groups_u32,
+    unpack_groups_u64,
+};
 #[cfg(test)]
 pub(crate) use bitpack::{pack_lsb_u32, pack_lsb_u64};
-pub(crate) use bitpack::{
-    unpack_group_padded, unpack_groups_u8, unpack_groups_u32, unpack_groups_u64,
-};
 pub(crate) use bytes::{FIXED_COPY_LEN, copy_bytes_slack, copy_prefix_within};
 pub(crate) use spread::{
     SPREAD_PACKED, for_each_set_run, spread_bits, spread_mapped, spread_values,

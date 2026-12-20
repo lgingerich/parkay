@@ -135,12 +135,12 @@ fn ensure_scratch(scratch: &mut Vec<u8>, size: usize) -> &mut [u8] {
 /// Ensures `scratch` is uniquely owned and at least `size` bytes long, returning
 /// `&mut scratch[..size]`.
 ///
-/// When `Arc::get_mut` succeeds (`strong_count == 1`), reuses the existing `Vec<u8>` in
-/// place via [`ensure_scratch`] with zero allocations and zero zero-fill. When a live
+/// When `scratch` is uniquely owned (`strong_count == 1`), reuses the existing `Vec<u8>`
+/// in place via [`ensure_scratch`] with zero allocations and zero zero-fill. When a live
 /// `ViewBuffer` still shares the previous page (`strong_count > 1`), allocates a fresh
 /// `Arc<Vec<u8>>` of `size` bytes.
 pub(crate) fn ensure_scratch_arc(scratch: &mut Arc<Vec<u8>>, size: usize) -> &mut [u8] {
-    if Arc::get_mut(scratch).is_none() {
+    if Arc::strong_count(scratch) != 1 || Arc::weak_count(scratch) != 0 {
         *scratch = Arc::new(vec![0_u8; size]);
     }
     if let Some(vec) = Arc::get_mut(scratch) {
@@ -148,6 +148,27 @@ pub(crate) fn ensure_scratch_arc(scratch: &mut Arc<Vec<u8>>, size: usize) -> &mu
     } else {
         debug_assert!(false, "freshly allocated Arc has strong_count == 1");
         &mut []
+    }
+}
+
+/// Rotates a 2-slot alternating `Arc<Vec<u8>>` pair when `primary` is still shared by a
+/// live `ViewBuffer` (`strong_count > 1`).
+///
+/// If `spare` is already uniquely owned (`strong_count == 1`), swaps `primary` and `spare`
+/// so the next page reuses `spare`'s capacity in place with zero allocations. Otherwise
+/// stashes `primary` in `spare` and replaces `primary` with an empty `Arc` ready to grow.
+#[inline]
+pub(crate) fn rotate_scratch_arc(primary: &mut Arc<Vec<u8>>, spare: &mut Option<Arc<Vec<u8>>>) {
+    if Arc::strong_count(primary) <= 1 {
+        return;
+    }
+    if let Some(spare_arc) = spare.as_mut()
+        && Arc::strong_count(spare_arc) == 1
+    {
+        std::mem::swap(primary, spare_arc);
+    } else {
+        let prev = std::mem::replace(primary, Arc::new(Vec::new()));
+        *spare = Some(prev);
     }
 }
 
@@ -342,5 +363,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!(layout.values_size(), 5);
+    }
+
+    #[test]
+    fn rotate_scratch_arc_reuses_two_slots_without_reallocating() {
+        let mut primary = Arc::new(Vec::new());
+        let mut spare: Option<Arc<Vec<u8>>> = None;
+
+        // Unshared primary stays in place and never populates `spare`.
+        let buf1 = ensure_scratch_arc(&mut primary, 64);
+        buf1.fill(1);
+        let ptr1 = primary.as_ptr();
+        rotate_scratch_arc(&mut primary, &mut spare);
+        assert!(spare.is_none());
+        assert_eq!(primary.as_ptr(), ptr1);
+
+        // Page 1 is shared with a live `ViewBuffer`: rotation stashes it in `spare`.
+        let held_page1 = Arc::clone(&primary);
+        rotate_scratch_arc(&mut primary, &mut spare);
+        assert!(spare.is_some());
+        let buf2 = ensure_scratch_arc(&mut primary, 64);
+        buf2.fill(2);
+        let ptr2 = primary.as_ptr();
+        assert_ne!(ptr2, ptr1);
+
+        // Once page 1's `ViewBuffer` drops while page 2 is held, rotation reuses page 1's
+        // exact backing allocation (`ptr1`) with zero reallocation.
+        drop(held_page1);
+        let held_page2 = Arc::clone(&primary);
+        rotate_scratch_arc(&mut primary, &mut spare);
+        let buf3 = ensure_scratch_arc(&mut primary, 64);
+        buf3.fill(3);
+        assert_eq!(primary.as_ptr(), ptr1);
+        assert_eq!(held_page2.as_slice(), &[2; 64]);
+        drop(held_page2);
     }
 }

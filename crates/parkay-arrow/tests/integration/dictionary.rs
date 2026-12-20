@@ -447,6 +447,7 @@ fn arrow_cast_dict_to_strings(arr: &ArrayRef) -> Vec<Option<String>> {
             DataType::Int32 => unpack!(Int32Type),
             DataType::UInt32 => unpack!(UInt32Type),
             DataType::Int64 => unpack!(Int64Type),
+            DataType::UInt64 => unpack!(arrow_array::types::UInt64Type),
             other => panic!("unexpected key type {other}"),
         },
         other => panic!("expected dictionary, got {other}"),
@@ -629,4 +630,113 @@ fn fallback_dictionary_in_optional_struct_does_not_synthesize_phantom_entry() {
         .unwrap();
     assert_eq!(out_dict2.values().len(), 0);
     assert_eq!(out_dict2.null_count(), 3);
+}
+
+#[test]
+fn dictionary_preserved_zero_copy_width_all_key_types_and_cardinalities() {
+    use arrow_array::types::UInt64Type;
+
+    // Cover all 8 Arrow dictionary key types (including UInt64) across both nullable and
+    // non-nullable columns, with small (<= 256) and medium (> 256) dictionaries so
+    // `min_dictionary_code_width` exercises U8, U16, and U32 direct unpacking.
+    fn dict_strings_non_null<K: arrow_array::types::ArrowDictionaryKeyType>(
+        rows: usize,
+        cardinality: usize,
+    ) -> DictionaryArray<K> {
+        let vocab: Vec<String> = (0..cardinality).map(|i| format!("entry-{i:04}")).collect();
+        let mut builder = arrow_array::builder::StringDictionaryBuilder::<K>::new();
+        for i in 0..rows {
+            builder.append_value(&vocab[(i * 7) % cardinality]);
+        }
+        builder.finish()
+    }
+
+    let rows = 512;
+    let columns: Vec<(&str, bool, ArrayRef)> = vec![
+        (
+            "d_i8_nn",
+            false,
+            Arc::new(dict_strings_non_null::<Int8Type>(rows, 16)),
+        ),
+        (
+            "d_u8_nn",
+            false,
+            Arc::new(dict_strings_non_null::<UInt8Type>(rows, 200)),
+        ),
+        (
+            "d_i16_small",
+            true,
+            Arc::new(dict_strings::<Int16Type>(rows, 32)),
+        ),
+        (
+            "d_u16_small",
+            false,
+            Arc::new(dict_strings_non_null::<UInt16Type>(rows, 32)),
+        ),
+        (
+            "d_i16_med",
+            true,
+            Arc::new(dict_strings::<Int16Type>(rows, 300)),
+        ),
+        (
+            "d_u16_med",
+            false,
+            Arc::new(dict_strings_non_null::<UInt16Type>(rows, 300)),
+        ),
+        (
+            "d_i32_small",
+            true,
+            Arc::new(dict_strings::<Int32Type>(rows, 24)),
+        ),
+        (
+            "d_u32_small",
+            false,
+            Arc::new(dict_strings_non_null::<UInt32Type>(rows, 24)),
+        ),
+        (
+            "d_i32_med",
+            true,
+            Arc::new(dict_strings::<Int32Type>(rows, 350)),
+        ),
+        (
+            "d_u32_med",
+            false,
+            Arc::new(dict_strings_non_null::<UInt32Type>(rows, 350)),
+        ),
+        (
+            "d_i64_small",
+            true,
+            Arc::new(dict_strings::<Int64Type>(rows, 18)),
+        ),
+        (
+            "d_u64_small",
+            false,
+            Arc::new(dict_strings_non_null::<UInt64Type>(rows, 18)),
+        ),
+    ];
+    let fields: Vec<Field> = columns
+        .iter()
+        .map(|(name, nullable, arr)| Field::new(*name, arr.data_type().clone(), *nullable))
+        .collect();
+    let arrays: Vec<ArrayRef> = columns.into_iter().map(|(_, _, arr)| arr).collect();
+    let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).unwrap();
+
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(true)
+        .set_writer_version(WriterVersion::PARQUET_2_0)
+        .build();
+    let bytes = write_batch(&batch, Some(props));
+    let expected = read_arrow_rs(bytes.clone(), 128);
+    let actual = read_parkay(bytes, 128);
+
+    assert_eq!(actual.schema(), expected.schema());
+    assert_eq!(actual.num_rows(), expected.num_rows());
+    for col in 0..actual.num_columns() {
+        assert_eq!(
+            arrow_cast_dict_to_strings(actual.column(col)),
+            arrow_cast_dict_to_strings(expected.column(col)),
+            "column {} mismatch",
+            actual.schema().field(col).name()
+        );
+    }
 }

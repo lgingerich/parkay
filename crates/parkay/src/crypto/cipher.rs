@@ -9,7 +9,7 @@ use aes::{Aes128, Aes192, Aes256};
 use aes_gcm::aead::consts::U12;
 use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::{Aes128Gcm, Aes256Gcm, AesGcm, Nonce, Tag};
-use ctr::cipher::{KeyIvInit, StreamCipher};
+use ctr::cipher::{InnerIvInit, StreamCipher};
 
 use crate::errors::CryptoError;
 
@@ -104,6 +104,156 @@ impl TryFrom<&[u8]> for AesKey {
     }
 }
 
+/// Pre-expanded AES-GCM cipher (round-key schedule and GHASH table) reusable across
+/// modules in a column chunk.
+///
+/// [`fmt::Debug`] is redacted so expanded key material never appears in logs.
+pub(crate) enum AesGcmCipher {
+    Aes128(Aes128Gcm),
+    Aes192(Aes192Gcm),
+    Aes256(Aes256Gcm),
+}
+
+impl fmt::Debug for AesGcmCipher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let bits = match self {
+            Self::Aes128(_) => 128,
+            Self::Aes192(_) => 192,
+            Self::Aes256(_) => 256,
+        };
+        write!(f, "AesGcmCipher({bits}-bit, [REDACTED])")
+    }
+}
+
+impl From<AesKey> for AesGcmCipher {
+    fn from(key: AesKey) -> Self {
+        Self::new(&key)
+    }
+}
+
+impl AesGcmCipher {
+    /// Expands `key` into a reusable AES-GCM cipher schedule.
+    #[must_use]
+    pub(crate) fn new(key: &AesKey) -> Self {
+        match key {
+            AesKey::Aes128(k) => Self::Aes128(Aes128Gcm::new(k.into())),
+            AesKey::Aes192(k) => Self::Aes192(Aes192Gcm::new(k.into())),
+            AesKey::Aes256(k) => Self::Aes256(Aes256Gcm::new(k.into())),
+        }
+    }
+
+    /// Decrypts an unframed AES-GCM buffer (`nonce(12) || ciphertext || tag(16)`) into `out`.
+    pub(crate) fn decrypt_raw(
+        &self,
+        aad: &[u8],
+        nonce_ciphertext_tag: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), CryptoError> {
+        let min_len = NONCE_SIZE + TAG_SIZE;
+        if nonce_ciphertext_tag.len() < min_len {
+            out.clear();
+            return Err(CryptoError::TruncatedPayload {
+                needed: u32::try_from(min_len).unwrap_or(u32::MAX),
+                available: u32::try_from(nonce_ciphertext_tag.len()).unwrap_or(u32::MAX),
+            });
+        }
+        let nonce = Nonce::from_slice(&nonce_ciphertext_tag[..NONCE_SIZE]);
+        let tag_start = nonce_ciphertext_tag.len() - TAG_SIZE;
+        let ciphertext = &nonce_ciphertext_tag[NONCE_SIZE..tag_start];
+        let tag = Tag::from_slice(&nonce_ciphertext_tag[tag_start..]);
+
+        out.clear();
+        out.extend_from_slice(ciphertext);
+        let result = match self {
+            Self::Aes128(cipher) => cipher.decrypt_in_place_detached(nonce, aad, out, tag),
+            Self::Aes192(cipher) => cipher.decrypt_in_place_detached(nonce, aad, out, tag),
+            Self::Aes256(cipher) => cipher.decrypt_in_place_detached(nonce, aad, out, tag),
+        };
+        if result.is_err() {
+            out.clear();
+            return Err(CryptoError::AuthenticationFailed);
+        }
+        Ok(())
+    }
+
+    /// Decrypts a length-prefixed AES-GCM module from the start of `input` into `out`,
+    /// returning the total bytes consumed from `input`.
+    pub(crate) fn decrypt_framed(
+        &self,
+        aad: &[u8],
+        input: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<usize, CryptoError> {
+        let (body, consumed) = split_framed_payload(input, NONCE_SIZE + TAG_SIZE)?;
+        self.decrypt_raw(aad, body, out)?;
+        Ok(consumed)
+    }
+}
+
+/// Pre-expanded AES block cipher reusable across AES-CTR page payloads in a column chunk.
+///
+/// [`fmt::Debug`] is redacted so expanded key material never appears in logs.
+pub(crate) enum AesCtrCipher {
+    Aes128(Aes128),
+    Aes192(Aes192),
+    Aes256(Aes256),
+}
+
+impl fmt::Debug for AesCtrCipher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let bits = match self {
+            Self::Aes128(_) => 128,
+            Self::Aes192(_) => 192,
+            Self::Aes256(_) => 256,
+        };
+        write!(f, "AesCtrCipher({bits}-bit, [REDACTED])")
+    }
+}
+
+impl AesCtrCipher {
+    /// Expands `key` into a reusable AES block cipher for CTR mode.
+    #[must_use]
+    pub(crate) fn new(key: &AesKey) -> Self {
+        match key {
+            AesKey::Aes128(k) => Self::Aes128(Aes128::new(k.into())),
+            AesKey::Aes192(k) => Self::Aes192(Aes192::new(k.into())),
+            AesKey::Aes256(k) => Self::Aes256(Aes256::new(k.into())),
+        }
+    }
+
+    /// Decrypts a length-prefixed AES-CTR payload from the start of `input` into `out`,
+    /// returning the total bytes consumed from `input`.
+    pub(crate) fn decrypt_framed(
+        &self,
+        input: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<usize, CryptoError> {
+        let (body, consumed) = split_framed_payload(input, NONCE_SIZE)?;
+        let mut iv = [0_u8; 16];
+        iv[..NONCE_SIZE].copy_from_slice(&body[..NONCE_SIZE]);
+        iv[15] = 1;
+        let ciphertext = &body[NONCE_SIZE..];
+
+        out.clear();
+        out.extend_from_slice(ciphertext);
+        match self {
+            Self::Aes128(cipher) => {
+                Aes128Ctr32Be::from_core(ctr::CtrCore::inner_iv_init(cipher.clone(), &iv.into()))
+                    .apply_keystream(out);
+            }
+            Self::Aes192(cipher) => {
+                Aes192Ctr32Be::from_core(ctr::CtrCore::inner_iv_init(cipher.clone(), &iv.into()))
+                    .apply_keystream(out);
+            }
+            Self::Aes256(cipher) => {
+                Aes256Ctr32Be::from_core(ctr::CtrCore::inner_iv_init(cipher.clone(), &iv.into()))
+                    .apply_keystream(out);
+            }
+        }
+        Ok(consumed)
+    }
+}
+
 /// Decrypts an unframed AES-GCM buffer (`nonce(12) || ciphertext || tag(16)`) into `out`.
 ///
 /// Clears `out` before writing. On error, `out` is cleared so partial plaintext is never
@@ -120,37 +270,7 @@ pub fn decrypt_gcm_raw(
     nonce_ciphertext_tag: &[u8],
     out: &mut Vec<u8>,
 ) -> Result<(), CryptoError> {
-    let min_len = NONCE_SIZE + TAG_SIZE;
-    if nonce_ciphertext_tag.len() < min_len {
-        out.clear();
-        return Err(CryptoError::TruncatedPayload {
-            needed: u32::try_from(min_len).unwrap_or(u32::MAX),
-            available: u32::try_from(nonce_ciphertext_tag.len()).unwrap_or(u32::MAX),
-        });
-    }
-    let nonce = Nonce::from_slice(&nonce_ciphertext_tag[..NONCE_SIZE]);
-    let tag_start = nonce_ciphertext_tag.len() - TAG_SIZE;
-    let ciphertext = &nonce_ciphertext_tag[NONCE_SIZE..tag_start];
-    let tag = Tag::from_slice(&nonce_ciphertext_tag[tag_start..]);
-
-    out.clear();
-    out.extend_from_slice(ciphertext);
-    let result = match key {
-        AesKey::Aes128(k) => {
-            Aes128Gcm::new(k.into()).decrypt_in_place_detached(nonce, aad, out, tag)
-        }
-        AesKey::Aes192(k) => {
-            Aes192Gcm::new(k.into()).decrypt_in_place_detached(nonce, aad, out, tag)
-        }
-        AesKey::Aes256(k) => {
-            Aes256Gcm::new(k.into()).decrypt_in_place_detached(nonce, aad, out, tag)
-        }
-    };
-    if result.is_err() {
-        out.clear();
-        return Err(CryptoError::AuthenticationFailed);
-    }
-    Ok(())
+    AesGcmCipher::new(key).decrypt_raw(aad, nonce_ciphertext_tag, out)
 }
 
 /// Decrypts a length-prefixed AES-GCM module (`len(u32 LE) || nonce(12) || ciphertext || tag(16)`)
@@ -188,20 +308,7 @@ pub fn decrypt_ctr_framed(
     input: &[u8],
     out: &mut Vec<u8>,
 ) -> Result<usize, CryptoError> {
-    let (body, consumed) = split_framed_payload(input, NONCE_SIZE)?;
-    let mut iv = [0_u8; 16];
-    iv[..NONCE_SIZE].copy_from_slice(&body[..NONCE_SIZE]);
-    iv[15] = 1;
-    let ciphertext = &body[NONCE_SIZE..];
-
-    out.clear();
-    out.extend_from_slice(ciphertext);
-    match key {
-        AesKey::Aes128(k) => Aes128Ctr32Be::new(k.into(), &iv.into()).apply_keystream(out),
-        AesKey::Aes192(k) => Aes192Ctr32Be::new(k.into(), &iv.into()).apply_keystream(out),
-        AesKey::Aes256(k) => Aes256Ctr32Be::new(k.into(), &iv.into()).apply_keystream(out),
-    }
-    Ok(consumed)
+    AesCtrCipher::new(key).decrypt_framed(input, out)
 }
 
 /// Verifies the 28-byte AES-GCM signature (`nonce(12) || tag(16)`) trailing a plaintext
@@ -284,6 +391,8 @@ fn split_framed_payload(input: &[u8], min_body_len: usize) -> Result<(&[u8], usi
 
 #[cfg(test)]
 mod tests {
+    use ctr::cipher::KeyIvInit;
+
     use super::*;
     use crate::crypto::aad::{FileAad, ModuleType};
 

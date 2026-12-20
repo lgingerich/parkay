@@ -308,19 +308,22 @@ impl ActiveChunk {
         allow_borrowed_view: bool,
     ) -> Result<(u32, Option<Stopped>), ReadError> {
         let page_rows = page_selection.row_count();
-        let mut done = 0_u32;
-        if done < page_rows {
-            let (is_selected, run_len) = page_selection.next_run(done, page_rows - done);
-            if !is_selected {
-                self.skip_active_page_rows(run_len);
-                done += run_len;
-            }
+        if page_rows == 0 {
+            return Ok((0, None));
         }
-        if done == page_rows {
-            return Ok((done, None));
+        let mut done = 0_u32;
+        let (first_selected, mut run_len) = page_selection.next_run(0, page_rows);
+        if !first_selected {
+            self.skip_active_page_rows(run_len);
+            done += run_len;
+            if done == page_rows {
+                return Ok((done, None));
+            }
+            let (next_selected, next_len) = page_selection.next_run(done, page_rows - done);
+            debug_assert!(next_selected);
+            run_len = next_len;
         }
         if batch.slots_left() == 0 {
-            let (_, run_len) = page_selection.next_run(done, page_rows - done);
             let stop = batch.output_full_for(batch.limiting_buffer(), run_len);
             return Ok((done, Some(stop)));
         }
@@ -336,24 +339,26 @@ impl ActiveChunk {
             Ok(run) => run,
             Err(stop) => return Ok((done, Some(stop))),
         };
+        let is_variable = matches!(
+            plan.values_layout(),
+            ValuesLayout::Variable | ValuesLayout::LargeVariable | ValuesLayout::View
+        );
         let mut stop = None;
-        while done < page_rows {
-            let (is_selected, run_len) = page_selection.next_run(done, page_rows - done);
-            if !is_selected {
-                run.skip(run_len);
-                done += run_len;
-                continue;
-            }
+        // Bounded: every pass decodes a non-empty selected run (or stops on `OutputFull`)
+        // and advances past any following unselected run.
+        loop {
             let mut run_done = 0_u32;
             while run_done < run_len {
                 let remaining = run_len - run_done;
-                if batch.slots_left() == 0 {
+                let slots_left = batch.slots_left();
+                if slots_left == 0 {
                     stop = Some(batch.output_full_for(batch.limiting_buffer(), remaining));
                     break;
                 }
-                let slot_count = remaining
-                    .min(batch.slots_left())
-                    .min(batch.variable_step_slot_cap());
+                let mut slot_count = remaining.min(slots_left);
+                if is_variable {
+                    slot_count = slot_count.min(batch.variable_step_slot_cap());
+                }
                 let decoded = run.read_step(plan, batch.step(slot_count, allow_borrowed_view))?;
                 batch.advance(&decoded);
                 run_done += decoded.slots;
@@ -366,8 +371,21 @@ impl ActiveChunk {
                     break;
                 }
             }
-            if stop.is_some() {
+            if stop.is_some() || done == page_rows {
                 break;
+            }
+            let (is_selected, next_len) = page_selection.next_run(done, page_rows - done);
+            if is_selected {
+                run_len = next_len;
+            } else {
+                run.skip(next_len);
+                done += next_len;
+                if done == page_rows {
+                    break;
+                }
+                let (sel, sel_len) = page_selection.next_run(done, page_rows - done);
+                debug_assert!(sel);
+                run_len = sel_len;
             }
         }
         let _ = run;

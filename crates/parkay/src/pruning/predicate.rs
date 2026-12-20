@@ -146,14 +146,29 @@ impl From<[u8; 12]> for Value<'_> {
     }
 }
 
+/// Comparison semantics for floating-point predicates (`FLOAT`, `DOUBLE`, `FLOAT16`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum FloatOrder {
+    /// IEEE 754 / SQL partial order: `-0.0 == +0.0`, and `NaN` evaluates to false for
+    /// `=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, and `IN`, and true for `!=`.
+    #[default]
+    Sql,
+    /// IEEE 754 `totalOrder` (`-NaN < -∞ < ... < -0.0 < +0.0 < ... < +∞ < +NaN`),
+    /// matching Arrow (`arrow-ord`) and `DataFusion` floating-point comparison semantics.
+    Total,
+}
+
 /// A single-column filter predicate evaluated against row-group statistics, page indexes,
-/// or Bloom filters.
+/// Bloom filters, or encoded column pages.
 ///
-/// Floating-point comparisons follow IEEE 754 / SQL semantics: `-0.0 == +0.0`, and `NaN`
-/// evaluates to false for [`Eq`](Self::Eq), [`Lt`](Self::Lt), [`LtEq`](Self::LtEq),
-/// [`Gt`](Self::Gt), [`GtEq`](Self::GtEq), [`Between`](Self::Between), and
-/// [`In`](Self::In), and to true for [`NotEq`](Self::NotEq). Null values never match any
-/// value comparison and match only [`IsNull`](Self::IsNull).
+/// Floating-point comparisons default to [`FloatOrder::Sql`] (IEEE 754 / SQL partial
+/// order: `-0.0 == +0.0`, `NaN` evaluates to false for [`Eq`](Self::Eq), [`Lt`](Self::Lt),
+/// [`LtEq`](Self::LtEq), [`Gt`](Self::Gt), [`GtEq`](Self::GtEq),
+/// [`Between`](Self::Between), and [`In`](Self::In), and to true for
+/// [`NotEq`](Self::NotEq)), and may be switched to [`FloatOrder::Total`] on
+/// [`ColumnPruner`](super::ColumnPruner), [`ReadOptions`](crate::column::ReadOptions), or
+/// [`ColumnReader`](crate::column::ColumnReader). Null values never match any value
+/// comparison and match only [`IsNull`](Self::IsNull).
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum Predicate<'a> {
@@ -234,36 +249,84 @@ pub enum PruneResult {
     MayMatch,
 }
 
+/// Returns the index of the first occurrence of `byte` in `bytes`, scanning 16 bytes
+/// (2×8-byte SWAR zero-byte test) per iteration for inputs of 8+ bytes.
+#[inline]
+fn find_byte(bytes: &[u8], byte: u8) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+
+    if bytes.len() < 8 {
+        return bytes.iter().position(|&b| b == byte);
+    }
+
+    let splat = u64::from(byte) * LO;
+    let (words, tail) = bytes.as_chunks::<8>();
+    let (pairs, rem_words) = words.as_chunks::<2>();
+    let mut base = 0_usize;
+
+    for &[c0, c1] in pairs {
+        let x0 = u64::from_le_bytes(c0) ^ splat;
+        let x1 = u64::from_le_bytes(c1) ^ splat;
+        let m0 = x0.wrapping_sub(LO) & !x0 & HI;
+        let m1 = x1.wrapping_sub(LO) & !x1 & HI;
+        if (m0 | m1) != 0 {
+            if m0 != 0 {
+                return Some(base + (m0.trailing_zeros() >> 3) as usize);
+            }
+            return Some(base + 8 + (m1.trailing_zeros() >> 3) as usize);
+        }
+        base += 16;
+    }
+
+    for &chunk in rem_words {
+        let x = u64::from_le_bytes(chunk) ^ splat;
+        let m = x.wrapping_sub(LO) & !x & HI;
+        if m != 0 {
+            return Some(base + (m.trailing_zeros() >> 3) as usize);
+        }
+        base += 8;
+    }
+
+    for (offset, &b) in tail.iter().enumerate() {
+        if b == byte {
+            return Some(base + offset);
+        }
+    }
+    None
+}
+
 /// Returns `true` if `haystack` contains `needle` (optionally ASCII case-insensitive).
 #[inline]
 #[must_use]
 pub fn bytes_contains(haystack: &[u8], needle: &[u8], ignore_ascii_case: bool) -> bool {
-    if needle.is_empty() {
+    let Some((&first, rest)) = needle.split_first() else {
         return true;
-    }
+    };
     if needle.len() > haystack.len() {
         return false;
     }
-    let first = needle[0];
     let limit = haystack.len() - needle.len();
     if ignore_ascii_case {
         let mut i = 0;
         while i <= limit {
             if haystack[i].eq_ignore_ascii_case(&first)
-                && haystack[i..i + needle.len()].eq_ignore_ascii_case(needle)
+                && haystack[i + 1..i + needle.len()].eq_ignore_ascii_case(rest)
             {
                 return true;
             }
             i += 1;
         }
-    } else {
-        let mut i = 0;
-        while i <= limit {
-            if haystack[i] == first && &haystack[i..i + needle.len()] == needle {
-                return true;
-            }
-            i += 1;
+        return false;
+    }
+    let search = &haystack[..=limit];
+    let mut pos = 0_usize;
+    while let Some(offset) = find_byte(&search[pos..], first) {
+        let start = pos + offset;
+        if rest.is_empty() || &haystack[start + 1..start + needle.len()] == rest {
+            return true;
         }
+        pos = start + 1;
     }
     false
 }
@@ -357,4 +420,88 @@ pub fn bytes_like_match(haystack: &[u8], pattern: &[u8], ignore_ascii_case: bool
         p += 1;
     }
     p == pattern.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bytes_contains_empty_and_length_edges() {
+        assert!(bytes_contains(b"", b"", false));
+        assert!(bytes_contains(b"abc", b"", false));
+        assert!(bytes_contains(b"", b"", true));
+        assert!(!bytes_contains(b"", b"a", false));
+        assert!(!bytes_contains(b"ab", b"abc", false));
+        assert!(bytes_contains(b"abc", b"abc", false));
+        assert!(!bytes_contains(b"abc", b"abd", false));
+    }
+
+    #[test]
+    fn bytes_contains_single_and_multi_byte_at_every_swar_boundary() {
+        let len = 96;
+        let offsets = [0, 1, 7, 8, 9, 15, 16, 17, 23, 24, 31, 32, 63, 64, 92, 95];
+
+        for &pos in &offsets {
+            let mut haystack = vec![b'.'; len];
+            haystack[pos] = b'X';
+            assert!(bytes_contains(&haystack, b"X", false), "single at {pos}");
+            assert!(!bytes_contains(&haystack, b"Y", false), "absent at {pos}");
+            assert!(bytes_contains(&haystack, b"x", true), "icase at {pos}");
+
+            if pos + 4 <= len {
+                haystack[pos..pos + 4].copy_from_slice(b"NEED");
+                assert!(bytes_contains(&haystack, b"NEED", false), "multi at {pos}");
+                assert!(
+                    !bytes_contains(&haystack, b"NEEX", false),
+                    "mismatch at {pos}"
+                );
+                assert!(bytes_contains(&haystack, b"need", true), "icase at {pos}");
+            }
+        }
+    }
+
+    #[test]
+    fn bytes_contains_near_matches_and_swar_borrow_edges() {
+        // Repeated first-byte near-matches across 16-byte boundaries before true match.
+        let mut haystack = vec![b'a'; 80];
+        haystack[77..80].copy_from_slice(b"abc");
+        assert!(bytes_contains(&haystack, b"abc", false));
+        assert!(!bytes_contains(&haystack, b"abd", false));
+
+        // Mycroft SWAR zero-byte borrow edge: `0x00` followed by `0x01` when searching for
+        // `0x00`, plus high-bit (`0x80`, `0xFF`) byte values.
+        for target in [0x00_u8, 0x01, 0x7F, 0x80, 0xFE, 0xFF] {
+            let fill = target.wrapping_add(1);
+            let mut buf = vec![fill; 70];
+            buf[0] = target;
+            buf[1] = fill;
+            buf[15] = target;
+            buf[16] = fill;
+            buf[66] = target;
+            buf[67] = target.wrapping_add(2);
+            let needle = [target, target.wrapping_add(2)];
+            assert!(
+                bytes_contains(&buf, &needle, false),
+                "target byte {target:#04x}"
+            );
+            let absent = [target, target.wrapping_add(3)];
+            assert!(
+                !bytes_contains(&buf, &absent, false),
+                "absent target byte {target:#04x}"
+            );
+        }
+    }
+
+    #[test]
+    fn bytes_contains_long_haystack_all_positions() {
+        let base = vec![b'z'; 128];
+        let needle = b"findme!";
+        for pos in 0..=(base.len() - needle.len()) {
+            let mut hay = base.clone();
+            hay[pos..pos + needle.len()].copy_from_slice(needle);
+            assert!(bytes_contains(&hay, needle, false), "pos={pos}");
+        }
+        assert!(!bytes_contains(&base, needle, false));
+    }
 }

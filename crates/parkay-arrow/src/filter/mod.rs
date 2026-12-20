@@ -11,6 +11,7 @@ use std::collections::HashMap;
 
 use arrow_array::{BooleanArray, RecordBatch};
 use parkay::metadata::{Metadata, Schema as ParquetSchema};
+pub use parkay::pruning::FloatOrder;
 use parkay::pruning::{ColumnPruner, Predicate, Value};
 
 use crate::ArrowError;
@@ -362,6 +363,7 @@ enum ColumnTarget {
 pub struct ColumnFilter {
     target: ColumnTarget,
     predicate: FilterPredicate,
+    float_order: FloatOrder,
 }
 
 impl ColumnFilter {
@@ -372,6 +374,7 @@ impl ColumnFilter {
         Self {
             target: ColumnTarget::Name(column.into()),
             predicate,
+            float_order: FloatOrder::Sql,
         }
     }
 
@@ -381,6 +384,7 @@ impl ColumnFilter {
         Self {
             target: ColumnTarget::Leaf(column_index),
             predicate,
+            float_order: FloatOrder::Sql,
         }
     }
 
@@ -527,6 +531,23 @@ impl ColumnFilter {
         Self::new(column, FilterPredicate::EqIgnoreAsciiCase(value.into()))
     }
 
+    /// Configures floating-point comparison semantics (`FLOAT`, `DOUBLE`, `FLOAT16`)
+    /// for this predicate.
+    ///
+    /// Defaults to [`FloatOrder::Sql`]. Set to [`FloatOrder::Total`] for exact IEEE 754
+    /// `totalOrder` semantics (`-NaN < -∞ < ... < -0.0 < +0.0 < ... < +∞ < +NaN`).
+    #[must_use]
+    pub const fn with_float_order(mut self, float_order: FloatOrder) -> Self {
+        self.float_order = float_order;
+        self
+    }
+
+    /// Floating-point comparison semantics active on this filter.
+    #[must_use]
+    pub const fn float_order(&self) -> FloatOrder {
+        self.float_order
+    }
+
     /// The predicate applied to the target column.
     #[must_use]
     pub const fn predicate(&self) -> &FilterPredicate {
@@ -610,6 +631,15 @@ pub(crate) struct CompiledFilterColumn {
 pub(crate) struct CompiledPredicate {
     pub(crate) column_pos: usize,
     pub(crate) predicate: FilterPredicate,
+    pub(crate) float_order: FloatOrder,
+}
+
+/// A [`FilterPredicate`] paired with its floating-point comparison semantics for
+/// batch-synchronous evaluation on already-decoded Arrow arrays.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DeferredPredicate {
+    pub(crate) predicate: FilterPredicate,
+    pub(crate) float_order: FloatOrder,
 }
 
 /// Schema-validated, precomputed filter plan reused across every row group in a file.
@@ -675,6 +705,7 @@ impl CompiledFilter {
             predicates.push(CompiledPredicate {
                 column_pos,
                 predicate: cf.predicate.clone(),
+                float_order: cf.float_order,
             });
         }
 

@@ -1,5 +1,6 @@
 //! Batch-synchronous Stage 4b deferred filtering for projected filter columns.
 
+use std::borrow::Cow;
 #[cfg(feature = "async")]
 use std::ops::Range;
 use std::sync::Arc;
@@ -16,14 +17,14 @@ use super::mask::{
     last_set_bit,
 };
 use super::{
-    ChunkDataSource, LeafRuntime, RowGroupDecoder, chunk_bytes_or_err, decode_one_leaf,
-    ensure_dictionary_loaded,
+    ChunkDataSource, CompiledBatchPredicate, LeafRuntime, RowGroupDecoder, chunk_bytes_or_err,
+    decode_one_leaf, ensure_dictionary_loaded,
 };
 use crate::ArrowError;
-use crate::array::assemble::assemble_columns;
 use crate::array::eval::eval_predicates_on_array;
 use crate::array::leaf::{DecodedLeaf, resolve_missing_bytes};
-use crate::schema::LeafPlan;
+use crate::filter::DeferredPredicate;
+use crate::schema::{LeafConversion, LeafPlan};
 use crate::unchecked;
 
 /// Maximum raw rows coalesced per deferred batch as a multiple of `batch_cap`, capped at
@@ -184,6 +185,7 @@ impl DeferredSpan {
         self.start + self.rows as u64
     }
 
+    #[inline(never)]
     fn from_first(
         start: u64,
         rows: u32,
@@ -201,11 +203,13 @@ impl DeferredSpan {
         }
     }
 
+    #[inline(never)]
     fn append_empty(&mut self, rows: u32) {
         append_zero_bits(&mut self.mask, self.rows, rows);
         self.rows += rows;
     }
 
+    #[inline(never)]
     fn append_matched(
         &mut self,
         rows: u32,
@@ -234,6 +238,7 @@ impl RowGroupDecoder {
     ///
     /// Returns an error if `source` is missing bytes for a filter column, if Parquet decoding
     /// fails, or if a deferred filter or [`BatchPredicate`](crate::BatchPredicate) fails.
+    #[inline(never)]
     pub(crate) fn next_deferred_span(
         &mut self,
         source: &impl ChunkDataSource,
@@ -307,6 +312,7 @@ impl RowGroupDecoder {
     /// Returns an error if an attached [`OffsetIndex`](parkay::pruning::OffsetIndex)
     /// references bytes outside the column chunk or a span selection bitmask fails validation.
     #[cfg(feature = "async")]
+    #[inline(never)]
     pub(crate) fn required_payload_byte_ranges(
         &self,
         spans: &[DeferredSpan],
@@ -368,6 +374,7 @@ impl RowGroupDecoder {
     /// columns: decodes each projected filter column once per window, refines the window
     /// selection mask in place, coalesces sparse windows to avoid tiny batches, lazily
     /// skips empty windows on payload columns, and decodes payload columns once per span.
+    #[inline(never)]
     pub(super) fn next_batch_deferred(
         &mut self,
         source: &impl ChunkDataSource,
@@ -379,6 +386,7 @@ impl RowGroupDecoder {
         self.finish_deferred_span(source, span).map(Some)
     }
 
+    #[inline(never)]
     fn eval_deferred_window(
         &mut self,
         source: &impl ChunkDataSource,
@@ -399,42 +407,18 @@ impl RowGroupDecoder {
                 .collect(),
         };
 
-        self.eval_typed_deferred_filters(source, &mut state, eval_buf)?;
-        self.eval_batch_predicates(source, &mut state)?;
-
-        self.rows_read = state.start + u64::from(state.rows);
-        let (selected, mask) = match state.selection {
-            WindowSelection::Empty => {
-                return Ok(Some(EvaluatedWindow::Empty { rows: state.rows }));
-            }
-            WindowSelection::All => (state.rows as usize, all_ones_mask(state.rows)),
-            WindowSelection::Subset { selected, mask } => (selected, mask),
-        };
-
-        let mut filter_arrays = Vec::with_capacity(state.slots.len());
-        for slot in state.slots {
-            let Some(leaf) = slot else {
-                return Err(ArrowError::InvalidFilter {
-                    reason: "internal error: filter leaf missing for non-empty window".to_string(),
-                });
-            };
-            let compacted = if leaf.array.len() > selected {
-                compact_window_array(leaf.array.as_ref(), leaf.mask.as_slice(), &mask, state.rows)?
-            } else {
-                leaf.array
-            };
-            filter_arrays.push(compacted);
+        if !self.deferred_plan.deferred_filters.is_empty() {
+            self.eval_typed_deferred_filters(source, &mut state, eval_buf)?;
+        }
+        if !self.deferred_plan.batch_predicates.is_empty() {
+            self.eval_batch_predicates(source, &mut state)?;
         }
 
-        Ok(Some(EvaluatedWindow::Matched {
-            start: state.start,
-            rows: state.rows,
-            selected,
-            mask,
-            filter_arrays,
-        }))
+        self.rows_read = state.start + u64::from(state.rows);
+        finish_evaluated_window(state).map(Some)
     }
 
+    #[inline(never)]
     fn eval_typed_deferred_filters(
         &mut self,
         source: &impl ChunkDataSource,
@@ -449,18 +433,20 @@ impl RowGroupDecoder {
             let slot_idx = self.deferred_plan.deferred_filters[filter_idx].slot_idx;
             let conversion = self.plan.leaves()[leaf_pos].conversion;
             let array = self.ensure_window_leaf(source, state, leaf_pos, slot_idx)?;
-            eval_buf.resize(array.len(), true);
-            eval_predicates_on_array(
+            let array = Arc::clone(array);
+            apply_typed_filter(
                 array.as_ref(),
                 conversion,
                 &self.deferred_plan.deferred_filters[filter_idx].predicates,
                 eval_buf,
+                &mut state.selection,
+                state.rows,
             )?;
-            state.selection.apply_eval(eval_buf, state.rows);
         }
         Ok(())
     }
 
+    #[inline(never)]
     fn eval_batch_predicates(
         &mut self,
         source: &impl ChunkDataSource,
@@ -484,24 +470,13 @@ impl RowGroupDecoder {
                 cols.push(Arc::clone(array));
             }
 
-            let selected = state.selection.selected_count(state.rows);
             let bp = &self.deferred_plan.batch_predicates[pred_idx].compiled;
-            let mini_batch = unchecked::record_batch(Arc::clone(&bp.schema), cols, selected)?;
-            let mask_arr = bp.predicate.evaluate(&mini_batch)?;
-            if mask_arr.len() != selected {
-                return Err(ArrowError::InvalidFilter {
-                    reason: format!(
-                        "batch predicate returned BooleanArray of length {}, expected {selected}",
-                        mask_arr.len(),
-                    ),
-                });
-            }
-
-            state.selection.apply_boolean_array(&mask_arr, state.rows);
+            run_batch_predicate(bp, cols, &mut state.selection, state.rows)?;
         }
         Ok(())
     }
 
+    #[inline(never)]
     fn ensure_window_leaf<'a>(
         &mut self,
         source: &impl ChunkDataSource,
@@ -555,29 +530,18 @@ impl RowGroupDecoder {
     ///
     /// Returns an error if `source` is missing bytes for a payload column, if Parquet
     /// decoding fails, or if Arrow batch assembly fails.
+    #[inline(never)]
     pub(crate) fn finish_deferred_span(
         &mut self,
         source: &impl ChunkDataSource,
         span: DeferredSpan,
     ) -> Result<RecordBatch, ArrowError> {
-        let mut pre_decoded: Vec<Option<DecodedLeaf>> =
-            (0..self.leaves.len()).map(|_| None).collect();
-
-        for (slot_idx, mut chunks) in span.filter_chunks.into_iter().enumerate() {
-            let leaf_pos = self.deferred_plan.filter_leaf_positions[slot_idx];
-            let array = if chunks.len() == 1 {
-                chunks.remove(0)
-            } else {
-                let refs: Vec<&dyn Array> = chunks.iter().map(Arc::as_ref).collect();
-                arrow_select::concat::concat(&refs)?
-            };
-            pre_decoded[leaf_pos] = Some(DecodedLeaf {
-                array,
-                row_count: span.selected,
-                ancestors: Vec::new(),
-                var_bytes_written: 0,
-            });
-        }
+        let pre_decoded = materialize_span_filter_leaves(
+            self.leaves.len(),
+            &self.deferred_plan.filter_leaf_positions,
+            span.filter_chunks,
+            span.selected,
+        )?;
 
         let mut decoded_leaves = Vec::with_capacity(self.leaves.len());
         for (leaf_pos, slot) in pre_decoded.into_iter().enumerate() {
@@ -591,19 +555,10 @@ impl RowGroupDecoder {
             decoded_leaves.push(decoded);
         }
 
-        let columns = assemble_columns(
-            self.plan.fields(),
-            decoded_leaves,
-            self.plan.ancestor_count(),
-            span.selected,
-        )?;
-        Ok(unchecked::record_batch(
-            Arc::clone(self.plan.arrow_schema()),
-            columns,
-            span.selected,
-        )?)
+        self.assemble_batch(decoded_leaves, span.selected)
     }
 
+    #[inline(never)]
     fn init_deferred_window(&self, batch_cap: usize) -> Option<(u32, WindowSelection)> {
         if let Some(ref sel) = self.selection {
             let start_u32 = self.rows_read as u32;
@@ -632,6 +587,7 @@ impl RowGroupDecoder {
         }
     }
 
+    #[inline(never)]
     fn decode_leaf_at_window(
         &mut self,
         leaf_pos: usize,
@@ -640,43 +596,22 @@ impl RowGroupDecoder {
         window_rows: u32,
         subset: Option<(usize, &[u8])>,
     ) -> Result<DecodedLeaf, ArrowError> {
-        // Trim leading and trailing unselected rows so `skip_leaf_gap` and `decode_one_leaf`
-        // only ever pause inside pages that contain at least one selected row, avoiding
-        // touches to pruned pages that were never fetched under sparse `OffsetIndex` I/O.
-        let trimmed_mask: Vec<u8>;
         let (effective_start, effective_rows, selected_count, effective_mask) =
             if let Some((selected, window_mask)) = subset {
-                if selected == window_rows as usize || selected == 0 {
-                    (window_start, window_rows, selected, None)
-                } else if let (Some(first_set), Some(last_set)) = (
-                    first_set_bit(window_mask, window_rows),
-                    last_set_bit(window_mask, window_rows),
-                ) {
-                    let eff_rows = last_set - first_set + 1;
-                    if first_set == 0 && eff_rows == window_rows {
-                        (window_start, window_rows, selected, Some(window_mask))
-                    } else {
-                        trimmed_mask = extract_window_mask(window_mask, first_set, eff_rows);
-                        (
-                            window_start + u64::from(first_set),
-                            eff_rows,
-                            selected,
-                            Some(trimmed_mask.as_slice()),
-                        )
-                    }
-                } else {
-                    (window_start, window_rows, selected, Some(window_mask))
-                }
+                trim_window_subset(window_start, window_rows, selected, window_mask)
             } else {
                 (window_start, window_rows, window_rows as usize, None)
             };
 
         let rt = &mut self.leaves[leaf_pos];
         let leaf_plan = &self.plan.leaves()[leaf_pos];
-        let offset_index = self
-            .offset_indexes
-            .get(&rt.column_index)
-            .map(|oi| (oi, self.row_group_rows));
+        let offset_index = if self.offset_indexes.is_empty() {
+            None
+        } else {
+            self.offset_indexes
+                .get(&rt.column_index)
+                .map(|oi| (oi, self.row_group_rows))
+        };
         debug_assert!(
             effective_start >= rt.rows_consumed,
             "DeferredSpan must be passed in order"
@@ -694,7 +629,7 @@ impl RowGroupDecoder {
             )?;
             rt.rows_consumed = effective_start;
         }
-        let batch_selection = match effective_mask {
+        let batch_selection = match effective_mask.as_deref() {
             Some(mask) if selected_count < effective_rows as usize => {
                 Some(RowSelection::new(mask, effective_rows)?)
             }
@@ -716,6 +651,174 @@ impl RowGroupDecoder {
     }
 }
 
+/// Evaluates typed deferred predicates on `array` and updates `selection` in place.
+/// Non-generic and outlined so `eval_predicates_on_array` and mask packing are not
+/// monomorphized per [`ChunkDataSource`] or inlined into `eval_typed_deferred_filters`.
+#[inline(never)]
+fn apply_typed_filter(
+    array: &dyn Array,
+    conversion: LeafConversion,
+    predicates: &[DeferredPredicate],
+    eval_buf: &mut Vec<bool>,
+    selection: &mut WindowSelection,
+    window_rows: u32,
+) -> Result<(), ArrowError> {
+    eval_buf.resize(array.len(), true);
+    eval_predicates_on_array(array, conversion, predicates, eval_buf)?;
+    selection.apply_eval(eval_buf, window_rows);
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn batch_predicate_len_error(actual: usize, expected: usize) -> ArrowError {
+    ArrowError::InvalidFilter {
+        reason: format!(
+            "batch predicate returned BooleanArray of length {actual}, expected {expected}"
+        ),
+    }
+}
+
+/// Evaluates one compiled [`BatchPredicate`](crate::BatchPredicate) over `cols` and refines
+/// `selection`. Non-generic and outlined so `RecordBatch` construction and callback error
+/// paths stay out of generic deferred filter loops.
+#[inline(never)]
+fn run_batch_predicate(
+    bp: &CompiledBatchPredicate,
+    cols: Vec<ArrayRef>,
+    selection: &mut WindowSelection,
+    window_rows: u32,
+) -> Result<(), ArrowError> {
+    let selected = selection.selected_count(window_rows);
+    let mini_batch = unchecked::record_batch(Arc::clone(&bp.schema), cols, selected)?;
+    let mask_arr = bp.predicate.evaluate(&mini_batch)?;
+    if mask_arr.len() != selected {
+        return Err(batch_predicate_len_error(mask_arr.len(), selected));
+    }
+    selection.apply_boolean_array(&mask_arr, window_rows);
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn missing_filter_leaf_error() -> ArrowError {
+    ArrowError::InvalidFilter {
+        reason: "internal error: filter leaf missing for non-empty window".to_string(),
+    }
+}
+
+/// Finalizes a completed [`WindowState`] into an [`EvaluatedWindow`], compacting filter leaf
+/// arrays whose decoded mask was wider than the final surviving mask. Non-generic and outlined.
+#[inline(never)]
+fn finish_evaluated_window(state: WindowState) -> Result<EvaluatedWindow, ArrowError> {
+    let (selected, mask) = match state.selection {
+        WindowSelection::Empty => {
+            return Ok(EvaluatedWindow::Empty { rows: state.rows });
+        }
+        WindowSelection::All => (state.rows as usize, all_ones_mask(state.rows)),
+        WindowSelection::Subset { selected, mask } => (selected, mask),
+    };
+
+    let mut filter_arrays = Vec::with_capacity(state.slots.len());
+    for slot in state.slots {
+        let Some(leaf) = slot else {
+            return Err(missing_filter_leaf_error());
+        };
+        let compacted = if leaf.array.len() > selected {
+            compact_window_array(leaf.array.as_ref(), leaf.mask.as_slice(), &mask, state.rows)?
+        } else {
+            leaf.array
+        };
+        filter_arrays.push(compacted);
+    }
+
+    Ok(EvaluatedWindow::Matched {
+        start: state.start,
+        rows: state.rows,
+        selected,
+        mask,
+        filter_arrays,
+    })
+}
+
+#[inline(never)]
+fn concat_filter_chunks(chunks: &[ArrayRef]) -> Result<ArrayRef, ArrowError> {
+    let refs: Vec<&dyn Array> = chunks.iter().map(Arc::as_ref).collect();
+    Ok(arrow_select::concat::concat(&refs)?)
+}
+
+/// Converts pre-decoded filter chunks for a [`DeferredSpan`] into a leaf-indexed slot table.
+/// Non-generic and outlined so filter-chunk concatenation is not monomorphized per source.
+#[inline(never)]
+fn materialize_span_filter_leaves(
+    leaf_count: usize,
+    filter_leaf_positions: &[usize],
+    filter_chunks: Vec<Vec<ArrayRef>>,
+    selected: usize,
+) -> Result<Vec<Option<DecodedLeaf>>, ArrowError> {
+    let mut pre_decoded: Vec<Option<DecodedLeaf>> = (0..leaf_count).map(|_| None).collect();
+    for (slot_idx, mut chunks) in filter_chunks.into_iter().enumerate() {
+        let leaf_pos = filter_leaf_positions[slot_idx];
+        let array = if chunks.len() == 1 {
+            chunks.remove(0)
+        } else {
+            concat_filter_chunks(&chunks)?
+        };
+        pre_decoded[leaf_pos] = Some(DecodedLeaf {
+            array,
+            row_count: selected,
+            ancestors: Vec::new(),
+            var_bytes_written: 0,
+        });
+    }
+    Ok(pre_decoded)
+}
+
+/// Trims leading and trailing unselected rows from a window subset mask so `skip_leaf_gap`
+/// and `decode_one_leaf` only ever pause inside pages that contain at least one selected row,
+/// avoiding touches to pruned pages that were never fetched under sparse `OffsetIndex` I/O.
+#[inline(never)]
+fn trim_window_subset(
+    window_start: u64,
+    window_rows: u32,
+    selected: usize,
+    window_mask: &[u8],
+) -> (u64, u32, usize, Option<Cow<'_, [u8]>>) {
+    if selected == window_rows as usize || selected == 0 {
+        return (window_start, window_rows, selected, None);
+    }
+    if let (Some(first_set), Some(last_set)) = (
+        first_set_bit(window_mask, window_rows),
+        last_set_bit(window_mask, window_rows),
+    ) {
+        let eff_rows = last_set - first_set + 1;
+        if first_set == 0 && eff_rows == window_rows {
+            (
+                window_start,
+                window_rows,
+                selected,
+                Some(Cow::Borrowed(window_mask)),
+            )
+        } else {
+            let trimmed = extract_window_mask(window_mask, first_set, eff_rows);
+            (
+                window_start + u64::from(first_set),
+                eff_rows,
+                selected,
+                Some(Cow::Owned(trimmed)),
+            )
+        }
+    } else {
+        (
+            window_start,
+            window_rows,
+            selected,
+            Some(Cow::Borrowed(window_mask)),
+        )
+    }
+}
+
+#[inline(never)]
 fn compact_window_array(
     array: &dyn Array,
     decoded_mask: Option<&[u8]>,
@@ -777,48 +880,58 @@ fn next_indexed_skip_step(
     max_step as u32
 }
 
-fn skip_leaf_gap(
+#[inline(never)]
+fn skip_leaf_gap_indexed(
     rt: &mut LeafRuntime,
     leaf_plan: &LeafPlan,
     source: &impl ChunkDataSource,
     codecs: &mut Codecs,
     parquet_schema: &parkay::metadata::Schema,
-    offset_index: Option<(&parkay::pruning::OffsetIndex, u64)>,
+    offset_index: (&parkay::pruning::OffsetIndex, u64),
     mut gap: u64,
 ) -> Result<(), ArrowError> {
-    if let Some((oi, rg_rows)) = offset_index {
-        // When an `OffsetIndex` is attached, skip via `read_selected_indexed` with an
-        // all-zero mask so pruned pages that were never fetched are jumped over without
-        // reading their headers. Align intermediate steps to page boundaries so a large
-        // gap never pauses inside an unfetched page.
-        const MAX_SKIP_STEP: u64 = 1 << 20;
-        let locations = oi.locations();
-        let mut current_row = rt.rows_consumed;
-        let mut zero_mask: Vec<u8> = Vec::new();
-        while gap > 0 {
-            let step = next_indexed_skip_step(locations, rg_rows, current_row, gap, MAX_SKIP_STEP);
-            let needed_len = (step as usize).div_ceil(8);
-            if zero_mask.len() < needed_len {
-                zero_mask.resize(needed_len, 0);
-            }
-            let sel = RowSelection::new(&zero_mask[..needed_len], step)?;
-            drop(decode_one_leaf(
-                rt,
-                leaf_plan,
-                source,
-                codecs,
-                parquet_schema,
-                offset_index,
-                step,
-                0,
-                Some(sel),
-            )?);
-            let step_u64 = u64::from(step);
-            current_row += step_u64;
-            gap -= step_u64;
+    // When an `OffsetIndex` is attached, skip via `read_selected_indexed` with an
+    // all-zero mask so pruned pages that were never fetched are jumped over without
+    // reading their headers. Align intermediate steps to page boundaries so a large
+    // gap never pauses inside an unfetched page.
+    const MAX_SKIP_STEP: u64 = 1 << 20;
+    let (oi, rg_rows) = offset_index;
+    let locations = oi.locations();
+    let mut current_row = rt.rows_consumed;
+    let mut zero_mask: Vec<u8> = Vec::new();
+    while gap > 0 {
+        let step = next_indexed_skip_step(locations, rg_rows, current_row, gap, MAX_SKIP_STEP);
+        let needed_len = (step as usize).div_ceil(8);
+        if zero_mask.len() < needed_len {
+            zero_mask.resize(needed_len, 0);
         }
-        return Ok(());
+        let sel = RowSelection::new(&zero_mask[..needed_len], step)?;
+        drop(decode_one_leaf(
+            rt,
+            leaf_plan,
+            source,
+            codecs,
+            parquet_schema,
+            Some(offset_index),
+            step,
+            0,
+            Some(sel),
+        )?);
+        let step_u64 = u64::from(step);
+        current_row += step_u64;
+        gap -= step_u64;
     }
+    Ok(())
+}
+
+#[inline(never)]
+fn skip_leaf_gap_unindexed(
+    rt: &mut LeafRuntime,
+    leaf_plan: &LeafPlan,
+    source: &impl ChunkDataSource,
+    codecs: &mut Codecs,
+    mut gap: u64,
+) -> Result<(), ArrowError> {
     let mut bytes = chunk_bytes_or_err(rt, source)?;
     ensure_dictionary_loaded(rt, leaf_plan, bytes, source, codecs)?;
     let mut last_missing = None;
@@ -835,6 +948,23 @@ fn skip_leaf_gap(
         }
     }
     Ok(())
+}
+
+#[inline(never)]
+fn skip_leaf_gap(
+    rt: &mut LeafRuntime,
+    leaf_plan: &LeafPlan,
+    source: &impl ChunkDataSource,
+    codecs: &mut Codecs,
+    parquet_schema: &parkay::metadata::Schema,
+    offset_index: Option<(&parkay::pruning::OffsetIndex, u64)>,
+    gap: u64,
+) -> Result<(), ArrowError> {
+    if let Some(oi_info) = offset_index {
+        skip_leaf_gap_indexed(rt, leaf_plan, source, codecs, parquet_schema, oi_info, gap)
+    } else {
+        skip_leaf_gap_unindexed(rt, leaf_plan, source, codecs, gap)
+    }
 }
 
 #[cfg(test)]

@@ -1,5 +1,8 @@
 //! Explicit options for reading one column chunk.
 
+use super::layout::DictionaryCodeWidth;
+use crate::pruning::FloatOrder;
+
 /// Output buffer layout for variable-width `BYTE_ARRAY` columns (`Binary` / `Utf8`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -59,23 +62,28 @@ pub struct ReadOptions {
     verify_checksums: bool,
     validate_utf8: bool,
     dictionary_codes: bool,
+    min_dictionary_code_width: DictionaryCodeWidth,
     encoded_pushdown: bool,
     binary_layout: BinaryLayout,
+    float_order: FloatOrder,
 }
 
 impl ReadOptions {
     /// The default options: page CRC-32 checksums are verified whenever a page header
     /// carries one, `BYTE_ARRAY` values are read as raw bytes with 32-bit offsets without
-    /// UTF-8 validation, dictionary-encoded pages are materialized into values, and
-    /// encoded predicate pushdown is enabled.
+    /// UTF-8 validation, dictionary-encoded pages are materialized into values, encoded
+    /// predicate pushdown is enabled, and floating-point predicates use
+    /// [`FloatOrder::Sql`].
     #[must_use]
     pub const fn new() -> Self {
         Self {
             verify_checksums: true,
             validate_utf8: false,
             dictionary_codes: false,
+            min_dictionary_code_width: DictionaryCodeWidth::U8,
             encoded_pushdown: true,
             binary_layout: BinaryLayout::Offsets32,
+            float_order: FloatOrder::Sql,
         }
     }
 
@@ -138,6 +146,32 @@ impl ReadOptions {
         self.dictionary_codes
     }
 
+    /// Sets the minimum unsigned integer width (`U8`, `U16`, or `U32`) emitted for
+    /// dictionary codes when [`with_dictionary_codes`](Self::with_dictionary_codes) is
+    /// active.
+    ///
+    /// Defaults to [`DictionaryCodeWidth::U8`], which selects the narrowest width that
+    /// fits every dictionary index. Setting a wider minimum (such as
+    /// [`DictionaryCodeWidth::U16`] or [`DictionaryCodeWidth::U32`]) lets callers
+    /// targeting a wider integer key type unpack directly into that width in one SIMD
+    /// pass without a separate widening copy. When the dictionary has more entries than
+    /// `min_dictionary_code_width` can represent, the reader widens automatically to the
+    /// narrowest width that fits the dictionary rather than truncating.
+    #[must_use]
+    pub const fn with_min_dictionary_code_width(
+        mut self,
+        min_dictionary_code_width: DictionaryCodeWidth,
+    ) -> Self {
+        self.min_dictionary_code_width = min_dictionary_code_width;
+        self
+    }
+
+    /// Minimum unsigned integer code width selected for dictionary-codes reads.
+    #[must_use]
+    pub const fn min_dictionary_code_width(&self) -> DictionaryCodeWidth {
+        self.min_dictionary_code_width
+    }
+
     /// Sets the output buffer layout for `BYTE_ARRAY` columns (other than decimals).
     ///
     /// Defaults to [`BinaryLayout::Offsets32`] (32-bit `i32` offsets). Ignored for
@@ -169,6 +203,23 @@ impl ReadOptions {
     #[must_use]
     pub const fn encoded_pushdown(&self) -> bool {
         self.encoded_pushdown
+    }
+
+    /// Sets the floating-point comparison semantics (`FLOAT`, `DOUBLE`, `FLOAT16`) used
+    /// by [`ColumnReader::filter`](super::ColumnReader::filter) and
+    /// [`ColumnReader::filter_indexed`](super::ColumnReader::filter_indexed).
+    ///
+    /// Defaults to [`FloatOrder::Sql`].
+    #[must_use]
+    pub const fn with_float_order(mut self, float_order: FloatOrder) -> Self {
+        self.float_order = float_order;
+        self
+    }
+
+    /// Floating-point comparison semantics selected for predicate filtering.
+    #[must_use]
+    pub const fn float_order(&self) -> FloatOrder {
+        self.float_order
     }
 }
 

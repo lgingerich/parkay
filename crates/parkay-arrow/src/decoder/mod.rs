@@ -29,7 +29,7 @@ use crate::array::dict::{
     load_dictionary,
 };
 use crate::array::leaf::{BatchSizing, BatchWindow, DecodedLeaf, LeafInput, decode_leaf_batch};
-use crate::filter::{BatchPredicate, FilterPredicate};
+use crate::filter::{BatchPredicate, DeferredPredicate};
 use crate::reader::{RowGroupMorsel, common};
 use crate::schema::{ArrowSchemaPlan, FieldPlan, LeafPlan};
 use crate::unchecked;
@@ -140,7 +140,7 @@ pub(super) struct LeafRuntime {
 pub(super) struct DeferredLeafFilter {
     pub(super) leaf_pos: usize,
     pub(super) slot_idx: usize,
-    pub(super) predicates: Vec<FilterPredicate>,
+    pub(super) predicates: Vec<DeferredPredicate>,
 }
 
 /// Precompiled arbitrary callback predicate evaluated during late-materialization filtering.
@@ -258,7 +258,7 @@ impl DeferredFilterPlan {
     pub(super) fn add_deferred_filter(
         &mut self,
         leaf_pos: usize,
-        predicates: Vec<FilterPredicate>,
+        predicates: Vec<DeferredPredicate>,
     ) {
         let slot_idx = self.intern_leaf(leaf_pos);
         self.deferred_filters.push(DeferredLeafFilter {
@@ -331,6 +331,7 @@ impl RowGroupDecoder {
         )
     }
 
+    #[inline(never)]
     pub(crate) fn try_new_with_read_options(
         plan: Arc<ArrowSchemaPlan>,
         parquet_schema: Arc<ParquetSchema>,
@@ -391,7 +392,9 @@ impl RowGroupDecoder {
                         DictKeyType::try_from_data_type(key_type, leaf_plan.column_index)?;
                     if chunk.is_dictionary_encoded() {
                         (
-                            leaf_read_options.with_dictionary_codes(true),
+                            leaf_read_options
+                                .with_dictionary_codes(true)
+                                .with_min_dictionary_code_width(key_type.min_code_width()),
                             LeafDictionary::Preserved {
                                 key_type,
                                 loaded: None,
@@ -541,7 +544,7 @@ impl RowGroupDecoder {
     /// of projected filter columns.
     pub(crate) fn with_deferred_filters(
         mut self,
-        filters: Vec<(u32, Vec<FilterPredicate>)>,
+        filters: Vec<(u32, Vec<DeferredPredicate>)>,
     ) -> Self {
         for (col_idx, predicates) in filters {
             let leaf_pos = self.leaves.iter().position(|l| l.column_index == col_idx);
@@ -738,6 +741,7 @@ impl RowGroupDecoder {
     ///
     /// Returns an error if `source` is missing bytes for a projected column, if Parquet
     /// decoding fails, or if Arrow batch construction fails.
+    #[inline(never)]
     pub fn next_batch(
         &mut self,
         source: &impl ChunkDataSource,
@@ -754,48 +758,34 @@ impl RowGroupDecoder {
 
         let (step_rows, output_rows, batch_selection, reached_end) =
             if let Some(ref sel) = self.selection {
-                let start_u32 = self.rows_read as u32;
-                let max_selected = batch_cap.min(u32::MAX as usize) as u32;
-                let (window_rows, selected_count) =
-                    find_selection_window(&sel.bitmask, start_u32, sel.total_rows, max_selected);
-                if selected_count == 0 {
+                let Some(planned) = plan_selected_batch(sel, self.rows_read, batch_cap)? else {
                     // No more selected rows remain anywhere in this row group.
                     self.rows_read = self.row_group_rows;
                     return Ok(None);
-                }
-                let reached_end = start_u32 + window_rows == sel.total_rows;
-                let effective_window = if reached_end {
-                    // Trim trailing zeros so `read_selected` (without OffsetIndex) stops
-                    // right after the last selected row instead of skipping the tail.
-                    match last_set_bit(&sel.bitmask, sel.total_rows) {
-                        Some(last) => {
-                            debug_assert!(last >= start_u32);
-                            last + 1 - start_u32
-                        }
-                        None => window_rows,
-                    }
-                } else {
-                    window_rows
                 };
-                let full = RowSelection::new(&sel.bitmask, sel.total_rows)?;
-                let sub = full.slice(start_u32, effective_window);
-                (effective_window, selected_count as usize, sub, reached_end)
+                planned
             } else {
                 let step = remaining.min(batch_cap as u64).min(u64::from(u32::MAX)) as u32;
                 (step, step as usize, None, false)
             };
 
+        let has_offset_indexes = !self.offset_indexes.is_empty();
         let mut decoded_leaves: Vec<DecodedLeaf> = Vec::with_capacity(self.leaves.len());
         for (rt, leaf_plan) in self.leaves.iter_mut().zip(self.plan.leaves()) {
+            let offset_index = if has_offset_indexes {
+                self.offset_indexes
+                    .get(&rt.column_index)
+                    .map(|oi| (oi, self.row_group_rows))
+            } else {
+                None
+            };
             let decoded = decode_one_leaf(
                 rt,
                 leaf_plan,
                 source,
                 &mut self.codecs,
                 &self.parquet_schema,
-                self.offset_indexes
-                    .get(&rt.column_index)
-                    .map(|oi| (oi, self.row_group_rows)),
+                offset_index,
                 step_rows,
                 output_rows,
                 batch_selection,
@@ -808,16 +798,70 @@ impl RowGroupDecoder {
         } else {
             self.rows_read += u64::from(step_rows);
         }
+        self.assemble_batch(decoded_leaves, output_rows).map(Some)
+    }
+
+    /// Assembles decoded leaves into a [`RecordBatch`]. Non-generic and outlined so batch
+    /// assembly and Arrow `RecordBatch` construction are shared across eager and deferred
+    /// paths without monomorphization per [`ChunkDataSource`].
+    #[inline(never)]
+    pub(super) fn assemble_batch(
+        &self,
+        decoded_leaves: Vec<DecodedLeaf>,
+        output_rows: usize,
+    ) -> Result<RecordBatch, ArrowError> {
         let columns = assemble_columns(
             self.plan.fields(),
             decoded_leaves,
             self.plan.ancestor_count(),
             output_rows,
         )?;
-        let batch =
-            unchecked::record_batch(Arc::clone(self.plan.arrow_schema()), columns, output_rows)?;
-        Ok(Some(batch))
+        Ok(unchecked::record_batch(
+            Arc::clone(self.plan.arrow_schema()),
+            columns,
+            output_rows,
+        )?)
     }
+}
+
+/// Computes the next selection window for eager row-selected decoding. Non-generic and
+/// outlined so selection scanning stays out of the unfiltered eager [`RowGroupDecoder::next_batch`]
+/// hot loop and is not monomorphized per [`ChunkDataSource`].
+#[inline(never)]
+fn plan_selected_batch(
+    sel: &ValidatedSelection,
+    rows_read: u64,
+    batch_cap: usize,
+) -> Result<Option<(u32, usize, Option<RowSelection<'_>>, bool)>, ArrowError> {
+    let start_u32 = rows_read as u32;
+    let max_selected = batch_cap.min(u32::MAX as usize) as u32;
+    let (window_rows, selected_count) =
+        find_selection_window(&sel.bitmask, start_u32, sel.total_rows, max_selected);
+    if selected_count == 0 {
+        return Ok(None);
+    }
+    let reached_end = start_u32 + window_rows == sel.total_rows;
+    let effective_window = if reached_end {
+        // Trim trailing zeros so `read_selected` (without OffsetIndex) stops
+        // right after the last selected row instead of skipping the tail.
+        match last_set_bit(&sel.bitmask, sel.total_rows) {
+            Some(last) => {
+                debug_assert!(last >= start_u32);
+                last + 1 - start_u32
+            }
+            None => window_rows,
+        }
+    } else {
+        window_rows
+    };
+    let full = RowSelection::new(&sel.bitmask, sel.total_rows)?;
+    let sub = full.slice(start_u32, effective_window);
+    Ok(Some((
+        effective_window,
+        selected_count as usize,
+        sub,
+        reached_end,
+    )))
 }
 
 fn validate_offset_index_bounds(
@@ -926,18 +970,37 @@ fn leaf_required_byte_ranges(
     })
 }
 
+#[cold]
+#[inline(never)]
+fn missing_chunk_bytes_error(rt: &LeafRuntime) -> ArrowError {
+    let range = rt.chunk.byte_range();
+    ArrowError::MissingBytes {
+        column: rt.column_index,
+        start: range.start,
+        end: range.end,
+    }
+}
+
 pub(super) fn chunk_bytes_or_err<'a>(
     rt: &LeafRuntime,
     source: &'a impl ChunkDataSource,
 ) -> Result<ChunkBytes<'a>, ArrowError> {
-    source.chunk_bytes(rt.column_index).ok_or_else(|| {
-        let range = rt.chunk.byte_range();
-        ArrowError::MissingBytes {
-            column: rt.column_index,
-            start: range.start,
-            end: range.end,
-        }
-    })
+    source
+        .chunk_bytes(rt.column_index)
+        .ok_or_else(|| missing_chunk_bytes_error(rt))
+}
+
+#[cold]
+#[inline(never)]
+fn load_preserved_dictionary<'a, S: ChunkDataSource>(
+    reader: &mut ColumnReader,
+    chunk: &Chunk,
+    bytes: ChunkBytes<'a>,
+    source: &'a S,
+    codecs: &mut Codecs,
+    leaf_plan: &LeafPlan,
+) -> Result<LoadedDictionary, ArrowError> {
+    load_dictionary(reader, chunk, bytes, source, codecs, leaf_plan)
 }
 
 /// Ensures a preserved-dictionary leaf has loaded its dictionary page before any
@@ -954,12 +1017,81 @@ pub(super) fn ensure_dictionary_loaded<'a, S: ChunkDataSource>(
         && loaded.is_none()
     {
         let loaded_dict =
-            load_dictionary(&mut rt.reader, &rt.chunk, bytes, source, codecs, leaf_plan)?;
+            load_preserved_dictionary(&mut rt.reader, &rt.chunk, bytes, source, codecs, leaf_plan)?;
         *loaded = Some(loaded_dict);
     }
     Ok(())
 }
 
+#[inline(never)]
+fn decode_materialized_leaf<S: ChunkDataSource>(
+    input: LeafInput<'_, S>,
+    codecs: &mut Codecs,
+    parquet_schema: &ParquetSchema,
+    leaf_plan: &LeafPlan,
+    window: BatchWindow<'_>,
+    convert_scratch: &mut Option<MutableBuffer>,
+) -> Result<DecodedLeaf, ArrowError> {
+    decode_leaf_batch(
+        input,
+        codecs,
+        parquet_schema,
+        leaf_plan,
+        window,
+        convert_scratch,
+    )
+}
+
+#[inline(never)]
+fn decode_preserved_leaf<S: ChunkDataSource>(
+    input: LeafInput<'_, S>,
+    codecs: &mut Codecs,
+    parquet_schema: &ParquetSchema,
+    leaf_plan: &LeafPlan,
+    key_type: DictKeyType,
+    loaded: &mut Option<LoadedDictionary>,
+    window: BatchWindow<'_>,
+) -> Result<DecodedLeaf, ArrowError> {
+    let dict = if let Some(existing) = loaded {
+        existing
+    } else {
+        let loaded_dict = load_preserved_dictionary(
+            input.reader,
+            input.chunk,
+            input.bytes,
+            input.source,
+            codecs,
+            leaf_plan,
+        )?;
+        loaded.insert(loaded_dict)
+    };
+    decode_dictionary_batch(
+        input,
+        codecs,
+        parquet_schema,
+        leaf_plan,
+        (dict, key_type),
+        window,
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn short_leaf_read_error(
+    leaf_plan: &LeafPlan,
+    actual_rows: usize,
+    expected_rows: usize,
+) -> ArrowError {
+    ArrowError::IncompatibleSchema {
+        field: format!("column {}", leaf_plan.column_index),
+        arrow_type: leaf_plan.data_type.clone(),
+        reason: format!(
+            "column chunk ended early after {actual_rows} rows (expected {expected_rows})"
+        ),
+    }
+}
+
+#[inline(never)]
 #[expect(
     clippy::too_many_arguments,
     reason = "internal per-leaf decode dispatch helper borrowing disjoint decoder fields"
@@ -997,7 +1129,7 @@ pub(super) fn decode_one_leaf(
         offset_index,
     };
     let decoded = match &mut rt.dictionary {
-        LeafDictionary::Materialized => decode_leaf_batch(
+        LeafDictionary::Materialized => decode_materialized_leaf(
             input,
             codecs,
             parquet_schema,
@@ -1005,29 +1137,15 @@ pub(super) fn decode_one_leaf(
             window,
             &mut rt.convert_scratch,
         )?,
-        LeafDictionary::Preserved { key_type, loaded } => {
-            let dict = if let Some(existing) = loaded {
-                existing
-            } else {
-                let loaded_dict = load_dictionary(
-                    input.reader,
-                    input.chunk,
-                    input.bytes,
-                    input.source,
-                    codecs,
-                    leaf_plan,
-                )?;
-                loaded.insert(loaded_dict)
-            };
-            decode_dictionary_batch(
-                input,
-                codecs,
-                parquet_schema,
-                leaf_plan,
-                (dict, *key_type),
-                window,
-            )?
-        }
+        LeafDictionary::Preserved { key_type, loaded } => decode_preserved_leaf(
+            input,
+            codecs,
+            parquet_schema,
+            leaf_plan,
+            *key_type,
+            loaded,
+            window,
+        )?,
         LeafDictionary::Fallback { key_type } => decode_fallback_dictionary_batch(
             input,
             codecs,
@@ -1039,14 +1157,11 @@ pub(super) fn decode_one_leaf(
         )?,
     };
     if decoded.row_count != output_rows {
-        return Err(ArrowError::IncompatibleSchema {
-            field: format!("column {}", leaf_plan.column_index),
-            arrow_type: leaf_plan.data_type.clone(),
-            reason: format!(
-                "column chunk ended early after {} rows (expected {output_rows})",
-                decoded.row_count
-            ),
-        });
+        return Err(short_leaf_read_error(
+            leaf_plan,
+            decoded.row_count,
+            output_rows,
+        ));
     }
     if output_rows > 0 {
         // Add a small 12.5% headroom so subsequent batches avoid `OutputFull` reallocs.

@@ -11,6 +11,8 @@
 //! directly on MSB-first byte planes via [`eval_byte_stream_split`] using `fearless_simd`
 //! `u8x16` without interleaving values.
 
+use std::cmp::Ordering;
+
 use fearless_simd::{Level, dispatch, mask8x16, prelude::*, u8x16};
 
 use super::{NumericCompareOp, ScalarCompareOp};
@@ -28,10 +30,10 @@ const WORD_BLOCK_VALUE_COUNT: usize = 64;
 /// The most 4-byte words a value of a constant width has (16 bytes).
 const WORD_COUNT_MAX: usize = 4;
 
-/// 1 KiB word staging block aligned to its own size so it never straddles an OS page
-/// boundary (4 KiB or 16 KiB), avoiding store-forwarding stalls between Stage 1
-/// byte-interleave stores and Stage 2 32-bit word loads on `W == 16`.
-#[repr(align(1024))]
+/// 1 KiB word staging block aligned to a 64-byte cache line so Stage 1 byte-interleave
+/// stores and Stage 2 32-bit word loads on `W == 16` align cleanly without forcing
+/// 1 KiB dynamic stack realignment.
+#[repr(align(64))]
 struct WordBlock([[[u8; 4]; WORD_BLOCK_VALUE_COUNT]; WORD_COUNT_MAX]);
 
 const _: () = assert!(size_of::<WordBlock>() == 1024);
@@ -42,7 +44,7 @@ const _: () = assert!(size_of::<WordBlock>() == 1024);
 /// One byte store a stream, which LLVM turns into interleaving stores on aarch64: `st2`
 /// and `st4` for `W` of 2 and 4, and table shuffles with `trn2` for 8. For 16 the same
 /// loop stays scalar, so it is decoded in two stages in an out-of-line helper with a
-/// 1 KiB-aligned staging block ([`WordBlock`]): its 4-byte words a block at a time
+/// cache-line-aligned staging block ([`WordBlock`]): its 4-byte words a block at a time
 /// (`st4` of bytes), then the words interleaved (`st4` of 32-bit lanes). Measured on
 /// `flba16_split`: -73.8% against the run-time-width kernel. The same two stages for 8
 /// (`st2` of 32-bit lanes) were +118.9% slower than the shuffles on `double_split`, so 8
@@ -79,34 +81,58 @@ pub(crate) fn decode_byte_stream_split<const W: usize>(
     decode_byte_stream_split_words(&lanes, dst);
 }
 
-/// Decodes constant widths wider than 8 bytes in two stages through a page-aligned
+/// Decodes constant widths wider than 8 bytes in two stages through a cache-line-aligned
 /// [`WordBlock`] on the stack.
 ///
-/// Kept out of line (`#[inline(never)]`) so stack realignment to 1,024 bytes stays isolated
-/// to this helper and cannot spill into `W <= 8` decoders, `decode_split_slots`, or
-/// `ActivePage::read`.
+/// Kept out of line (`#[inline(never)]`) so the 1 KiB staging buffer stays isolated to
+/// this helper and cannot inflate stack frames in `W <= 8` decoders, `decode_split_slots`,
+/// or `ActivePage::read`.
 #[inline(never)]
 fn decode_byte_stream_split_words<const W: usize>(lanes: &[&[u8]; W], dst: &mut [[u8; W]]) {
     assert!(W.is_multiple_of(4));
     let word_count = W / 4;
     assert!(word_count <= WORD_COUNT_MAX);
-    let mut words = WordBlock([[[0_u8; 4]; WORD_BLOCK_VALUE_COUNT]; WORD_COUNT_MAX]);
-    for (block_index, block) in dst.chunks_mut(WORD_BLOCK_VALUE_COUNT).enumerate() {
-        let block_start = block_index * WORD_BLOCK_VALUE_COUNT;
-        let block_count = block.len();
-        for (word_index, block_words) in words.0[..word_count].iter_mut().enumerate() {
-            let word_lanes: [&[u8]; 4] = std::array::from_fn(|byte| {
-                &lanes[word_index * 4 + byte][block_start..block_start + block_count]
-            });
-            for (index, word) in block_words[..block_count].iter_mut().enumerate() {
-                for byte in 0..4 {
-                    word[byte] = word_lanes[byte][index];
+    let count = dst.len();
+    // Pre-slice every stream to `count` once so LLVM sees identical lengths across the
+    // `#[inline(never)]` boundary and eliminates per-block bounds checks.
+    let lanes: [&[u8]; W] = std::array::from_fn(|byte| &lanes[byte][..count]);
+    let (full_blocks, tail) = dst.as_chunks_mut::<WORD_BLOCK_VALUE_COUNT>();
+    let full_block_count = full_blocks.len();
+    let full_count = full_block_count * WORD_BLOCK_VALUE_COUNT;
+    if full_block_count > 0 {
+        let full_lanes: [&[[u8; WORD_BLOCK_VALUE_COUNT]]; W] = std::array::from_fn(|byte| {
+            let (chunks, _) = lanes[byte][..full_count].as_chunks::<WORD_BLOCK_VALUE_COUNT>();
+            chunks
+        });
+        assert!(full_lanes.iter().all(|lane| lane.len() == full_block_count));
+        for (block_index, block) in full_blocks.iter_mut().enumerate() {
+            // Scoping `words` to each full 64-value block lets LLVM prove every read byte
+            // is overwritten in Stage 1 and eliminate the zero-init `memset`.
+            let mut words = WordBlock([[[0_u8; 4]; WORD_BLOCK_VALUE_COUNT]; WORD_COUNT_MAX]);
+            for (word_index, block_words) in words.0[..word_count].iter_mut().enumerate() {
+                let byte0 = &full_lanes[word_index * 4][block_index];
+                let byte1 = &full_lanes[word_index * 4 + 1][block_index];
+                let byte2 = &full_lanes[word_index * 4 + 2][block_index];
+                let byte3 = &full_lanes[word_index * 4 + 3][block_index];
+                for (index, word) in block_words.iter_mut().enumerate() {
+                    word[0] = byte0[index];
+                    word[1] = byte1[index];
+                    word[2] = byte2[index];
+                    word[3] = byte3[index];
+                }
+            }
+            for (index, value) in block.iter_mut().enumerate() {
+                for (word_index, block_words) in words.0[..word_count].iter().enumerate() {
+                    value[word_index * 4..word_index * 4 + 4].copy_from_slice(&block_words[index]);
                 }
             }
         }
-        for (index, value) in block.iter_mut().enumerate() {
-            for (word_index, block_words) in words.0[..word_count].iter().enumerate() {
-                value[word_index * 4..word_index * 4 + 4].copy_from_slice(&block_words[index]);
+    }
+    if !tail.is_empty() {
+        let tail_lanes: [&[u8]; W] = std::array::from_fn(|byte| &lanes[byte][full_count..]);
+        for (index, value) in tail.iter_mut().enumerate() {
+            for byte in 0..W {
+                value[byte] = tail_lanes[byte][index];
             }
         }
     }
@@ -195,6 +221,9 @@ const fn width_block_value_count(width: usize, max_bytes: usize) -> usize {
 /// Decodes the `dst.len() / width` values from value `start` of `streams`, each stream
 /// `stream_size` bytes, into `dst`, a block of values at a time and one stream at a time
 /// within a block: a contiguous read and a strided write per stream.
+///
+/// Width `12` (12-byte `FIXED_LEN_BYTE_ARRAY` / `INTERVAL` / `DECIMAL`) routes through
+/// the vectorized two-stage word-interleaving kernel [`decode_byte_stream_split`].
 fn decode_width_values(
     streams: &[u8],
     stream_size: usize,
@@ -202,6 +231,12 @@ fn decode_width_values(
     start: usize,
     dst: &mut [u8],
 ) {
+    if width == 12 {
+        debug_assert_eq!(dst.len() % 12, 0);
+        let (values, _) = dst.as_chunks_mut::<12>();
+        decode_byte_stream_split::<12>(streams, start, values);
+        return;
+    }
     let values_per_block = width_block_value_count(width, usize::MAX);
     decode_width_values_blocked(streams, stream_size, width, start, values_per_block, dst);
 }
@@ -306,6 +341,28 @@ pub(crate) fn eval_byte_stream_split(
                 start,
                 op,
                 float_key_outcome(op),
+                selection,
+                count,
+            );
+        }
+        NumericCompareOp::FloatTotal(op) => {
+            let op = op.map(TotalF32);
+            eval_split::<4, TotalF32, FloatTotalPlane>(
+                streams,
+                start,
+                op,
+                int_key_outcome(op, |v| v.0.order_key()),
+                selection,
+                count,
+            );
+        }
+        NumericCompareOp::DoubleTotal(op) => {
+            let op = op.map(TotalF64);
+            eval_split::<8, TotalF64, FloatTotalPlane>(
+                streams,
+                start,
+                op,
+                int_key_outcome(op, |v| v.0.order_key()),
                 selection,
                 count,
             );
@@ -539,98 +596,180 @@ impl SplitScalar<8> for f64 {
     }
 }
 
-/// Compile-time 64-lane and 16-lane byte-plane block evaluation kernel for
-/// `BYTE_STREAM_SPLIT` pushdown (`UnsignedPlane`, `SignedPlane`, `FloatPlane`).
-trait SplitBlockKernel<const W: usize, T: SplitScalar<W>> {
-    fn eval_batch<S: Simd, B: PlaneBatch<S>>(
+/// `f32` wrapper ordered by exact IEEE 754 `totalOrder` (`f32::total_cmp`) for
+/// `BYTE_STREAM_SPLIT` scalar prefix/tail evaluation and `int_key_outcome` planning.
+#[derive(Clone, Copy)]
+struct TotalF32(f32);
+
+impl PartialEq for TotalF32 {
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for TotalF32 {}
+
+impl PartialOrd for TotalF32 {
+    #[inline(always)]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TotalF32 {
+    #[inline(always)]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+impl SplitScalar<4> for TotalF32 {
+    #[inline(always)]
+    fn from_le_bytes(bytes: [u8; 4]) -> Self {
+        Self(f32::from_le_bytes(bytes))
+    }
+}
+
+/// `f64` wrapper ordered by exact IEEE 754 `totalOrder` (`f64::total_cmp`) for
+/// `BYTE_STREAM_SPLIT` scalar prefix/tail evaluation and `int_key_outcome` planning.
+#[derive(Clone, Copy)]
+struct TotalF64(f64);
+
+impl PartialEq for TotalF64 {
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for TotalF64 {}
+
+impl PartialOrd for TotalF64 {
+    #[inline(always)]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TotalF64 {
+    #[inline(always)]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+impl SplitScalar<8> for TotalF64 {
+    #[inline(always)]
+    fn from_le_bytes(bytes: [u8; 8]) -> Self {
+        Self(f64::from_le_bytes(bytes))
+    }
+}
+
+/// Compile-time MSB and lower-plane byte transformation for `BYTE_STREAM_SPLIT` pushdown
+/// (`UnsignedPlane`, `SignedPlane`, `FloatPlane`).
+trait SplitPlane {
+    type Context<S: Simd, B: PlaneBatch<S>>: Copy;
+    const IS_FLOAT: bool;
+
+    /// Loads plane `W - 1` (MSB) and returns `(raw_msb, key_msb, context)` where
+    /// `context` is carried into [`Self::load_lower`] for tied lanes.
+    fn load_msb<S: Simd, B: PlaneBatch<S>>(
         simd: S,
-        lanes: &[&[u8]; W],
-        offset: usize,
-        op: ScalarCompareOp<T>,
-        plan: KeyPlan<W>,
-        active: u64,
-    ) -> u64;
+        block: &B::Block,
+    ) -> (B, B, Self::Context<S, B>);
+
+    /// Loads a lower byte plane (`0..W - 1`) and maps it into order-key space using
+    /// `context` from [`Self::load_msb`].
+    fn load_lower<S: Simd, B: PlaneBatch<S>>(
+        simd: S,
+        block: &B::Block,
+        context: Self::Context<S, B>,
+    ) -> B;
 }
 
 struct UnsignedPlane;
 
-impl<const W: usize, T: SplitScalar<W>> SplitBlockKernel<W, T> for UnsignedPlane {
+impl SplitPlane for UnsignedPlane {
+    type Context<S: Simd, B: PlaneBatch<S>> = ();
+    const IS_FLOAT: bool = false;
+
     #[inline(always)]
-    fn eval_batch<S: Simd, B: PlaneBatch<S>>(
-        simd: S,
-        lanes: &[&[u8]; W],
-        offset: usize,
-        _op: ScalarCompareOp<T>,
-        plan: KeyPlan<W>,
-        active: u64,
-    ) -> u64 {
-        eval_block_planes(simd, plan, active, |plane| {
-            B::load(simd, &lanes[plane][offset..offset + B::LANES])
-        })
+    fn load_msb<S: Simd, B: PlaneBatch<S>>(simd: S, block: &B::Block) -> (B, B, ()) {
+        let raw = B::load(simd, block);
+        (raw, raw, ())
+    }
+
+    #[inline(always)]
+    fn load_lower<S: Simd, B: PlaneBatch<S>>(simd: S, block: &B::Block, (): ()) -> B {
+        B::load(simd, block)
     }
 }
 
 struct SignedPlane;
 
-impl<const W: usize, T: SplitScalar<W>> SplitBlockKernel<W, T> for SignedPlane {
+impl SplitPlane for SignedPlane {
+    type Context<S: Simd, B: PlaneBatch<S>> = ();
+    const IS_FLOAT: bool = false;
+
     #[inline(always)]
-    fn eval_batch<S: Simd, B: PlaneBatch<S>>(
-        simd: S,
-        lanes: &[&[u8]; W],
-        offset: usize,
-        _op: ScalarCompareOp<T>,
-        plan: KeyPlan<W>,
-        active: u64,
-    ) -> u64 {
-        eval_block_planes(simd, plan, active, |plane| {
-            let raw = B::load(simd, &lanes[plane][offset..offset + B::LANES]);
-            if plane == W - 1 {
-                raw.xor_splat(simd, 0x80)
-            } else {
-                raw
-            }
-        })
+    fn load_msb<S: Simd, B: PlaneBatch<S>>(simd: S, block: &B::Block) -> (B, B, ()) {
+        let raw = B::load(simd, block);
+        (raw, raw.xor_splat(simd, 0x80), ())
+    }
+
+    #[inline(always)]
+    fn load_lower<S: Simd, B: PlaneBatch<S>>(simd: S, block: &B::Block, (): ()) -> B {
+        B::load(simd, block)
     }
 }
 
 struct FloatPlane;
 
-impl<const W: usize, T: SplitScalar<W>> SplitBlockKernel<W, T> for FloatPlane {
+impl SplitPlane for FloatPlane {
+    type Context<S: Simd, B: PlaneBatch<S>> = B;
+    const IS_FLOAT: bool = true;
+
     #[inline(always)]
-    fn eval_batch<S: Simd, B: PlaneBatch<S>>(
-        simd: S,
-        lanes: &[&[u8]; W],
-        offset: usize,
-        op: ScalarCompareOp<T>,
-        plan: KeyPlan<W>,
-        active: u64,
-    ) -> u64 {
-        let msb = B::load(simd, &lanes[W - 1][offset..offset + B::LANES]);
-        // Any IEEE-754 `NaN` or `±Inf` has all 7 exponent bits in the MSB byte set.
-        // Evaluate finite lanes on MSB-first byte planes and patch only the rare
-        // `NaN`/`±Inf` lanes individually.
-        let special = msb.float_special_mask(simd) & active;
-        let finite_active = active & !special;
-        let mut matched = if finite_active != 0 {
-            let sign_mask = msb.float_sign_mask(simd);
-            eval_block_planes(simd, plan, finite_active, |plane| {
-                if plane == W - 1 {
-                    msb.xor(sign_mask.or_splat(simd, 0x80))
-                } else {
-                    B::load(simd, &lanes[plane][offset..offset + B::LANES]).xor(sign_mask)
-                }
-            })
-        } else {
-            0
-        };
-        if special != 0 {
-            matched |= eval_special_lanes(lanes, offset, op, special);
-        }
-        matched
+    fn load_msb<S: Simd, B: PlaneBatch<S>>(simd: S, block: &B::Block) -> (B, B, B) {
+        let raw = B::load(simd, block);
+        let sign_mask = raw.float_sign_mask(simd);
+        let key_msb = raw.xor(sign_mask.or_splat(simd, 0x80));
+        (raw, key_msb, sign_mask)
+    }
+
+    #[inline(always)]
+    fn load_lower<S: Simd, B: PlaneBatch<S>>(simd: S, block: &B::Block, context: B) -> B {
+        B::load(simd, block).xor(context)
     }
 }
 
-fn eval_split<const W: usize, T: SplitScalar<W>, K: SplitBlockKernel<W, T>>(
+/// Float byte-plane transform under IEEE 754 `totalOrder`: uses the exact same bijective
+/// MSB/lower-plane order-key mapping as [`FloatPlane`], with `IS_FLOAT = false` so
+/// `find_nan_lanes` is skipped completely.
+struct FloatTotalPlane;
+
+impl SplitPlane for FloatTotalPlane {
+    type Context<S: Simd, B: PlaneBatch<S>> = B;
+    const IS_FLOAT: bool = false;
+
+    #[inline(always)]
+    fn load_msb<S: Simd, B: PlaneBatch<S>>(simd: S, block: &B::Block) -> (B, B, B) {
+        FloatPlane::load_msb(simd, block)
+    }
+
+    #[inline(always)]
+    fn load_lower<S: Simd, B: PlaneBatch<S>>(simd: S, block: &B::Block, context: B) -> B {
+        FloatPlane::load_lower(simd, block, context)
+    }
+}
+
+/// Evaluates `outcome` over `count` values of `streams` for one `(W, T, P)` specialization.
+///
+/// Kept out of line (`#[inline(never)]`) so [`eval_byte_stream_split`] stays a tiny
+/// 6-way dispatcher rather than inlining all six typed kernels into one function.
+#[inline(never)]
+fn eval_split<const W: usize, T: SplitScalar<W>, P: SplitPlane>(
     streams: &[u8],
     start: usize,
     op: ScalarCompareOp<T>,
@@ -655,19 +794,6 @@ fn eval_split<const W: usize, T: SplitScalar<W>, K: SplitBlockKernel<W, T>>(
         bytes: sel_bytes,
         bit_offset,
     } = selection;
-    dispatch!(Level::new(), simd => eval_split_simd::<_, W, T, K>(simd, &lanes, op, plan, sel_bytes, bit_offset, total));
-}
-
-#[inline(always)]
-fn eval_split_simd<S: Simd, const W: usize, T: SplitScalar<W>, K: SplitBlockKernel<W, T>>(
-    simd: S,
-    lanes: &[&[u8]; W],
-    op: ScalarCompareOp<T>,
-    plan: KeyPlan<W>,
-    sel_bytes: &mut [u8],
-    bit_offset: usize,
-    total: usize,
-) {
     let mut done = 0_usize;
 
     // Align to a byte boundary in `sel_bytes` once so full 64- and 16-value blocks
@@ -675,63 +801,333 @@ fn eval_split_simd<S: Simd, const W: usize, T: SplitScalar<W>, K: SplitBlockKern
     let rem_align = bit_offset & 7;
     if rem_align != 0 {
         let align = (8 - rem_align).min(total);
-        eval_scalar_span(lanes, done, align, op, sel_bytes, bit_offset + done);
+        eval_scalar_span(&lanes, done, align, op, sel_bytes, bit_offset + done);
         done += align;
     }
 
-    while total - done >= 64 {
+    let blocks_64 = (total - done) / 64;
+    if blocks_64 > 0 {
         let byte_pos = (bit_offset + done) >> 3;
-        let active = load_sel_word(sel_bytes, byte_pos);
-        if active != 0 {
-            let matched = K::eval_batch::<S, [u8x16<S>; 4]>(simd, lanes, done, op, plan, active);
-            let out = (active & matched).to_le_bytes();
-            sel_bytes[byte_pos..byte_pos + 8].copy_from_slice(&out);
+        let aligned_lanes: [&[u8]; W] = std::array::from_fn(|byte| &lanes[byte][done..]);
+        let (sel_words, _) = sel_bytes[byte_pos..byte_pos + blocks_64 * 8].as_chunks_mut::<8>();
+        match plan {
+            KeyPlan::Eq(target) => {
+                eval_split_64_eq::<W, P>(&aligned_lanes, target, false, sel_words);
+            }
+            KeyPlan::NotEq(target) => {
+                eval_split_64_eq::<W, P>(&aligned_lanes, target, true, sel_words);
+            }
+            KeyPlan::Lt(target) => {
+                eval_split_64_lt::<W, P>(&aligned_lanes, target, false, sel_words);
+            }
+            KeyPlan::LtEq(target) => {
+                eval_split_64_lt::<W, P>(&aligned_lanes, target, true, sel_words);
+            }
+            KeyPlan::Gt(target) => {
+                eval_split_64_gt::<W, P>(&aligned_lanes, target, false, sel_words);
+            }
+            KeyPlan::GtEq(target) => {
+                eval_split_64_gt::<W, P>(&aligned_lanes, target, true, sel_words);
+            }
+            KeyPlan::Between { low, high } => {
+                eval_split_64_between::<W, P>(&aligned_lanes, low, high, false, sel_words);
+            }
+            KeyPlan::NotBetween { low, high } => {
+                eval_split_64_between::<W, P>(&aligned_lanes, low, high, true, sel_words);
+            }
         }
-        done += 64;
+        done += blocks_64 * 64;
     }
 
-    while total - done >= 16 {
+    let blocks_16 = (total - done) / 16;
+    if blocks_16 > 0 {
         let byte_pos = (bit_offset + done) >> 3;
-        let active = u16::from_le_bytes([sel_bytes[byte_pos], sel_bytes[byte_pos + 1]]);
-        if active != 0 {
-            let matched =
-                K::eval_batch::<S, u8x16<S>>(simd, lanes, done, op, plan, u64::from(active)) as u16;
-            let out = (active & matched).to_le_bytes();
-            sel_bytes[byte_pos..byte_pos + 2].copy_from_slice(&out);
-        }
-        done += 16;
+        let tail_lanes: [&[u8]; W] = std::array::from_fn(|byte| &lanes[byte][done..]);
+        let (sel_pairs, _) = sel_bytes[byte_pos..byte_pos + blocks_16 * 2].as_chunks_mut::<2>();
+        eval_split_16::<W, P>(&tail_lanes, plan, sel_pairs);
+        done += blocks_16 * 16;
     }
 
     if done < total {
-        eval_scalar_span(lanes, done, total - done, op, sel_bytes, bit_offset + done);
+        eval_scalar_span(&lanes, done, total - done, op, sel_bytes, bit_offset + done);
     }
 }
 
-/// Evaluates only the lanes marked in `special` (where `(msb & 0x7F) == 0x7F`, i.e.,
-/// `NaN` or `±Inf`) via exact IEEE-754 `op.eval`.
-#[inline]
-fn eval_special_lanes<const W: usize, T: SplitScalar<W>>(
+#[inline(never)]
+fn eval_split_64_eq<const W: usize, P: SplitPlane>(
     lanes: &[&[u8]; W],
-    offset: usize,
-    op: ScalarCompareOp<T>,
-    mut special: u64,
-) -> u64 {
-    let mut matched = 0_u64;
-    while special != 0 {
-        let lane = special.trailing_zeros() as usize;
-        let raw: [u8; W] = std::array::from_fn(|plane| lanes[plane][offset + lane]);
-        if op.eval(T::from_le_bytes(raw)) {
-            matched |= 1_u64 << lane;
+    target: [u8; W],
+    negate: bool,
+    sel_words: &mut [[u8; 8]],
+) {
+    let block_count = sel_words.len();
+    let block_values = block_count * 64;
+    let lane_blocks: [&[[u8; 64]]; W] = std::array::from_fn(|byte| {
+        let (chunks, _) = lanes[byte][..block_values].as_chunks::<64>();
+        chunks
+    });
+    assert!(lane_blocks.iter().all(|lane| lane.len() == block_count));
+    dispatch!(Level::new(), simd => {
+        for (block_index, word_bytes) in sel_words.iter_mut().enumerate() {
+            let active = u64::from_le_bytes(*word_bytes);
+            if active != 0 {
+                let matched = eval_batch_eq::<_, W, [u8x16<_>; 4], P>(
+                    simd,
+                    &lane_blocks,
+                    block_index,
+                    target,
+                    negate,
+                    active,
+                );
+                *word_bytes = (active & matched).to_le_bytes();
+            }
         }
-        special &= special - 1;
+    });
+}
+
+#[inline(never)]
+fn eval_split_64_lt<const W: usize, P: SplitPlane>(
+    lanes: &[&[u8]; W],
+    target: [u8; W],
+    inclusive: bool,
+    sel_words: &mut [[u8; 8]],
+) {
+    let block_count = sel_words.len();
+    let block_values = block_count * 64;
+    let lane_blocks: [&[[u8; 64]]; W] = std::array::from_fn(|byte| {
+        let (chunks, _) = lanes[byte][..block_values].as_chunks::<64>();
+        chunks
+    });
+    assert!(lane_blocks.iter().all(|lane| lane.len() == block_count));
+    dispatch!(Level::new(), simd => {
+        for (block_index, word_bytes) in sel_words.iter_mut().enumerate() {
+            let active = u64::from_le_bytes(*word_bytes);
+            if active != 0 {
+                let matched = eval_batch_lt::<_, W, [u8x16<_>; 4], P>(
+                    simd,
+                    lanes,
+                    &lane_blocks,
+                    block_index,
+                    target,
+                    inclusive,
+                    active,
+                );
+                *word_bytes = (active & matched).to_le_bytes();
+            }
+        }
+    });
+}
+
+#[inline(never)]
+fn eval_split_64_gt<const W: usize, P: SplitPlane>(
+    lanes: &[&[u8]; W],
+    target: [u8; W],
+    inclusive: bool,
+    sel_words: &mut [[u8; 8]],
+) {
+    let block_count = sel_words.len();
+    let block_values = block_count * 64;
+    let lane_blocks: [&[[u8; 64]]; W] = std::array::from_fn(|byte| {
+        let (chunks, _) = lanes[byte][..block_values].as_chunks::<64>();
+        chunks
+    });
+    assert!(lane_blocks.iter().all(|lane| lane.len() == block_count));
+    dispatch!(Level::new(), simd => {
+        for (block_index, word_bytes) in sel_words.iter_mut().enumerate() {
+            let active = u64::from_le_bytes(*word_bytes);
+            if active != 0 {
+                let matched = eval_batch_gt::<_, W, [u8x16<_>; 4], P>(
+                    simd,
+                    lanes,
+                    &lane_blocks,
+                    block_index,
+                    target,
+                    inclusive,
+                    active,
+                );
+                *word_bytes = (active & matched).to_le_bytes();
+            }
+        }
+    });
+}
+
+#[inline(never)]
+fn eval_split_64_between<const W: usize, P: SplitPlane>(
+    lanes: &[&[u8]; W],
+    low: [u8; W],
+    high: [u8; W],
+    negate: bool,
+    sel_words: &mut [[u8; 8]],
+) {
+    let block_count = sel_words.len();
+    let block_values = block_count * 64;
+    let lane_blocks: [&[[u8; 64]]; W] = std::array::from_fn(|byte| {
+        let (chunks, _) = lanes[byte][..block_values].as_chunks::<64>();
+        chunks
+    });
+    assert!(lane_blocks.iter().all(|lane| lane.len() == block_count));
+    dispatch!(Level::new(), simd => {
+        for (block_index, word_bytes) in sel_words.iter_mut().enumerate() {
+            let active = u64::from_le_bytes(*word_bytes);
+            if active != 0 {
+                let matched = eval_batch_between::<_, W, [u8x16<_>; 4], P>(
+                    simd,
+                    &lane_blocks,
+                    block_index,
+                    low,
+                    high,
+                    negate,
+                    active,
+                );
+                *word_bytes = (active & matched).to_le_bytes();
+            }
+        }
+    });
+}
+
+/// Evaluates up to three trailing 16-value SIMD blocks (`< 64` values) out of line so the
+/// 16-lane tail never inflates register pressure or code size in the 64-lane hot loops.
+#[inline(never)]
+fn eval_split_16<const W: usize, P: SplitPlane>(
+    lanes: &[&[u8]; W],
+    plan: KeyPlan<W>,
+    sel_pairs: &mut [[u8; 2]],
+) {
+    let block_count = sel_pairs.len();
+    let block_values = block_count * 16;
+    let lane_blocks: [&[[u8; 16]]; W] = std::array::from_fn(|byte| {
+        let (chunks, _) = lanes[byte][..block_values].as_chunks::<16>();
+        chunks
+    });
+    assert!(lane_blocks.iter().all(|lane| lane.len() == block_count));
+    dispatch!(Level::new(), simd => {
+        for (block_index, pair_bytes) in sel_pairs.iter_mut().enumerate() {
+            let active = u16::from_le_bytes(*pair_bytes);
+            if active != 0 {
+                let active_u64 = u64::from(active);
+                let matched = match plan {
+                    KeyPlan::Eq(target) => eval_batch_eq::<_, W, u8x16<_>, P>(
+                        simd,
+                        &lane_blocks,
+                        block_index,
+                        target,
+                        false,
+                        active_u64,
+                    ),
+                    KeyPlan::NotEq(target) => eval_batch_eq::<_, W, u8x16<_>, P>(
+                        simd,
+                        &lane_blocks,
+                        block_index,
+                        target,
+                        true,
+                        active_u64,
+                    ),
+                    KeyPlan::Lt(target) => eval_batch_lt::<_, W, u8x16<_>, P>(
+                        simd,
+                        lanes,
+                        &lane_blocks,
+                        block_index,
+                        target,
+                        false,
+                        active_u64,
+                    ),
+                    KeyPlan::LtEq(target) => eval_batch_lt::<_, W, u8x16<_>, P>(
+                        simd,
+                        lanes,
+                        &lane_blocks,
+                        block_index,
+                        target,
+                        true,
+                        active_u64,
+                    ),
+                    KeyPlan::Gt(target) => eval_batch_gt::<_, W, u8x16<_>, P>(
+                        simd,
+                        lanes,
+                        &lane_blocks,
+                        block_index,
+                        target,
+                        false,
+                        active_u64,
+                    ),
+                    KeyPlan::GtEq(target) => eval_batch_gt::<_, W, u8x16<_>, P>(
+                        simd,
+                        lanes,
+                        &lane_blocks,
+                        block_index,
+                        target,
+                        true,
+                        active_u64,
+                    ),
+                    KeyPlan::Between { low, high } => eval_batch_between::<_, W, u8x16<_>, P>(
+                        simd,
+                        &lane_blocks,
+                        block_index,
+                        low,
+                        high,
+                        false,
+                        active_u64,
+                    ),
+                    KeyPlan::NotBetween { low, high } => eval_batch_between::<_, W, u8x16<_>, P>(
+                        simd,
+                        &lane_blocks,
+                        block_index,
+                        low,
+                        high,
+                        true,
+                        active_u64,
+                    ),
+                };
+                *pair_bytes = (active & matched as u16).to_le_bytes();
+            }
+        }
+    });
+}
+
+/// Checks each candidate lane in `suspect` (whose raw MSB byte is already known to be
+/// `0x7F` for `+NaN` or `0xFF` for `-NaN`, so its top 7 exponent bits are all `1`) and
+/// returns a bitmask of lanes that are true IEEE-754 `NaN`s (`exp == all 1s && mantissa != 0`).
+///
+/// Finite values with `exp` in `0x7F0..=0x7FE` (`f64`) or `0xFE` (`f32`) and `±Inf`
+/// return `0` here. Checking `lanes[W - 2]` first resolves finite candidates and quiet
+/// `NaN`s in a single byte load without touching lower byte streams.
+#[cold]
+#[inline(never)]
+fn find_nan_lanes<const W: usize>(lanes: &[&[u8]; W], offset: usize, mut suspect: u64) -> u64 {
+    const {
+        assert!(W == 4 || W == 8);
     }
-    matched
+    // Remaining exponent bits in plane `W - 2`: 4 high bits (`0xF0`) for `f64`,
+    // 1 high bit (`0x80`) for `f32`.
+    let exp_lo_mask: u8 = if W == 8 { 0xF0 } else { 0x80 };
+    let mantissa_hi_mask: u8 = !exp_lo_mask;
+    let mut nan_mask = 0_u64;
+    while suspect != 0 {
+        let lane = suspect.trailing_zeros() as usize;
+        let idx = offset + lane;
+        let second_msb = lanes[W - 2][idx];
+        let is_nan = if (second_msb & exp_lo_mask) != exp_lo_mask {
+            false
+        } else if (second_msb & mantissa_hi_mask) != 0 {
+            true
+        } else {
+            let mut lower_or = 0_u8;
+            for plane in &lanes[..W - 2] {
+                lower_or |= plane[idx];
+            }
+            lower_or != 0
+        };
+        if is_nan {
+            nan_mask |= 1_u64 << lane;
+        }
+        suspect &= suspect - 1;
+    }
+    nan_mask
 }
 
 /// Evaluates `count` values at `offset` directly against `op`, only reconstructing lanes
 /// whose incoming selection bit is `1`. Used for unaligned prefixes and trailing `< 16`
 /// tails.
-#[inline]
+#[inline(never)]
 fn eval_scalar_span<const W: usize, T: SplitScalar<W>>(
     lanes: &[&[u8]; W],
     offset: usize,
@@ -755,26 +1151,12 @@ fn eval_scalar_span<const W: usize, T: SplitScalar<W>>(
 }
 
 #[inline(always)]
-fn load_sel_word(sel_bytes: &[u8], byte_pos: usize) -> u64 {
-    u64::from_le_bytes([
-        sel_bytes[byte_pos],
-        sel_bytes[byte_pos + 1],
-        sel_bytes[byte_pos + 2],
-        sel_bytes[byte_pos + 3],
-        sel_bytes[byte_pos + 4],
-        sel_bytes[byte_pos + 5],
-        sel_bytes[byte_pos + 6],
-        sel_bytes[byte_pos + 7],
-    ])
-}
-
-#[inline(always)]
-fn load_4_u8x16<S: Simd>(simd: S, slice: &[u8]) -> [u8x16<S>; 4] {
+fn load_4_u8x16<S: Simd>(simd: S, block: &[u8; 64]) -> [u8x16<S>; 4] {
     [
-        u8x16::from_slice(simd, &slice[0..16]),
-        u8x16::from_slice(simd, &slice[16..32]),
-        u8x16::from_slice(simd, &slice[32..48]),
-        u8x16::from_slice(simd, &slice[48..64]),
+        u8x16::from_slice(simd, &block[0..16]),
+        u8x16::from_slice(simd, &block[16..32]),
+        u8x16::from_slice(simd, &block[32..48]),
+        u8x16::from_slice(simd, &block[48..64]),
     ]
 }
 
@@ -793,11 +1175,11 @@ fn pack_4_masks<S: Simd>(
 /// 16-lane batches).
 trait PlaneBatch<S: Simd>: Copy {
     const LANES: usize;
-    fn load(simd: S, slice: &[u8]) -> Self;
+    type Block;
+    fn load(simd: S, block: &Self::Block) -> Self;
     fn xor(self, other: Self) -> Self;
     fn xor_splat(self, simd: S, byte: u8) -> Self;
     fn or_splat(self, simd: S, byte: u8) -> Self;
-    fn float_special_mask(self, simd: S) -> u64;
     fn float_sign_mask(self, simd: S) -> Self;
     fn cmp_eq(self, simd: S, target: u8) -> u64;
     fn cmp_lt_eq(self, simd: S, target: u8) -> (u64, u64);
@@ -806,10 +1188,11 @@ trait PlaneBatch<S: Simd>: Copy {
 
 impl<S: Simd> PlaneBatch<S> for [u8x16<S>; 4] {
     const LANES: usize = 64;
+    type Block = [u8; 64];
 
     #[inline(always)]
-    fn load(simd: S, slice: &[u8]) -> Self {
-        load_4_u8x16(simd, slice)
+    fn load(simd: S, block: &[u8; 64]) -> Self {
+        load_4_u8x16(simd, block)
     }
 
     #[inline(always)]
@@ -832,17 +1215,6 @@ impl<S: Simd> PlaneBatch<S> for [u8x16<S>; 4] {
     fn or_splat(self, simd: S, byte: u8) -> Self {
         let mask = u8x16::splat(simd, byte);
         self.map(|v| v | mask)
-    }
-
-    #[inline(always)]
-    fn float_special_mask(self, simd: S) -> u64 {
-        let mask_7f = u8x16::splat(simd, 0x7F);
-        pack_4_masks(
-            (self[0] & mask_7f).simd_eq(mask_7f),
-            (self[1] & mask_7f).simd_eq(mask_7f),
-            (self[2] & mask_7f).simd_eq(mask_7f),
-            (self[3] & mask_7f).simd_eq(mask_7f),
-        )
     }
 
     #[inline(always)]
@@ -903,10 +1275,11 @@ impl<S: Simd> PlaneBatch<S> for [u8x16<S>; 4] {
 
 impl<S: Simd> PlaneBatch<S> for u8x16<S> {
     const LANES: usize = 16;
+    type Block = [u8; 16];
 
     #[inline(always)]
-    fn load(simd: S, slice: &[u8]) -> Self {
-        Self::from_slice(simd, slice)
+    fn load(simd: S, block: &[u8; 16]) -> Self {
+        Self::from_slice(simd, block)
     }
 
     #[inline(always)]
@@ -922,12 +1295,6 @@ impl<S: Simd> PlaneBatch<S> for u8x16<S> {
     #[inline(always)]
     fn or_splat(self, simd: S, byte: u8) -> Self {
         self | Self::splat(simd, byte)
-    }
-
-    #[inline(always)]
-    fn float_special_mask(self, simd: S) -> u64 {
-        let mask_7f = Self::splat(simd, 0x7F);
-        (self & mask_7f).simd_eq(mask_7f).to_bitmask()
     }
 
     #[inline(always)]
@@ -954,99 +1321,186 @@ impl<S: Simd> PlaneBatch<S> for u8x16<S> {
     }
 }
 
-/// Evaluates `plan` over a 64- or 16-lane batch of order-preserving key bytes, calling
-/// `load_plane(plane)` from MSB (`W - 1`) down to LSB (`0`) and returning as soon as no
-/// active lane remains tied.
+/// Evaluates `Eq` (`negate = false`) or `NotEq` (`negate = true`) over a 64- or 16-lane
+/// batch of order-preserving key bytes.
+///
+/// For floats, `float_key_outcome` guarantees `target` is non-NaN and routes `±0.0` through
+/// `Between`/`NotBetween`, so every `NaN` key disagrees with `target` and already produces
+/// the exact IEEE-754 result without a NaN slow path.
 #[inline(always)]
-fn eval_block_planes<S: Simd, const W: usize, B: PlaneBatch<S>>(
+fn eval_batch_eq<S: Simd, const W: usize, B: PlaneBatch<S>, P: SplitPlane>(
     simd: S,
-    plan: KeyPlan<W>,
+    lane_blocks: &[&[B::Block]; W],
+    block_index: usize,
+    target: [u8; W],
+    negate: bool,
     active: u64,
-    mut load_plane: impl FnMut(usize) -> B,
 ) -> u64 {
-    match plan {
-        KeyPlan::Eq(target) => {
-            let mut undecided = active;
-            for plane in (0..W).rev() {
-                undecided &= load_plane(plane).cmp_eq(simd, target[plane]);
-                if undecided == 0 {
-                    return 0;
-                }
+    let (_raw_msb, key_msb, context) = P::load_msb::<S, B>(simd, &lane_blocks[W - 1][block_index]);
+    let mut undecided = active & key_msb.cmp_eq(simd, target[W - 1]);
+    if undecided != 0 {
+        for plane in (0..W - 1).rev() {
+            let key = P::load_lower::<S, B>(simd, &lane_blocks[plane][block_index], context);
+            undecided &= key.cmp_eq(simd, target[plane]);
+            if undecided == 0 {
+                break;
             }
-            undecided
-        }
-        KeyPlan::NotEq(target) => {
-            let mut undecided = active;
-            for plane in (0..W).rev() {
-                undecided &= load_plane(plane).cmp_eq(simd, target[plane]);
-                if undecided == 0 {
-                    return active;
-                }
-            }
-            active & !undecided
-        }
-        KeyPlan::Lt(target) | KeyPlan::LtEq(target) => {
-            let inclusive = matches!(plan, KeyPlan::LtEq(_));
-            let mut matched = 0_u64;
-            let mut undecided = active;
-            for plane in (0..W).rev() {
-                let (lt, eq) = load_plane(plane).cmp_lt_eq(simd, target[plane]);
-                matched |= undecided & lt;
-                undecided &= eq;
-                if undecided == 0 {
-                    return matched;
-                }
-            }
-            if inclusive {
-                matched | undecided
-            } else {
-                matched
-            }
-        }
-        KeyPlan::Gt(target) | KeyPlan::GtEq(target) => {
-            let inclusive = matches!(plan, KeyPlan::GtEq(_));
-            let mut matched = 0_u64;
-            let mut undecided = active;
-            for plane in (0..W).rev() {
-                let (gt, eq) = load_plane(plane).cmp_gt_eq(simd, target[plane]);
-                matched |= undecided & gt;
-                undecided &= eq;
-                if undecided == 0 {
-                    return matched;
-                }
-            }
-            if inclusive {
-                matched | undecided
-            } else {
-                matched
-            }
-        }
-        KeyPlan::Between { low, high } | KeyPlan::NotBetween { low, high } => {
-            let negate = matches!(plan, KeyPlan::NotBetween { .. });
-            let mut alive = active;
-            let mut tie_lo = active;
-            let mut tie_hi = active;
-            for plane in (0..W).rev() {
-                let vals = load_plane(plane);
-                if tie_lo != 0 {
-                    let (lt_lo, eq_lo) = vals.cmp_lt_eq(simd, low[plane]);
-                    alive &= !(tie_lo & lt_lo);
-                    tie_lo &= eq_lo;
-                }
-                if tie_hi != 0 {
-                    let (gt_hi, eq_hi) = vals.cmp_gt_eq(simd, high[plane]);
-                    alive &= !(tie_hi & gt_hi);
-                    tie_hi &= eq_hi;
-                }
-                tie_lo &= alive;
-                tie_hi &= alive;
-                if (tie_lo | tie_hi) == 0 {
-                    break;
-                }
-            }
-            if negate { active & !alive } else { alive }
         }
     }
+    if negate {
+        active & !undecided
+    } else {
+        undecided
+    }
+}
+
+/// Evaluates `Lt` (`inclusive = false`) or `LtEq` (`inclusive = true`) over a 64- or
+/// 16-lane batch of order-preserving key bytes.
+///
+/// For floats, every finite value (including `±0.0` and subnormals), `±Inf`, and `+NaN`
+/// produces the exact IEEE-754 result directly; only `-NaN` (raw MSB `0xFF`, which sorts
+/// below `-Inf`) can falsely match and is cleared via [`find_nan_lanes`].
+#[inline(always)]
+fn eval_batch_lt<S: Simd, const W: usize, B: PlaneBatch<S>, P: SplitPlane>(
+    simd: S,
+    lanes: &[&[u8]; W],
+    lane_blocks: &[&[B::Block]; W],
+    block_index: usize,
+    target: [u8; W],
+    inclusive: bool,
+    active: u64,
+) -> u64 {
+    let (raw_msb, key_msb, context) = P::load_msb::<S, B>(simd, &lane_blocks[W - 1][block_index]);
+    // Compute the 64-bit `-NaN` candidate mask while `raw_msb` is live so `raw_msb` frees
+    // its SIMD registers before the lower-plane loop.
+    let nan_cand = if P::IS_FLOAT {
+        raw_msb.cmp_eq(simd, 0xFF)
+    } else {
+        0
+    };
+    let (msb_lt, msb_eq) = key_msb.cmp_lt_eq(simd, target[W - 1]);
+    let mut matched = active & msb_lt;
+    let mut undecided = active & msb_eq;
+    if undecided != 0 {
+        for plane in (0..W - 1).rev() {
+            let key = P::load_lower::<S, B>(simd, &lane_blocks[plane][block_index], context);
+            let (plane_lt, plane_eq) = key.cmp_lt_eq(simd, target[plane]);
+            matched |= undecided & plane_lt;
+            undecided &= plane_eq;
+            if undecided == 0 {
+                break;
+            }
+        }
+        if inclusive {
+            matched |= undecided;
+        }
+    }
+    if P::IS_FLOAT {
+        let suspect = matched & nan_cand;
+        if suspect != 0 {
+            matched &= !find_nan_lanes::<W>(lanes, block_index * B::LANES, suspect);
+        }
+    }
+    matched
+}
+
+/// Evaluates `Gt` (`inclusive = false`) or `GtEq` (`inclusive = true`) over a 64- or
+/// 16-lane batch of order-preserving key bytes.
+///
+/// For floats, every finite value (including `±0.0` and subnormals), `±Inf`, and `-NaN`
+/// produces the exact IEEE-754 result directly; only `+NaN` (raw MSB `0x7F`, which sorts
+/// above `+Inf`) can falsely match and is cleared via [`find_nan_lanes`].
+#[inline(always)]
+fn eval_batch_gt<S: Simd, const W: usize, B: PlaneBatch<S>, P: SplitPlane>(
+    simd: S,
+    lanes: &[&[u8]; W],
+    lane_blocks: &[&[B::Block]; W],
+    block_index: usize,
+    target: [u8; W],
+    inclusive: bool,
+    active: u64,
+) -> u64 {
+    let (raw_msb, key_msb, context) = P::load_msb::<S, B>(simd, &lane_blocks[W - 1][block_index]);
+    // Compute the 64-bit `+NaN` candidate mask while `raw_msb` is live so `raw_msb` frees
+    // its SIMD registers before the lower-plane loop.
+    let nan_cand = if P::IS_FLOAT {
+        raw_msb.cmp_eq(simd, 0x7F)
+    } else {
+        0
+    };
+    let (msb_gt, msb_eq) = key_msb.cmp_gt_eq(simd, target[W - 1]);
+    let mut matched = active & msb_gt;
+    let mut undecided = active & msb_eq;
+    if undecided != 0 {
+        for plane in (0..W - 1).rev() {
+            let key = P::load_lower::<S, B>(simd, &lane_blocks[plane][block_index], context);
+            let (plane_gt, plane_eq) = key.cmp_gt_eq(simd, target[plane]);
+            matched |= undecided & plane_gt;
+            undecided &= plane_eq;
+            if undecided == 0 {
+                break;
+            }
+        }
+        if inclusive {
+            matched |= undecided;
+        }
+    }
+    if P::IS_FLOAT {
+        let suspect = matched & nan_cand;
+        if suspect != 0 {
+            matched &= !find_nan_lanes::<W>(lanes, block_index * B::LANES, suspect);
+        }
+    }
+    matched
+}
+
+/// Evaluates `Between` (`negate = false`) or `NotBetween` (`negate = true`) over a 64- or
+/// 16-lane batch of order-preserving key bytes.
+///
+/// For floats, `float_key_outcome` guarantees `low` and `high` are non-NaN in `[-Inf, +Inf]`,
+/// so `-NaN < key(-Inf) <= low` and `+NaN > key(+Inf) >= high` always fall outside the
+/// range and already produce the exact IEEE-754 result without a NaN slow path.
+#[inline(always)]
+fn eval_batch_between<S: Simd, const W: usize, B: PlaneBatch<S>, P: SplitPlane>(
+    simd: S,
+    lane_blocks: &[&[B::Block]; W],
+    block_index: usize,
+    low: [u8; W],
+    high: [u8; W],
+    negate: bool,
+    active: u64,
+) -> u64 {
+    let (_raw_msb, key_msb, context) = P::load_msb::<S, B>(simd, &lane_blocks[W - 1][block_index]);
+    let mut alive = active;
+    let (msb_lt_lo, msb_eq_lo) = key_msb.cmp_lt_eq(simd, low[W - 1]);
+    alive &= !(active & msb_lt_lo);
+    let mut tie_lo = active & msb_eq_lo;
+    let (msb_gt_hi, msb_eq_hi) = key_msb.cmp_gt_eq(simd, high[W - 1]);
+    alive &= !(active & msb_gt_hi);
+    let mut tie_hi = active & msb_eq_hi;
+    tie_lo &= alive;
+    tie_hi &= alive;
+    if (tie_lo | tie_hi) != 0 {
+        for plane in (0..W - 1).rev() {
+            let vals = P::load_lower::<S, B>(simd, &lane_blocks[plane][block_index], context);
+            if tie_lo != 0 {
+                let (plane_lt_lo, plane_eq_lo) = vals.cmp_lt_eq(simd, low[plane]);
+                alive &= !(tie_lo & plane_lt_lo);
+                tie_lo &= plane_eq_lo;
+            }
+            if tie_hi != 0 {
+                let (plane_gt_hi, plane_eq_hi) = vals.cmp_gt_eq(simd, high[plane]);
+                alive &= !(tie_hi & plane_gt_hi);
+                tie_hi &= plane_eq_hi;
+            }
+            tie_lo &= alive;
+            tie_hi &= alive;
+            if (tie_lo | tie_hi) == 0 {
+                break;
+            }
+        }
+    }
+    if negate { active & !alive } else { alive }
 }
 
 #[cfg(test)]
@@ -1085,6 +1539,7 @@ mod tests {
             2 => decode_byte_stream_split::<2>(streams, start, dst.as_chunks_mut().0),
             4 => decode_byte_stream_split::<4>(streams, start, dst.as_chunks_mut().0),
             8 => decode_byte_stream_split::<8>(streams, start, dst.as_chunks_mut().0),
+            12 => decode_byte_stream_split::<12>(streams, start, dst.as_chunks_mut().0),
             16 => decode_byte_stream_split::<16>(streams, start, dst.as_chunks_mut().0),
             _ => decode_byte_stream_split_width(streams, width, start, dst),
         }
@@ -1478,6 +1933,317 @@ mod tests {
                 1,
                 f64_vals.len() - 1,
             );
+        }
+    }
+
+    const F32_IEEE754_EDGES: [f32; 22] = [
+        f32::from_bits(0xFFFF_FFFF), // -NaN (max payload)
+        f32::from_bits(0xFFC0_0000), // -NaN (quiet)
+        f32::from_bits(0xFF80_0001), // -NaN (min signaling payload in plane 0)
+        f32::NEG_INFINITY,
+        -f32::MAX,
+        f32::from_bits(0xFF00_0000), // negative finite with MSB == 0xFF
+        -1.0,
+        -f32::MIN_POSITIVE,
+        f32::from_bits(0x807F_FFFF), // -max subnormal
+        f32::from_bits(0x8000_0001), // -min subnormal
+        -0.0,
+        0.0,
+        f32::from_bits(0x0000_0001), // +min subnormal
+        f32::from_bits(0x007F_FFFF), // +max subnormal
+        f32::MIN_POSITIVE,
+        1.0,
+        f32::from_bits(0x7F00_0000), // positive finite with MSB == 0x7F
+        f32::MAX,
+        f32::INFINITY,
+        f32::from_bits(0x7F80_0001), // +NaN (min signaling payload in plane 0)
+        f32::from_bits(0x7FC0_0000), // +NaN (quiet)
+        f32::from_bits(0x7FFF_FFFF), // +NaN (max payload)
+    ];
+
+    const F64_IEEE754_EDGES: [f64; 22] = [
+        f64::from_bits(0xFFFF_FFFF_FFFF_FFFF), // -NaN (max payload)
+        f64::from_bits(0xFFF8_0000_0000_0000), // -NaN (quiet)
+        f64::from_bits(0xFFF0_0000_0000_0001), // -NaN (min signaling payload in plane 0)
+        f64::NEG_INFINITY,
+        -f64::MAX,
+        f64::from_bits(0xFF00_0000_0000_0000), // negative finite with MSB == 0xFF
+        -1.0,
+        -f64::MIN_POSITIVE,
+        f64::from_bits(0x800F_FFFF_FFFF_FFFF), // -max subnormal
+        f64::from_bits(0x8000_0000_0000_0001), // -min subnormal
+        -0.0,
+        0.0,
+        f64::from_bits(0x0000_0000_0000_0001), // +min subnormal
+        f64::from_bits(0x000F_FFFF_FFFF_FFFF), // +max subnormal
+        f64::MIN_POSITIVE,
+        1.0,
+        f64::from_bits(0x7F00_0000_0000_0000), // positive finite with MSB == 0x7F
+        f64::MAX,
+        f64::INFINITY,
+        f64::from_bits(0x7FF0_0000_0000_0001), // +NaN (min signaling payload in plane 0)
+        f64::from_bits(0x7FF8_0000_0000_0000), // +NaN (quiet)
+        f64::from_bits(0x7FFF_FFFF_FFFF_FFFF), // +NaN (max payload)
+    ];
+
+    #[test]
+    fn eval_f32_exhaustive_ieee754_edge_cases() {
+        // Repeat edges across unaligned prefix, 64-lane blocks, 16-lane blocks, and scalar tail.
+        let f32_vals: Vec<f32> = (0..155)
+            .map(|i| F32_IEEE754_EDGES[i % F32_IEEE754_EDGES.len()])
+            .collect();
+        let f32_targets = [
+            f32::NEG_INFINITY,
+            -f32::MAX,
+            -f32::MIN_POSITIVE,
+            f32::from_bits(0x8000_0001),
+            -0.0,
+            0.0,
+            f32::from_bits(0x0000_0001),
+            f32::MIN_POSITIVE,
+            f32::MAX,
+            f32::INFINITY,
+            f32::NAN,
+            f32::from_bits(0xFFC0_0000),
+        ];
+        for &target in &f32_targets {
+            for op in [
+                ScalarCompareOp::Eq(target),
+                ScalarCompareOp::NotEq(target),
+                ScalarCompareOp::Lt(target),
+                ScalarCompareOp::LtEq(target),
+                ScalarCompareOp::Gt(target),
+                ScalarCompareOp::GtEq(target),
+            ] {
+                for bit_offset in [0, 5] {
+                    eval_reference(
+                        &f32_vals,
+                        f32::to_le_bytes,
+                        op,
+                        NumericCompareOp::Float(op),
+                        bit_offset,
+                        0,
+                        f32_vals.len(),
+                    );
+                }
+            }
+        }
+        for (low, high) in [
+            (f32::NEG_INFINITY, f32::INFINITY),
+            (f32::NEG_INFINITY, f32::NEG_INFINITY),
+            (f32::INFINITY, f32::INFINITY),
+            (-0.0, 0.0),
+            (0.0, -0.0),
+            (-f32::MIN_POSITIVE, f32::MIN_POSITIVE),
+            (-f32::MAX, f32::MAX),
+            (f32::NAN, 0.0),
+            (0.0, f32::NAN),
+        ] {
+            let op = ScalarCompareOp::Between { low, high };
+            for bit_offset in [0, 3] {
+                eval_reference(
+                    &f32_vals,
+                    f32::to_le_bytes,
+                    op,
+                    NumericCompareOp::Float(op),
+                    bit_offset,
+                    0,
+                    f32_vals.len(),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn eval_f64_exhaustive_ieee754_edge_cases() {
+        let f64_vals: Vec<f64> = (0..155)
+            .map(|i| F64_IEEE754_EDGES[i % F64_IEEE754_EDGES.len()])
+            .collect();
+        let f64_targets = [
+            f64::NEG_INFINITY,
+            -f64::MAX,
+            -f64::MIN_POSITIVE,
+            f64::from_bits(0x8000_0000_0000_0001),
+            -0.0,
+            0.0,
+            f64::from_bits(0x0000_0000_0000_0001),
+            f64::MIN_POSITIVE,
+            f64::MAX,
+            f64::INFINITY,
+            f64::NAN,
+            f64::from_bits(0xFFF8_0000_0000_0000),
+        ];
+        for &target in &f64_targets {
+            for op in [
+                ScalarCompareOp::Eq(target),
+                ScalarCompareOp::NotEq(target),
+                ScalarCompareOp::Lt(target),
+                ScalarCompareOp::LtEq(target),
+                ScalarCompareOp::Gt(target),
+                ScalarCompareOp::GtEq(target),
+            ] {
+                for bit_offset in [0, 5] {
+                    eval_reference(
+                        &f64_vals,
+                        f64::to_le_bytes,
+                        op,
+                        NumericCompareOp::Double(op),
+                        bit_offset,
+                        0,
+                        f64_vals.len(),
+                    );
+                }
+            }
+        }
+        for (low, high) in [
+            (f64::NEG_INFINITY, f64::INFINITY),
+            (f64::NEG_INFINITY, f64::NEG_INFINITY),
+            (f64::INFINITY, f64::INFINITY),
+            (-0.0, 0.0),
+            (0.0, -0.0),
+            (-f64::MIN_POSITIVE, f64::MIN_POSITIVE),
+            (-f64::MAX, f64::MAX),
+            (f64::NAN, 0.0),
+            (0.0, f64::NAN),
+        ] {
+            let op = ScalarCompareOp::Between { low, high };
+            for bit_offset in [0, 3] {
+                eval_reference(
+                    &f64_vals,
+                    f64::to_le_bytes,
+                    op,
+                    NumericCompareOp::Double(op),
+                    bit_offset,
+                    0,
+                    f64_vals.len(),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn find_nan_lanes_distinguishes_nan_from_finite_and_inf() {
+        // Verify `find_nan_lanes` directly on candidates whose raw MSB is `0x7F` or `0xFF`:
+        // finite `0x7F0..=0x7FE` / `0xFE` values and `±Inf` must not be flagged as NaN.
+        let mut raw64 = Vec::with_capacity(F64_IEEE754_EDGES.len() * 8);
+        for &v in &F64_IEEE754_EDGES {
+            raw64.extend_from_slice(&v.to_le_bytes());
+        }
+        let streams64 = split(&raw64, 8);
+        let lanes64: [&[u8]; 8] = std::array::from_fn(|p| {
+            &streams64[p * F64_IEEE754_EDGES.len()..(p + 1) * F64_IEEE754_EDGES.len()]
+        });
+        let mut suspect64 = 0_u64;
+        let mut expected_nan64 = 0_u64;
+        for (i, &v) in F64_IEEE754_EDGES.iter().enumerate() {
+            if (v.to_le_bytes()[7] & 0x7F) == 0x7F {
+                suspect64 |= 1_u64 << i;
+            }
+            if v.is_nan() {
+                expected_nan64 |= 1_u64 << i;
+            }
+        }
+        assert_eq!(find_nan_lanes::<8>(&lanes64, 0, suspect64), expected_nan64);
+
+        let mut raw32 = Vec::with_capacity(F32_IEEE754_EDGES.len() * 4);
+        for &v in &F32_IEEE754_EDGES {
+            raw32.extend_from_slice(&v.to_le_bytes());
+        }
+        let streams32 = split(&raw32, 4);
+        let lanes32: [&[u8]; 4] = std::array::from_fn(|p| {
+            &streams32[p * F32_IEEE754_EDGES.len()..(p + 1) * F32_IEEE754_EDGES.len()]
+        });
+        let mut suspect32 = 0_u64;
+        let mut expected_nan32 = 0_u64;
+        for (i, &v) in F32_IEEE754_EDGES.iter().enumerate() {
+            if (v.to_le_bytes()[3] & 0x7F) == 0x7F {
+                suspect32 |= 1_u64 << i;
+            }
+            if v.is_nan() {
+                expected_nan32 |= 1_u64 << i;
+            }
+        }
+        assert_eq!(find_nan_lanes::<4>(&lanes32, 0, suspect32), expected_nan32);
+    }
+
+    #[test]
+    fn eval_float_total_order_matches_total_cmp() {
+        let f32_vals: Vec<f32> = (0..153)
+            .map(|i| F32_IEEE754_EDGES[i % F32_IEEE754_EDGES.len()])
+            .collect();
+        let f32_targets = [
+            f32::from_bits(0xFFFF_FFFF),
+            -f32::NAN,
+            f32::NEG_INFINITY,
+            -0.0_f32,
+            0.0_f32,
+            1.0_f32,
+            f32::INFINITY,
+            f32::NAN,
+        ];
+        for &target in &f32_targets {
+            for op in [
+                ScalarCompareOp::Eq(target),
+                ScalarCompareOp::NotEq(target),
+                ScalarCompareOp::Lt(target),
+                ScalarCompareOp::LtEq(target),
+                ScalarCompareOp::Gt(target),
+                ScalarCompareOp::GtEq(target),
+            ] {
+                for bit_offset in [0, 5] {
+                    eval_reference(
+                        &f32_vals.iter().copied().map(TotalF32).collect::<Vec<_>>(),
+                        |v| v.0.to_le_bytes(),
+                        op.map(TotalF32),
+                        NumericCompareOp::FloatTotal(op),
+                        bit_offset,
+                        0,
+                        f32_vals.len(),
+                    );
+                }
+            }
+        }
+        for &(low, high) in &[
+            (-f32::NAN, f32::NAN),
+            (f32::NAN, -f32::NAN),
+            (-0.0_f32, -0.0_f32),
+            (-0.0_f32, 0.0_f32),
+            (0.0_f32, -0.0_f32),
+        ] {
+            let op = ScalarCompareOp::Between { low, high };
+            eval_reference(
+                &f32_vals.iter().copied().map(TotalF32).collect::<Vec<_>>(),
+                |v| v.0.to_le_bytes(),
+                op.map(TotalF32),
+                NumericCompareOp::FloatTotal(op),
+                3,
+                0,
+                f32_vals.len(),
+            );
+        }
+
+        let f64_vals: Vec<f64> = (0..153)
+            .map(|i| F64_IEEE754_EDGES[i % F64_IEEE754_EDGES.len()])
+            .collect();
+        for &target in &[-f64::NAN, -0.0_f64, 0.0_f64, f64::NAN] {
+            for op in [
+                ScalarCompareOp::Eq(target),
+                ScalarCompareOp::NotEq(target),
+                ScalarCompareOp::Lt(target),
+                ScalarCompareOp::LtEq(target),
+                ScalarCompareOp::Gt(target),
+                ScalarCompareOp::GtEq(target),
+            ] {
+                eval_reference(
+                    &f64_vals.iter().copied().map(TotalF64).collect::<Vec<_>>(),
+                    |v| v.0.to_le_bytes(),
+                    op.map(TotalF64),
+                    NumericCompareOp::DoubleTotal(op),
+                    5,
+                    0,
+                    f64_vals.len(),
+                );
+            }
         }
     }
 }

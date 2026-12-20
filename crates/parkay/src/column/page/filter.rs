@@ -21,8 +21,18 @@ use crate::errors::{PageError, PageReadError, ReadError};
 use crate::page::{V2LevelsSizes, frame_v2_body};
 use crate::primitives::{BitMaskSlice, Bits, BitsMut, compact_bits, spread_bits};
 
-/// Validity classification for one 256-row nullable block, decoupled from the mutable
-/// borrow of `validity_buf`.
+/// Rows processed per nullable predicate-evaluation block (1,024 rows = 128 bytes,
+/// two cache lines — matching ALP's 1,024-element vector size and 8×
+/// `DELTA_BINARY_PACKED` 128-element miniblocks).
+const NULLABLE_FILTER_BLOCK_ROWS: u32 = 1_024;
+
+/// Stack bitmask buffer size in bytes for [`NULLABLE_FILTER_BLOCK_ROWS`].
+const NULLABLE_FILTER_BLOCK_BYTES: usize = (NULLABLE_FILTER_BLOCK_ROWS as usize).div_ceil(8);
+
+const _: () = assert!(NULLABLE_FILTER_BLOCK_BYTES * 8 == NULLABLE_FILTER_BLOCK_ROWS as usize);
+
+/// Validity classification for one [`NULLABLE_FILTER_BLOCK_ROWS`]-row nullable block,
+/// decoupled from the mutable borrow of `validity_buf`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BlockValidity {
     AllValid,
@@ -51,9 +61,15 @@ pub(in crate::column) enum EncodedFilter<'a> {
     /// `RLE` `BOOLEAN` page matching `value == target`.
     RleBoolean(bool),
     /// `ALP` `FLOAT` page evaluated against a single-precision comparison operator.
-    AlpFloat(ScalarCompareOp<f32>),
+    AlpFloat {
+        op: ScalarCompareOp<f32>,
+        total_order: bool,
+    },
     /// `ALP` `DOUBLE` page evaluated against a double-precision comparison operator.
-    AlpDouble(ScalarCompareOp<f64>),
+    AlpDouble {
+        op: ScalarCompareOp<f64>,
+        total_order: bool,
+    },
     /// Unconverted fixed-width `PLAIN` page evaluated directly on raw page bytes.
     PlainFixed(ValueWidth),
     /// `PLAIN` `BOOLEAN` page matching `bit == target`.
@@ -77,7 +93,7 @@ pub(in crate::column) struct FilterContext<'a> {
     pub(in crate::column) in_scratch: &'a InScratch,
 }
 
-/// Page-invariant encoded evaluator bundled across 256-row nullable blocks.
+/// Page-invariant encoded evaluator bundled across nullable blocks.
 struct EncodedEval<'a, 'b> {
     values: &'a mut ValuesState,
     page: ValuesPage<'a>,
@@ -125,7 +141,7 @@ impl ActivePage {
         buffers: &mut ReaderBuffers<'_>,
         is_null: bool,
         selection: &mut RowSelectionMut<'_>,
-        validity_buf: &mut [u8; 32],
+        _validity_buf: &mut [u8; 32],
     ) -> Result<Option<Stopped>, ReadError> {
         let row_count = selection.row_count();
         debug_assert!(row_count > 0 && row_count <= self.entry_count_left);
@@ -137,14 +153,7 @@ impl ActivePage {
             && !self.is_encrypted()
             && let PageFormat::V2(sizes) = self.pending.format
         {
-            return self.eval_v2_nullness_only(
-                bytes,
-                sizes,
-                plan,
-                is_null,
-                selection,
-                validity_buf,
-            );
+            return self.eval_v2_nullness_only(bytes, sizes, plan, is_null, selection);
         }
         let (ready, body, _, values_buffers) =
             match self.resolve_body(bytes, plan, buffers, true)? {
@@ -157,7 +166,6 @@ impl ActivePage {
             page_offset,
             is_null,
             selection,
-            validity_buf,
         )? {
             NullnessOutcome::Uniform => self.skip(row_count),
             NullnessOutcome::Mixed { values_passed } => {
@@ -190,7 +198,6 @@ impl ActivePage {
         plan: ChunkPlan,
         is_null: bool,
         selection: &mut RowSelectionMut<'_>,
-        validity_buf: &mut [u8; 32],
     ) -> Result<Option<Stopped>, ReadError> {
         let page_offset = self.pending.body.page_offset;
         let layout = frame_v2_body(sizes, self.pending.uncompressed_size)
@@ -228,14 +235,7 @@ impl ActivePage {
                 .skip(def_bytes, self.skip_pending)
                 .map_err(|source| ReadError::page(page_offset, source))?;
         }
-        apply_nullness_levels(
-            &mut levels,
-            def_bytes,
-            page_offset,
-            is_null,
-            selection,
-            validity_buf,
-        )?;
+        apply_nullness_levels(&mut levels, def_bytes, page_offset, is_null, selection)?;
         self.entry_count_left = 0;
         self.skip_pending = 0;
         Ok(None)
@@ -252,7 +252,7 @@ impl ActivePage {
         buffers: &mut ReaderBuffers<'_>,
         context: FilterContext<'_>,
         selection: &mut RowSelectionMut<'_>,
-        validity_buf: &mut [u8; 32],
+        _validity_buf: &mut [u8; 32],
     ) -> Result<Option<Stopped>, ReadError> {
         let row_count = selection.row_count();
         debug_assert!(row_count > 0 && row_count <= self.entry_count_left);
@@ -294,7 +294,6 @@ impl ActivePage {
                     page_offset,
                     &mut eval,
                     selection,
-                    validity_buf,
                 )?;
             }
         }
@@ -314,23 +313,21 @@ impl ActivePage {
     }
 }
 
-/// Evaluates a nullable page in 256-row blocks, skipping all-zero incoming selection
-/// blocks and compacting/scattering selections through `validity_buf` via Layer 1 bitmap
-/// primitives.
+/// Evaluates a nullable page in [`NULLABLE_FILTER_BLOCK_ROWS`]-row blocks, skipping
+/// all-zero incoming selection blocks and compacting/scattering selections through a
+/// stack validity bitmap via Layer 1 bitmap primitives.
 fn eval_nullable_blocks(
     levels: &mut PageLevels,
     def_levels: &[u8],
     page_offset: u64,
     eval: &mut EncodedEval<'_, '_>,
     selection: &mut RowSelectionMut<'_>,
-    validity_buf: &mut [u8; 32],
 ) -> Result<(), ReadError> {
     for_each_nullable_block(
         levels,
         def_levels,
         page_offset,
         selection,
-        validity_buf,
         |validity, validity_buf, block_sel| {
             let block_rows = block_sel.row_count();
             let selected = block_sel.selected_count();
@@ -363,20 +360,20 @@ fn eval_nullable_blocks(
     )
 }
 
-/// Evaluates one mixed nullable block (at most 256 rows) via dense compaction,
-/// encoding-native evaluation, and validity scattering.
+/// Evaluates one mixed nullable block (at most [`NULLABLE_FILTER_BLOCK_ROWS`] rows) via
+/// dense compaction, encoding-native evaluation, and validity scattering.
 fn eval_mixed_nullable_block(
     eval: &mut EncodedEval<'_, '_>,
-    validity_buf: &[u8; 32],
+    validity_buf: &[u8; NULLABLE_FILTER_BLOCK_BYTES],
     valid_count: u32,
     all_selected: bool,
     block_sel: &mut RowSelectionMut<'_>,
 ) -> Result<(), PageReadError> {
     let block_rows = block_sel.row_count();
     let mut dense_mask = if all_selected {
-        [0xFF_u8; 32]
+        [0xFF_u8; NULLABLE_FILTER_BLOCK_BYTES]
     } else {
-        let mut mask = [0_u8; 32];
+        let mut mask = [0_u8; NULLABLE_FILTER_BLOCK_BYTES];
         let (written, selected_valid) = compact_bits(
             block_sel.bits(),
             Bits {
@@ -398,10 +395,11 @@ fn eval_mixed_nullable_block(
         }
         mask
     };
-    let mut dense_sel = RowSelectionMut::new(&mut dense_mask, valid_count)
-        .unwrap_or_else(|_| unreachable!("valid_count <= 256 fits in 32-byte stack buffer"));
+    let mut dense_sel = RowSelectionMut::new(&mut dense_mask, valid_count).unwrap_or_else(|_| {
+        unreachable!("valid_count <= NULLABLE_FILTER_BLOCK_ROWS fits in 128-byte stack buffer")
+    });
     eval.eval(&mut dense_sel)?;
-    let mut row_mask = [0_u8; 32];
+    let mut row_mask = [0_u8; NULLABLE_FILTER_BLOCK_BYTES];
     spread_bits(
         Bits {
             bytes: &dense_mask,
@@ -422,27 +420,27 @@ fn eval_mixed_nullable_block(
     Ok(())
 }
 
-/// Walks `selection.row_count()` rows of a nullable page in 256-row blocks, decoding
-/// definition levels from `levels` and `def_levels` into `validity_buf` and invoking
-/// `on_block` with each block's classified validity, `validity_buf`, and sliced mutable
-/// selection.
+/// Walks `selection.row_count()` rows of a nullable page in
+/// [`NULLABLE_FILTER_BLOCK_ROWS`]-row blocks, decoding definition levels from `levels`
+/// and `def_levels` into a stack validity bitmap and invoking `on_block` with each
+/// block's classified validity, validity bitmap, and sliced mutable selection.
 #[inline]
 fn for_each_nullable_block(
     levels: &mut PageLevels,
     def_levels: &[u8],
     page_offset: u64,
     selection: &mut RowSelectionMut<'_>,
-    validity_buf: &mut [u8; 32],
     mut on_block: impl FnMut(
         BlockValidity,
-        &mut [u8; 32],
+        &mut [u8; NULLABLE_FILTER_BLOCK_BYTES],
         &mut RowSelectionMut<'_>,
     ) -> Result<(), PageReadError>,
 ) -> Result<(), ReadError> {
+    let mut validity_buf = [0_u8; NULLABLE_FILTER_BLOCK_BYTES];
     let row_count = selection.row_count();
     let mut done = 0_u32;
     while done < row_count {
-        let block = (row_count - done).min(256);
+        let block = (row_count - done).min(NULLABLE_FILTER_BLOCK_ROWS);
         let mut target = LevelsTarget {
             leaf: Some(&mut validity_buf[..]),
             ancestors: &mut [],
@@ -461,7 +459,7 @@ fn for_each_nullable_block(
             debug_assert!(false, "block within selection bounds");
             break;
         };
-        on_block(validity, validity_buf, &mut block_sel)
+        on_block(validity, &mut validity_buf, &mut block_sel)
             .map_err(|source| ReadError::page(page_offset, source))?;
         done += block;
     }
@@ -476,7 +474,6 @@ fn apply_nullness_levels(
     page_offset: u64,
     is_null: bool,
     selection: &mut RowSelectionMut<'_>,
-    validity_buf: &mut [u8; 32],
 ) -> Result<NullnessOutcome, ReadError> {
     match *levels {
         PageLevels::AllValid => {
@@ -498,7 +495,6 @@ fn apply_nullness_levels(
                 def_levels,
                 page_offset,
                 selection,
-                validity_buf,
                 |validity, validity_buf, block_sel| {
                     let block = block_sel.row_count();
                     match validity {

@@ -199,6 +199,14 @@ impl ColumnIndex {
         self.nan_counts.get(page as usize).copied()
     }
 
+    /// Returns `true` when `nan_counts` is present for every page and every count is zero.
+    #[must_use]
+    pub(super) fn all_pages_nan_free(&self) -> bool {
+        !self.null_pages.is_empty()
+            && self.nan_counts.len() == self.null_pages.len()
+            && self.nan_counts.iter().all(|&count| count == 0)
+    }
+
     /// Repetition level histogram for `page` (`max_repetition_level + 1` buckets), if
     /// `repetition_level_histograms` was present, non-empty, and `page` is in bounds.
     #[must_use]

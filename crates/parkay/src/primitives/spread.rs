@@ -224,16 +224,29 @@ fn spread_sparse_valid<const W: usize, S: Copy, F: Fn(S) -> [u8; W]>(
     src_idx
 }
 
-/// Applies the packed 8-lane LUT for `byte` to `window` and stores 8 output values.
+/// Applies the packed 8-lane LUT for `byte` to `window` and writes 8 output values
+/// directly into `dst_8`.
+///
+/// Writing each lane straight into `dst_8` (rather than building an intermediate `[T; 8]`
+/// via `std::array::from_fn`) lets LLVM stream loads to stores without stack spills on
+/// wide elements (`W = 16`, `W = 32`).
 #[inline(always)]
 fn spread_byte_window<const W: usize, S: Copy, F: Fn(S) -> [u8; W]>(
-    window: &[S; 8],
+    window: &[S],
     byte: u8,
     dst_8: &mut [[u8; W]; 8],
     map: &F,
 ) -> usize {
+    debug_assert!(window.len() >= 8);
     let packed = SPREAD_PACKED[usize::from(byte)];
-    *dst_8 = std::array::from_fn(|lane| map(window[valid_below(packed, lane) as usize]));
+    dst_8[0] = map(window[0]);
+    dst_8[1] = map(window[valid_below(packed, 1) as usize]);
+    dst_8[2] = map(window[valid_below(packed, 2) as usize]);
+    dst_8[3] = map(window[valid_below(packed, 3) as usize]);
+    dst_8[4] = map(window[valid_below(packed, 4) as usize]);
+    dst_8[5] = map(window[valid_below(packed, 5) as usize]);
+    dst_8[6] = map(window[valid_below(packed, 6) as usize]);
+    dst_8[7] = map(window[valid_below(packed, 7) as usize]);
     valid_in_byte(packed) as usize
 }
 
@@ -256,12 +269,15 @@ fn spread_branchless<const W: usize, S: Copy, F: Fn(S) -> [u8; W]>(
     let (dst_8s, _) = dst.as_chunks_mut::<8>();
     let mut byte_idx = 0_usize;
 
-    for (&byte, dst_8) in validity_bytes.iter().zip(dst_8s.iter_mut()) {
-        let Some(window) = src_vals.get(src_idx..).and_then(<[S]>::first_chunk::<8>) else {
-            break;
-        };
-        src_idx += spread_byte_window(window, byte, dst_8, map);
-        byte_idx += 1;
+    if let Some(src_limit) = src_vals.len().checked_sub(8) {
+        for (&byte, dst_8) in validity_bytes.iter().zip(dst_8s.iter_mut()) {
+            if src_idx > src_limit {
+                break;
+            }
+            let window = &src_vals[src_idx..src_idx + 8];
+            src_idx += spread_byte_window(window, byte, dst_8, map);
+            byte_idx += 1;
+        }
     }
 
     if byte_idx < validity_bytes.len() {
@@ -281,9 +297,10 @@ fn spread_branchless<const W: usize, S: Copy, F: Fn(S) -> [u8; W]>(
                 if byte == 0 {
                     continue;
                 }
-                let Some(window) = tail.get(tail_idx..).and_then(<[S]>::first_chunk::<8>) else {
+                if tail_idx > 7 {
                     break;
-                };
+                }
+                let window = &tail[tail_idx..tail_idx + 8];
                 tail_idx += spread_byte_window(window, byte, dst_8, map);
             }
             src_idx += tail_idx;
@@ -461,89 +478,82 @@ pub(crate) fn spread_bits(
         let window_rows_u32 = u32::try_from(window_rows).unwrap_or(0);
         let window_mask = u64::MAX >> (64 - window_rows);
         let valid = bits_at(validity.bytes, validity.bit_offset + row) & window_mask;
-        let window_valid_count = valid.count_ones();
-        let values = bits_at(dense.bytes, dense_bit) & !(u64::MAX << window_valid_count);
-        dense_bit += window_valid_count as usize;
+        let values = bits_at(dense.bytes, dense_bit);
+        let (deposited, window_valid_count) = deposit_bits(values, valid);
+        dense_bit += window_valid_count;
         // `window_rows` is in `1..=56`.
-        cursor.push_word(dst.bytes, deposit_bits(values, valid), window_rows_u32);
+        cursor.push_word(dst.bytes, deposited, window_rows_u32);
         row += window_rows;
     }
     cursor.finish(dst.bytes);
     debug_assert_eq!(dense_bit - dense.bit_offset, valid_count);
 }
 
-/// Entries of [`DEPOSIT_BYTES`]: one for each 8-bit mask and each value of as many bits
-/// as the mask has set, `3^8` in all, padded to a power of two so an index masked by
-/// `DEPOSIT_BYTES_SIZE - 1` is in range by construction.
-const DEPOSIT_BYTES_SIZE: usize = 8192;
-
-/// For each 8-bit validity mask: where its entries start in [`DEPOSIT_BYTES`], how many
-/// bits it has set, and a mask of that many low bits.
-static DEPOSIT_INDEX: [(u16, u8, u8); 256] = deposit_tables().0;
-
-/// For each 8-bit mask `m` and each value `v` of `m.count_ones()` bits, at
-/// `DEPOSIT_INDEX[m].0 + v`: `v`'s bits placed, in order, at the set bits of `m`.
-static DEPOSIT_BYTES: [u8; DEPOSIT_BYTES_SIZE] = deposit_tables().1;
-
-/// Builds [`DEPOSIT_INDEX`] and [`DEPOSIT_BYTES`] at compile time.
-const fn deposit_tables() -> ([(u16, u8, u8); 256], [u8; DEPOSIT_BYTES_SIZE]) {
-    let mut index = [(0_u16, 0_u8, 0_u8); 256];
-    let mut bytes = [0_u8; DEPOSIT_BYTES_SIZE];
-    // `start` in two types, kept equal, since a `const fn` has no checked conversion.
-    let mut start = 0_usize;
-    let mut start_u16 = 0_u16;
+/// For each 4-bit validity mask `m` (`0..16`) and 4-bit dense value nibble `v` (`0..16`),
+/// at `(m << 4) | v`: the lowest `m.count_ones()` bits of `v` placed, in order, at the set
+/// bits of `m` (upper 4 bits are always `0`).
+///
+/// 256 bytes (4 cache lines) total, indexed by a `u8` so every lookup is in bounds by
+/// construction with no bounds check.
+static DEPOSIT_NIBBLES: [u8; 256] = {
+    let mut table = [0_u8; 256];
     let mut mask = 0_usize;
-    while mask < 256 {
-        let mut count = 0_u8;
-        let mut value_mask = 0_u8;
-        let mut bit = 0_usize;
-        while bit < 8 {
-            if (mask >> bit) & 1 != 0 {
-                value_mask |= 1 << count;
-                count += 1;
-            }
-            bit += 1;
-        }
-        index[mask] = (start_u16, count, value_mask);
+    while mask < 16 {
         let mut value = 0_usize;
-        while value < 1 << count {
+        while value < 16 {
             let mut out = 0_u8;
             let mut next = 0_usize;
-            let mut out_bit = 0_usize;
-            while out_bit < 8 {
-                if (mask >> out_bit) & 1 != 0 {
+            let mut bit = 0_usize;
+            while bit < 4 {
+                if (mask >> bit) & 1 != 0 {
                     if (value >> next) & 1 != 0 {
-                        out |= 1 << out_bit;
+                        out |= 1 << bit;
                     }
                     next += 1;
                 }
-                out_bit += 1;
+                bit += 1;
             }
-            bytes[start + value] = out;
+            table[(mask << 4) | value] = out;
             value += 1;
         }
-        start += 1 << count;
-        start_u16 += 1 << count;
         mask += 1;
     }
-    assert!(start <= DEPOSIT_BYTES_SIZE);
-    (index, bytes)
-}
+    table
+};
 
-/// The low bits of `values` placed, in order, at the set bits of `valid`, whose bits
-/// past the 56th are `0`: a software `PDEP`, one table lookup per byte of `valid`, with
-/// no branch on the bits.
+/// Places the low bits of `values`, in order, at the set bits of `valid` (whose bits past
+/// the 56th are `0`) and returns `(deposited, valid_count)`: a branchless software `PDEP`
+/// backed by the 256-byte [`DEPOSIT_NIBBLES`] table.
+///
+/// Parallel SWAR computes every nibble popcount and every byte's cumulative bit shift up
+/// front so all 14 nibble lookups are independent (no loop-carried shift chain) and the
+/// total popcount is recovered without a GP-to-SIMD crossing.
 #[inline]
-fn deposit_bits(mut values: u64, valid: u64) -> u64 {
-    let mut out = 0_u64;
-    for (byte, &mask) in valid.to_le_bytes()[..BITS_AT_WINDOW / 8].iter().enumerate() {
-        let (start, count, value_mask) = DEPOSIT_INDEX[usize::from(mask)];
-        let value = values.to_le_bytes()[0] & value_mask;
-        let index = (usize::from(start) + usize::from(value)) & (DEPOSIT_BYTES_SIZE - 1);
-        out |= u64::from(DEPOSIT_BYTES[index]) << (byte * 8);
-        values >>= count;
+fn deposit_bits(values: u64, valid: u64) -> (u64, usize) {
+    debug_assert_eq!(valid >> BITS_AT_WINDOW, 0);
+
+    let pairs = valid - ((valid >> 1) & 0x5555_5555_5555_5555);
+    let nibble_counts = (pairs & 0x3333_3333_3333_3333) + ((pairs >> 2) & 0x3333_3333_3333_3333);
+    let byte_counts = (nibble_counts + (nibble_counts >> 4)) & 0x0F0F_0F0F_0F0F_0F0F;
+    // Inclusive prefix sum of per-byte popcounts: byte 7 holds total popcount (`<= 56`),
+    // and shifting left by 8 gives each byte's exclusive starting bit offset in `values`.
+    let prefix = byte_counts.wrapping_mul(0x0101_0101_0101_0101);
+    let valid_count = (prefix >> 56) as usize;
+    let shift_bytes = (prefix << 8).to_le_bytes();
+    let mask_bytes = valid.to_le_bytes();
+    let nibble_bytes = nibble_counts.to_le_bytes();
+
+    let mut out_bytes = [0_u8; 8];
+    for byte in 0..BITS_AT_WINDOW / 8 {
+        let mask = mask_bytes[byte];
+        let byte_vals = (values >> shift_bytes[byte]).to_le_bytes()[0];
+        let lo_count = nibble_bytes[byte] & 0x0F;
+        let lo_index = (mask << 4) | (byte_vals & 0x0F);
+        let hi_index = (mask & 0xF0) | ((byte_vals >> lo_count) & 0x0F);
+        out_bytes[byte] =
+            DEPOSIT_NIBBLES[usize::from(lo_index)] | (DEPOSIT_NIBBLES[usize::from(hi_index)] << 4);
     }
-    out
+    (u64::from_le_bytes(out_bytes), valid_count)
 }
 
 /// Spreads `dst.len()` (`1..=8`) rows using the lowest bits of `byte`, returning the
@@ -897,6 +907,75 @@ mod tests {
                     assert_eq!(expected_src, valid_count);
                 }
             }
+        }
+    }
+
+    fn deposit_bits_reference(values: u64, valid: u64) -> (u64, usize) {
+        let mut out = 0_u64;
+        let mut next = 0_usize;
+        for bit in 0..BITS_AT_WINDOW {
+            if (valid >> bit) & 1 != 0 {
+                if (values >> next) & 1 != 0 {
+                    out |= 1_u64 << bit;
+                }
+                next += 1;
+            }
+        }
+        (out, next)
+    }
+
+    #[test]
+    fn deposit_bits_matches_reference_exhaustively_per_byte_and_multi_word() {
+        // Exhaustive over all 256 byte masks and all 256 byte values in every byte lane.
+        for lane in 0..BITS_AT_WINDOW / 8 {
+            for mask in 0_u64..256 {
+                let valid = mask << (lane * 8);
+                for value in 0_u64..256 {
+                    // Populate unused high bits of `values` with noise to verify masking.
+                    let noisy = value | (!value << 8) | (0xA5A5_5A5A_u64 << 16);
+                    assert_eq!(
+                        deposit_bits(noisy, valid),
+                        deposit_bits_reference(noisy, valid),
+                        "lane={lane} mask={mask:#x} value={value:#x}"
+                    );
+                }
+            }
+        }
+
+        // Edge cases and deterministic pseudo-random 56-bit patterns.
+        let mask_56 = (1_u64 << BITS_AT_WINDOW) - 1;
+        let fixed_cases = [
+            (0_u64, 0_u64),
+            (u64::MAX, 0_u64),
+            (0_u64, mask_56),
+            (u64::MAX, mask_56),
+            (0xAAAA_AAAA_AAAA_AAAA, 0x0055_5555_5555_5555),
+            (0x5555_5555_5555_5555, 0x00AA_AAAA_AAAA_AAAA),
+            (1_u64, 1_u64 << 55),
+            (u64::MAX, 1_u64 | (1_u64 << 55)),
+        ];
+        for (values, valid) in fixed_cases {
+            assert_eq!(
+                deposit_bits(values, valid),
+                deposit_bits_reference(values, valid)
+            );
+        }
+
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        for _ in 0..10_000 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let values = state;
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let valid = state & mask_56;
+            assert_eq!(
+                deposit_bits(values, valid),
+                deposit_bits_reference(values, valid),
+                "values={values:#x} valid={valid:#x}"
+            );
         }
     }
 }

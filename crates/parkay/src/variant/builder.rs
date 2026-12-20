@@ -187,7 +187,11 @@ impl VariantBuilder {
         metadata_out.clear();
         value_out.clear();
 
-        let mut keys: Vec<&str> = Vec::new();
+        let initial_cap = match variant {
+            OwnedVariant::Object(entries) => entries.len(),
+            _ => 0,
+        };
+        let mut keys: Vec<&str> = Vec::with_capacity(initial_cap);
         collect_keys(variant, &mut keys, 0)?;
         keys.sort_unstable();
         keys.dedup();
@@ -225,40 +229,133 @@ fn collect_keys<'a>(
     Ok(())
 }
 
-fn uint_width(max_value: usize) -> Result<u8, VariantError> {
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum UintWidth {
+    One = 1,
+    Two = 2,
+    Three = 3,
+    Four = 4,
+}
+
+impl UintWidth {
+    #[inline]
+    const fn bytes(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    const fn header_bits(self) -> u8 {
+        (self as u8) - 1
+    }
+}
+
+fn uint_width(max_value: usize) -> Result<UintWidth, VariantError> {
     if u8::try_from(max_value).is_ok() {
-        Ok(1)
+        Ok(UintWidth::One)
     } else if u16::try_from(max_value).is_ok() {
-        Ok(2)
+        Ok(UintWidth::Two)
     } else if max_value <= 0x00FF_FFFF {
-        Ok(3)
+        Ok(UintWidth::Three)
     } else if u32::try_from(max_value).is_ok() {
-        Ok(4)
+        Ok(UintWidth::Four)
     } else {
         Err(VariantError::InvalidOffsets)
     }
 }
 
-fn push_uint(out: &mut Vec<u8>, value: usize, width: u8) {
-    let bytes = (value as u32).to_le_bytes();
-    out.extend_from_slice(&bytes[..width as usize]);
+#[inline]
+fn push_uint(out: &mut Vec<u8>, value: usize, width: UintWidth) {
+    match width {
+        UintWidth::One => out.push(value as u8),
+        UintWidth::Two => out.extend_from_slice(&(value as u16).to_le_bytes()),
+        UintWidth::Three => {
+            let bytes = (value as u32).to_le_bytes();
+            out.extend_from_slice(&[bytes[0], bytes[1], bytes[2]]);
+        }
+        UintWidth::Four => out.extend_from_slice(&(value as u32).to_le_bytes()),
+    }
+}
+
+fn push_uint_slice(out: &mut Vec<u8>, values: &[usize], width: UintWidth) {
+    match width {
+        UintWidth::One => {
+            for &value in values {
+                out.push(value as u8);
+            }
+        }
+        UintWidth::Two => {
+            for &value in values {
+                out.extend_from_slice(&(value as u16).to_le_bytes());
+            }
+        }
+        UintWidth::Three => {
+            for &value in values {
+                let bytes = (value as u32).to_le_bytes();
+                out.extend_from_slice(&[bytes[0], bytes[1], bytes[2]]);
+            }
+        }
+        UintWidth::Four => {
+            for &value in values {
+                out.extend_from_slice(&(value as u32).to_le_bytes());
+            }
+        }
+    }
 }
 
 fn encode_metadata(keys: &[&str], out: &mut Vec<u8>) -> Result<(), VariantError> {
     let total_str_bytes: usize = keys.iter().map(|k| k.len()).sum();
     let max_val = total_str_bytes.max(keys.len());
     let offset_size = uint_width(max_val)?;
+
+    // Exact layout: header(1) + dictionary_size(w) + offsets((n + 1) * w) + string_bytes.
+    let total_size = keys
+        .len()
+        .checked_add(2)
+        .and_then(|count| count.checked_mul(offset_size.bytes()))
+        .and_then(|n| n.checked_add(1))
+        .and_then(|n| n.checked_add(total_str_bytes))
+        .ok_or(VariantError::InvalidOffsets)?;
+    out.reserve(total_size);
+
     let sorted_bit = if keys.is_empty() { 0_u8 } else { 1_u8 << 4 };
-    let header = VARIANT_VERSION | sorted_bit | ((offset_size - 1) << 6);
+    let header = VARIANT_VERSION | sorted_bit | (offset_size.header_bits() << 6);
     out.push(header);
     push_uint(out, keys.len(), offset_size);
 
     let mut running = 0_usize;
-    push_uint(out, 0, offset_size);
-    for key in keys {
-        running += key.len();
-        push_uint(out, running, offset_size);
+    match offset_size {
+        UintWidth::One => {
+            out.push(0);
+            for key in keys {
+                running += key.len();
+                out.push(running as u8);
+            }
+        }
+        UintWidth::Two => {
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            for key in keys {
+                running += key.len();
+                out.extend_from_slice(&(running as u16).to_le_bytes());
+            }
+        }
+        UintWidth::Three => {
+            out.extend_from_slice(&[0_u8; 3]);
+            for key in keys {
+                running += key.len();
+                let bytes = (running as u32).to_le_bytes();
+                out.extend_from_slice(&[bytes[0], bytes[1], bytes[2]]);
+            }
+        }
+        UintWidth::Four => {
+            out.extend_from_slice(&0_u32.to_le_bytes());
+            for key in keys {
+                running += key.len();
+                out.extend_from_slice(&(running as u32).to_le_bytes());
+            }
+        }
     }
+
     for key in keys {
         out.extend_from_slice(key.as_bytes());
     }
@@ -380,9 +477,17 @@ fn encode_object(
     let max_field_id = sorted.last().map_or(0, |&(id, _)| id);
     let field_id_size = uint_width(max_field_id)?;
 
+    let count_size = if is_large { 4_usize } else { 1_usize };
+    let total_size = 1_usize
+        + count_size
+        + sorted.len() * field_id_size.bytes()
+        + offsets.len() * field_offset_size.bytes()
+        + values_buf.len();
+    out.reserve(total_size);
+
     let header = BASIC_OBJECT
-        | ((field_offset_size - 1) << 2)
-        | ((field_id_size - 1) << 4)
+        | (field_offset_size.header_bits() << 2)
+        | (field_id_size.header_bits() << 4)
         | (u8::from(is_large) << 6);
     out.push(header);
     if is_large {
@@ -391,12 +496,30 @@ fn encode_object(
     } else {
         out.push(sorted.len() as u8);
     }
-    for &(field_id, _) in &sorted {
-        push_uint(out, field_id, field_id_size);
+    match field_id_size {
+        UintWidth::One => {
+            for &(field_id, _) in &sorted {
+                out.push(field_id as u8);
+            }
+        }
+        UintWidth::Two => {
+            for &(field_id, _) in &sorted {
+                out.extend_from_slice(&(field_id as u16).to_le_bytes());
+            }
+        }
+        UintWidth::Three => {
+            for &(field_id, _) in &sorted {
+                let bytes = (field_id as u32).to_le_bytes();
+                out.extend_from_slice(&[bytes[0], bytes[1], bytes[2]]);
+            }
+        }
+        UintWidth::Four => {
+            for &(field_id, _) in &sorted {
+                out.extend_from_slice(&(field_id as u32).to_le_bytes());
+            }
+        }
     }
-    for off in offsets {
-        push_uint(out, off, field_offset_size);
-    }
+    push_uint_slice(out, &offsets, field_offset_size);
     out.extend_from_slice(&values_buf);
     Ok(())
 }
@@ -417,7 +540,12 @@ fn encode_array(
 
     let is_large = elems.len() > u8::MAX as usize;
     let field_offset_size = uint_width(values_buf.len())?;
-    let header = BASIC_ARRAY | ((field_offset_size - 1) << 2) | (u8::from(is_large) << 4);
+    let count_size = if is_large { 4_usize } else { 1_usize };
+    let total_size =
+        1_usize + count_size + offsets.len() * field_offset_size.bytes() + values_buf.len();
+    out.reserve(total_size);
+
+    let header = BASIC_ARRAY | (field_offset_size.header_bits() << 2) | (u8::from(is_large) << 4);
     out.push(header);
     if is_large {
         let len = u32::try_from(elems.len()).map_err(|_err| VariantError::InvalidOffsets)?;
@@ -425,9 +553,59 @@ fn encode_array(
     } else {
         out.push(elems.len() as u8);
     }
-    for off in offsets {
-        push_uint(out, off, field_offset_size);
-    }
+    push_uint_slice(out, &offsets, field_offset_size);
     out.extend_from_slice(&values_buf);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_metadata_specializes_offset_widths_and_round_trips() {
+        let mut builder = VariantBuilder::new();
+        let mut metadata = Vec::new();
+        let mut value = Vec::new();
+
+        // Width 1: small object.
+        let small = OwnedVariant::Object(vec![
+            ("b".to_owned(), OwnedVariant::Int32(2)),
+            ("a".to_owned(), OwnedVariant::Int32(1)),
+        ]);
+        builder.encode(&small, &mut metadata, &mut value).unwrap();
+        assert_eq!(metadata[0] >> 6, 0);
+        let decoded = OwnedVariant::try_from(Variant::try_new(&metadata, &value).unwrap()).unwrap();
+        assert_eq!(
+            decoded,
+            OwnedVariant::Object(vec![
+                ("a".to_owned(), OwnedVariant::Int32(1)),
+                ("b".to_owned(), OwnedVariant::Int32(2)),
+            ])
+        );
+
+        // Width 2: total dictionary string bytes > 255 (<= 65535).
+        let medium = OwnedVariant::Object(
+            (0..40_i32)
+                .map(|i| (format!("field_{i:04}_padding"), OwnedVariant::Int32(i)))
+                .collect(),
+        );
+        builder.encode(&medium, &mut metadata, &mut value).unwrap();
+        assert_eq!(metadata[0] >> 6, 1);
+        let decoded_med =
+            OwnedVariant::try_from(Variant::try_new(&metadata, &value).unwrap()).unwrap();
+        assert_eq!(decoded_med, medium);
+
+        // Width 3: total dictionary string bytes > 65535.
+        let large_key = "k".repeat(70_000);
+        let large = OwnedVariant::Object(vec![
+            ("a".to_owned(), OwnedVariant::Null),
+            (large_key, OwnedVariant::Boolean(true)),
+        ]);
+        builder.encode(&large, &mut metadata, &mut value).unwrap();
+        assert_eq!(metadata[0] >> 6, 2);
+        let decoded_large =
+            OwnedVariant::try_from(Variant::try_new(&metadata, &value).unwrap()).unwrap();
+        assert_eq!(decoded_large, large);
+    }
 }

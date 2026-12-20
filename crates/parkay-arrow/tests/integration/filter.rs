@@ -2622,3 +2622,282 @@ fn filter_rejects_huge_declared_row_group_without_bitmask_amplification() {
         "expected InvalidRowSelection under tight page_size_max, got {tight_err:?}"
     );
 }
+
+fn read_matching_ids(
+    file_bytes: Bytes,
+    filter: &RowFilter,
+    projection: &Projection,
+    preserve_dict: bool,
+) -> Vec<i32> {
+    let mut opts = parkay_arrow::ArrowReaderOptions::new();
+    if preserve_dict {
+        opts = opts.with_schema_options(
+            parkay_arrow::ArrowSchemaOptions::new()
+                .with_dictionary_policy(parkay_arrow::DictionaryPolicy::Preserve),
+        );
+    }
+    let reader = ParquetRecordBatchReaderBuilder::try_new_with_options(file_bytes, opts)
+        .unwrap()
+        .with_projection(projection)
+        .unwrap()
+        .with_filter(filter)
+        .unwrap()
+        .build()
+        .unwrap();
+    let mut ids = Vec::new();
+    for batch in reader {
+        let batch = batch.unwrap();
+        let col = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        ids.extend(col.values().iter().copied());
+    }
+    ids
+}
+
+fn make_total_order_float_test_batch() -> RecordBatch {
+    use arrow_array::types::{ArrowPrimitiveType, Float16Type};
+    use arrow_array::{Float16Array, Float32Array, Float64Array};
+
+    type F16 = <Float16Type as ArrowPrimitiveType>::Native;
+
+    let neg_nan_64 = f64::from_bits(f64::NAN.to_bits() | (1_u64 << 63));
+    let pos_nan_64 = f64::from_bits(f64::NAN.to_bits() & !(1_u64 << 63));
+    let neg_nan_32 = f32::from_bits(f32::NAN.to_bits() | (1_u32 << 31));
+    let pos_nan_32 = f32::from_bits(f32::NAN.to_bits() & !(1_u32 << 31));
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("f64", DataType::Float64, true),
+        Field::new("f32", DataType::Float32, true),
+        Field::new("f16", DataType::Float16, true),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(vec![0, 1, 2, 3, 4, 5, 6, 7, 8])),
+            Arc::new(Float64Array::from(vec![
+                Some(neg_nan_64),
+                Some(f64::NEG_INFINITY),
+                Some(-1.0),
+                Some(-0.0),
+                Some(0.0),
+                Some(1.0),
+                Some(f64::INFINITY),
+                Some(pos_nan_64),
+                None,
+            ])),
+            Arc::new(Float32Array::from(vec![
+                Some(neg_nan_32),
+                Some(f32::NEG_INFINITY),
+                Some(-1.0),
+                Some(-0.0),
+                Some(0.0),
+                Some(1.0),
+                Some(f32::INFINITY),
+                Some(pos_nan_32),
+                None,
+            ])),
+            Arc::new(Float16Array::from(vec![
+                Some(F16::from_bits(0xFE00)),
+                Some(F16::from_bits(0xFC00)),
+                Some(F16::from_f32(-1.0)),
+                Some(F16::from_bits(0x8000)),
+                Some(F16::from_bits(0x0000)),
+                Some(F16::from_f32(1.0)),
+                Some(F16::from_bits(0x7C00)),
+                Some(F16::from_bits(0x7E00)),
+                None,
+            ])),
+        ],
+    )
+    .unwrap()
+}
+
+fn total_order_float_filter_cases() -> Vec<(&'static str, ColumnFilter, Vec<i32>)> {
+    use parkay_arrow::FloatOrder;
+
+    let neg_nan_64 = f64::from_bits(f64::NAN.to_bits() | (1_u64 << 63));
+    let pos_nan_64 = f64::from_bits(f64::NAN.to_bits() & !(1_u64 << 63));
+    let neg_nan_32 = f32::from_bits(f32::NAN.to_bits() | (1_u32 << 31));
+    let pos_nan_32 = f32::from_bits(f32::NAN.to_bits() & !(1_u32 << 31));
+    let tot = |cf: ColumnFilter| cf.with_float_order(FloatOrder::Total);
+
+    let mut cases = vec![
+        ("f64", tot(ColumnFilter::eq("f64", -0.0_f64)), vec![3]),
+        ("f64", tot(ColumnFilter::eq("f64", 0.0_f64)), vec![4]),
+        (
+            "f64",
+            tot(ColumnFilter::not_eq("f64", 0.0_f64)),
+            vec![0, 1, 2, 3, 5, 6, 7],
+        ),
+        (
+            "f64",
+            tot(ColumnFilter::lt("f64", 0.0_f64)),
+            vec![0, 1, 2, 3],
+        ),
+        (
+            "f64",
+            tot(ColumnFilter::lt_eq("f64", -0.0_f64)),
+            vec![0, 1, 2, 3],
+        ),
+        (
+            "f64",
+            tot(ColumnFilter::gt("f64", -0.0_f64)),
+            vec![4, 5, 6, 7],
+        ),
+        ("f64", tot(ColumnFilter::gt_eq("f64", pos_nan_64)), vec![7]),
+        ("f64", tot(ColumnFilter::eq("f64", neg_nan_64)), vec![0]),
+        (
+            "f64",
+            tot(ColumnFilter::between("f64", -0.0_f64, 1.0_f64)),
+            vec![3, 4, 5],
+        ),
+        (
+            "f64",
+            tot(ColumnFilter::is_in(
+                "f64",
+                [neg_nan_64, 0.0_f64, pos_nan_64],
+            )),
+            vec![0, 4, 7],
+        ),
+        ("f64", ColumnFilter::eq("f64", 0.0_f64), vec![3, 4]),
+        ("f32", tot(ColumnFilter::eq("f32", -0.0_f32)), vec![3]),
+        (
+            "f32",
+            tot(ColumnFilter::lt("f32", 0.0_f32)),
+            vec![0, 1, 2, 3],
+        ),
+        ("f32", tot(ColumnFilter::gt("f32", 1.0_f32)), vec![6, 7]),
+        (
+            "f32",
+            tot(ColumnFilter::between("f32", neg_nan_32, -1.0_f32)),
+            vec![0, 1, 2],
+        ),
+        (
+            "f32",
+            tot(ColumnFilter::is_in("f32", [-0.0_f32, pos_nan_32])),
+            vec![3, 7],
+        ),
+    ];
+    cases.extend(total_order_f16_filter_cases());
+    cases
+}
+
+fn total_order_f16_filter_cases() -> Vec<(&'static str, ColumnFilter, Vec<i32>)> {
+    use arrow_array::types::{ArrowPrimitiveType, Float16Type};
+    use parkay_arrow::FloatOrder;
+
+    type F16 = <Float16Type as ArrowPrimitiveType>::Native;
+
+    let f16_val = |bits: u16| FilterValue::FixedLenByteArray(bits.to_le_bytes().to_vec());
+    let f16_cf = |pred| ColumnFilter::new("f16", pred).with_float_order(FloatOrder::Total);
+    let pos_one = F16::from_f32(1.0).to_bits();
+
+    vec![
+        ("f16", f16_cf(FilterPredicate::Eq(f16_val(0x8000))), vec![3]),
+        ("f16", f16_cf(FilterPredicate::Eq(f16_val(0x0000))), vec![4]),
+        (
+            "f16",
+            f16_cf(FilterPredicate::NotEq(f16_val(0x0000))),
+            vec![0, 1, 2, 3, 5, 6, 7],
+        ),
+        (
+            "f16",
+            f16_cf(FilterPredicate::Lt(f16_val(0x0000))),
+            vec![0, 1, 2, 3],
+        ),
+        (
+            "f16",
+            f16_cf(FilterPredicate::Gt(f16_val(pos_one))),
+            vec![6, 7],
+        ),
+        (
+            "f16",
+            f16_cf(FilterPredicate::Between {
+                low: f16_val(0x8000),
+                high: f16_val(pos_one),
+            }),
+            vec![3, 4, 5],
+        ),
+        (
+            "f16",
+            f16_cf(FilterPredicate::In(vec![
+                f16_val(0xFE00),
+                f16_val(0x0000),
+                f16_val(0x7E00),
+            ])),
+            vec![0, 4, 7],
+        ),
+    ]
+}
+
+#[test]
+fn float_total_order_eager_and_deferred_pushdown_f32_f64_f16() {
+    use parkay_arrow::FloatOrder;
+
+    let batch = make_total_order_float_test_batch();
+    let cases = total_order_float_filter_cases();
+
+    for dict_enabled in [false, true] {
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(3))
+            .set_dictionary_enabled(dict_enabled)
+            .set_column_dictionary_enabled(parquet::schema::types::ColumnPath::from("id"), false)
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .build();
+        let file_bytes = write_batches(std::slice::from_ref(&batch), props);
+
+        for (col_name, cf, expected) in &cases {
+            let rf = RowFilter::single(cf.clone());
+            let eager =
+                read_matching_ids(file_bytes.clone(), &rf, &Projection::names(["id"]), false);
+            assert_eq!(
+                &eager, expected,
+                "eager mismatch dict={dict_enabled} filter={cf:?}"
+            );
+            let deferred = read_matching_ids(
+                file_bytes.clone(),
+                &rf,
+                &Projection::names(["id", col_name]),
+                false,
+            );
+            assert_eq!(
+                &deferred, expected,
+                "deferred mismatch dict={dict_enabled} filter={cf:?}"
+            );
+            if dict_enabled {
+                let deferred_dict = read_matching_ids(
+                    file_bytes.clone(),
+                    &rf,
+                    &Projection::names(["id", col_name]),
+                    true,
+                );
+                assert_eq!(
+                    &deferred_dict, expected,
+                    "deferred dict-preserved mismatch filter={cf:?}"
+                );
+            }
+        }
+
+        // Mixed Sql + Total predicates on the SAME column: `f64 = 0.0 (Sql -> {-0.0, +0.0})`
+        // AND `f64 < 0.0 (Total -> {..., -0.0})` must intersect to ONLY row 3 (`-0.0`).
+        let mixed = RowFilter::single(ColumnFilter::eq("f64", 0.0_f64))
+            .and(ColumnFilter::lt("f64", 0.0_f64).with_float_order(FloatOrder::Total));
+        assert_eq!(
+            read_matching_ids(
+                file_bytes.clone(),
+                &mixed,
+                &Projection::names(["id"]),
+                false
+            ),
+            vec![3]
+        );
+        assert_eq!(
+            read_matching_ids(file_bytes, &mixed, &Projection::names(["id", "f64"]), false),
+            vec![3]
+        );
+    }
+}

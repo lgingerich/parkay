@@ -3,7 +3,7 @@
 
 use super::core::{RunHeader, RunKind, advance_pos, checked_span, next_non_empty_run};
 use crate::errors::RleError;
-use crate::primitives::{unpack_group_padded, unpack_groups_u8};
+use crate::primitives::{unpack_group_padded, unpack_groups_checked_u8, unpack_groups_u8};
 
 /// One stretch of symbols from [`ByteRleDecoder::walk_runs`], exactly as the stream holds
 /// them: nothing is checked against a maximum.
@@ -459,6 +459,41 @@ impl ByteRleDecoder {
         }
         Ok(())
     }
+
+    /// Fast path for full 64-symbol group-aligned bit-packed blocks (`bit_width >= 3`):
+    /// unpacks 8 groups directly into `dst` with fused SIMD bounds validation (`<= max_value`)
+    /// and returns `Ok(true)`, avoiding intermediate stack staging.
+    ///
+    /// Returns `Ok(false)` without consuming input if the stream is not currently
+    /// group-aligned inside a bit-packed run with at least 64 symbols remaining.
+    #[inline]
+    pub(crate) fn try_decode_full_block_bytes(
+        &mut self,
+        input: &[u8],
+        dst: &mut [u8; 64],
+        max_value: u8,
+    ) -> Result<bool, RleError> {
+        if !matches!(self.kind, RunKind::BitPacked) || self.lane != 0 || self.run_remaining < 64 {
+            return Ok(false);
+        }
+        let bit_width = self.bit_width;
+        let packed_size = 8 * u64::from(bit_width);
+        let packed = checked_span(input, self.pos, packed_size)?;
+        let bounded = (1_u16 << bit_width) <= u16::from(max_value) + 1;
+        if bounded {
+            unpack_groups_u8(packed, dst, bit_width);
+        } else {
+            unpack_groups_checked_u8(packed, dst, bit_width, u32::from(max_value) + 1).map_err(
+                |value| RleError::ValueOutOfRange {
+                    value,
+                    max: u32::from(max_value),
+                },
+            )?;
+        }
+        advance_pos(&mut self.pos, packed_size)?;
+        self.run_remaining -= 64;
+        Ok(true)
+    }
 }
 
 #[cfg(test)]
@@ -683,5 +718,51 @@ mod tests {
             rep_dec.decode_word_2bit(&truncated_rep, 2),
             Err(RleError::UnexpectedEof)
         );
+    }
+
+    #[test]
+    fn try_decode_full_block_bytes_matches_and_checks_bounds() {
+        use crate::encoding::rle::tests::{GeneralTestRun, serialize_general_runs};
+
+        for bit_width in 3_u8..=8 {
+            let max_possible = ((1_u16 << bit_width) - 1) as u8;
+            let max_value = max_possible - 1;
+            let vals: Vec<u32> = (0_u32..128)
+                .map(|i| (i * 7 + 3) % (u32::from(max_value) + 1))
+                .collect();
+            let (stream, expected) =
+                serialize_general_runs(&[GeneralTestRun::BitPacked { values: vals }], bit_width);
+            let mut dec = ByteRleDecoder::new(bit_width);
+            // Not in a loaded run yet -> returns Ok(false).
+            let mut dst = [0_u8; 64];
+            assert_eq!(
+                dec.try_decode_full_block_bytes(&stream, &mut dst, max_value),
+                Ok(false)
+            );
+            // Prime via walk_runs on 0 symbols won't load; take 8 via walk_runs to enter run.
+            dec.load_next_run(&stream).unwrap();
+            assert_eq!(
+                dec.try_decode_full_block_bytes(&stream, &mut dst, max_value),
+                Ok(true)
+            );
+            let expected_u8: Vec<u8> = expected[..64].iter().map(|&v| v as u8).collect();
+            assert_eq!(&dst[..], &expected_u8[..]);
+
+            let mut bad_vals = vec![0_u32; 64];
+            bad_vals[37] = u32::from(max_possible);
+            let (bad_stream, _) = serialize_general_runs(
+                &[GeneralTestRun::BitPacked { values: bad_vals }],
+                bit_width,
+            );
+            let mut bad_dec = ByteRleDecoder::new(bit_width);
+            bad_dec.load_next_run(&bad_stream).unwrap();
+            assert_eq!(
+                bad_dec.try_decode_full_block_bytes(&bad_stream, &mut dst, max_value),
+                Err(RleError::ValueOutOfRange {
+                    value: u32::from(max_possible),
+                    max: u32::from(max_value),
+                })
+            );
+        }
     }
 }

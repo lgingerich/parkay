@@ -14,6 +14,7 @@ pub(crate) mod delta_length_byte_array;
 pub(crate) mod plain;
 pub(crate) mod rle;
 
+use std::cmp::Ordering;
 use std::num::NonZeroU32;
 
 use thiserror::Error;
@@ -21,9 +22,10 @@ use thiserror::Error;
 use crate::encoding::delta_binary_packed::DeltaDecoder;
 use crate::errors::{DeltaByteArrayError, DeltaError};
 
-/// Lengths decoded onto the stack at a time: 2 KiB for one stream, 4 KiB for a prefix +
-/// suffix pair, amortizing per-call decoder setup while staying in L1.
-pub(crate) const LENGTH_BLOCK_COUNT: usize = 512;
+/// Lengths decoded onto the stack at a time: 512 B for one stream, 1 KiB for a prefix +
+/// suffix pair, matching `DELTA_BINARY_PACKED` miniblock size (128) while keeping stack
+/// zero-init minimal and hot in L1D.
+pub(crate) const LENGTH_BLOCK_COUNT: usize = 128;
 
 /// The byte width of one fixed-width value, stored or written: 4 for `INT32` and `FLOAT`,
 /// 8 for `INT64` and `DOUBLE`, 12 for a stored `INT96`, the column's `type_length` for
@@ -105,6 +107,41 @@ impl<T: Copy + PartialOrd> ScalarCompareOp<T> {
     }
 }
 
+impl<T: Copy> ScalarCompareOp<T> {
+    /// Evaluates this comparison operator against `value` using total ordering `cmp`.
+    #[inline]
+    pub(crate) fn eval_by(self, value: T, cmp: impl Fn(T, T) -> Ordering) -> bool {
+        match self {
+            Self::Eq(lit) => cmp(value, lit) == Ordering::Equal,
+            Self::NotEq(lit) => cmp(value, lit) != Ordering::Equal,
+            Self::Lt(lit) => cmp(value, lit) == Ordering::Less,
+            Self::LtEq(lit) => cmp(value, lit) != Ordering::Greater,
+            Self::Gt(lit) => cmp(value, lit) == Ordering::Greater,
+            Self::GtEq(lit) => cmp(value, lit) != Ordering::Less,
+            Self::Between { low, high } => {
+                cmp(value, low) != Ordering::Less && cmp(value, high) != Ordering::Greater
+            }
+        }
+    }
+
+    /// Maps this comparison operator's literal(s) through `map`.
+    #[inline]
+    pub(crate) fn map<U>(self, mut map: impl FnMut(T) -> U) -> ScalarCompareOp<U> {
+        match self {
+            Self::Eq(v) => ScalarCompareOp::Eq(map(v)),
+            Self::NotEq(v) => ScalarCompareOp::NotEq(map(v)),
+            Self::Lt(v) => ScalarCompareOp::Lt(map(v)),
+            Self::LtEq(v) => ScalarCompareOp::LtEq(map(v)),
+            Self::Gt(v) => ScalarCompareOp::Gt(map(v)),
+            Self::GtEq(v) => ScalarCompareOp::GtEq(map(v)),
+            Self::Between { low, high } => ScalarCompareOp::Between {
+                low: map(low),
+                high: map(high),
+            },
+        }
+    }
+}
+
 /// Typed non-`In` numeric comparison operator shared across Layer 2 (`BYTE_STREAM_SPLIT`)
 /// and Layer 3 (`PreparedPredicate::as_numeric_compare_op`, `resolve_non_dictionary_filter`).
 #[derive(Debug, Clone, Copy)]
@@ -115,6 +152,8 @@ pub(crate) enum NumericCompareOp {
     UInt64(ScalarCompareOp<u64>),
     Float(ScalarCompareOp<f32>),
     Double(ScalarCompareOp<f64>),
+    FloatTotal(ScalarCompareOp<f32>),
+    DoubleTotal(ScalarCompareOp<f64>),
 }
 
 /// The PLAIN `BYTE_ARRAY` input ended inside a 4-byte length prefix or before a value

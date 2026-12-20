@@ -34,9 +34,35 @@ use crate::unchecked;
 /// Default initial byte capacity for variable-width data buffers (64 KiB).
 const VARIABLE_DATA_INIT_BYTES: usize = 64 * 1024;
 
+/// Minimum byte capacity for `ValuesLayout::View` data buffers (4 KiB).
+///
+/// Ensures `parkay`'s `decode_byte_view_slots` never receives a `< 12`-byte buffer (which
+/// degrades into a 1-string-at-a-time fallback loop), even after a zero-copy batch or a
+/// batch containing only inline (`<= 12` B) strings.
+const VIEW_DATA_MIN_BYTES: usize = 4 * 1024;
+
+/// Scratch byte hint carried across batches for non-zero-copy `ValuesLayout::View`
+/// columns whose prior batch wrote only inline (`<= 12` B) strings (16 KiB).
+///
+/// Sized to fit a full 1024-string `DELTA_LENGTH_BYTE_ARRAY` or 512-string
+/// `DELTA_BYTE_ARRAY` block of `<= 12`-byte inline strings without decoder rollbacks while
+/// staying inside L1 cache.
+const VIEW_DATA_INLINE_SCRATCH_BYTES: usize = 16 * 1024;
+
+/// Upper bound on upfront per-batch allocation for `ValuesLayout::View` data buffers
+/// (512 KiB). Keeps cold and adaptive pre-allocations well inside L2 cache instead of
+/// eagerly zero-filling [`VIEW_DATA_BUFFER_BYTES`] (2 MiB) before seeing out-of-line data.
+const VIEW_DATA_INIT_BYTES_MAX: usize = 512 * 1024;
+
 /// Default per-buffer target size for `BinaryLayout::View` multi-buffer streaming (2 MiB),
 /// avoiding excessive buffer fan-out while still freezing full buffers zero-copy.
 const VIEW_DATA_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+
+const _: () = assert!(VIEW_DATA_MIN_BYTES >= 12);
+const _: () = assert!(VIEW_DATA_MIN_BYTES <= VIEW_DATA_INLINE_SCRATCH_BYTES);
+const _: () = assert!(VIEW_DATA_INLINE_SCRATCH_BYTES <= VARIABLE_DATA_INIT_BYTES);
+const _: () = assert!(VARIABLE_DATA_INIT_BYTES <= VIEW_DATA_INIT_BYTES_MAX);
+const _: () = assert!(VIEW_DATA_INIT_BYTES_MAX <= VIEW_DATA_BUFFER_BYTES);
 
 /// Hard upper bound on any single non-large Arrow leaf buffer allocation (`i32::MAX`
 /// bytes, ~2 GiB), preventing crafted schemas with huge `FIXED_LEN_BYTE_ARRAY` widths or
@@ -285,13 +311,11 @@ impl LeafBuffers {
             }
             ValuesLayout::View => {
                 let views_bytes = checked_byte_len(initial_slots, 16)?;
-                let view_values = if sizing.var_bytes == 0 {
-                    MutableBuffer::new(0)
-                } else {
-                    MutableBuffer::from_len_zeroed(var_cap.min(VIEW_DATA_BUFFER_BYTES))
-                };
+                let view_cap = sizing
+                    .var_bytes
+                    .clamp(VIEW_DATA_MIN_BYTES, VIEW_DATA_INIT_BYTES_MAX);
                 ValuesBuffers::View {
-                    values: view_values,
+                    values: MutableBuffer::from_len_zeroed(view_cap),
                     views: MutableBuffer::from_len_zeroed(views_bytes),
                     buffers: vec![Buffer::from(&[][..])],
                     buffer_index: 0,
@@ -693,7 +717,7 @@ impl LeafBuffers {
                         self.state = self.state.with_values_size(0);
                     } else {
                         let grown = grown_capacity(values.len(), extra)
-                            .max(4096)
+                            .max(VIEW_DATA_MIN_BYTES)
                             .min(VIEW_DATA_BUFFER_BYTES.max(extra));
                         values.resize(grown, 0);
                     }
@@ -786,13 +810,25 @@ impl LeafBuffers {
         let row_count = self.state.row_count() as usize;
         let null_count = self.state.null_count() as usize;
         let values_written = usize::try_from(self.state.values_size()).unwrap_or(0);
-        let copied_var_bytes = match &self.values {
+        let total_var_bytes = match &self.values {
             ValuesBuffers::View {
-                copied_var_bytes, ..
-            } => *copied_var_bytes,
-            _ => 0,
+                copied_var_bytes,
+                buffers,
+                ..
+            } => {
+                let copied = copied_var_bytes.saturating_add(values_written);
+                // When a non-zero-copy `View` batch wrote only inline (`<= 12` B) strings,
+                // `copied == 0` and no borrowed page buffers were attached (`buffers.len() == 1`).
+                // Keep a 16 KiB scratch hint so the next batch decodes in full delta length
+                // blocks without rolling back or dropping into 1-string-at-a-time decoding.
+                if copied == 0 && buffers.len() == 1 {
+                    VIEW_DATA_INLINE_SCRATCH_BYTES
+                } else {
+                    copied
+                }
+            }
+            _ => values_written,
         };
-        let total_var_bytes = copied_var_bytes.saturating_add(values_written);
 
         let nulls = self.take_nulls(arrow_nullable, slot_count, null_count);
 
@@ -1439,5 +1475,63 @@ mod tests {
             err_written,
             Err(ArrowError::Read(ReadError::OffsetsBeyondLimit))
         ));
+    }
+
+    #[test]
+    fn allocate_view_enforces_min_floor_and_init_cap() {
+        // Zero `var_bytes` hint must still allocate at least `VIEW_DATA_MIN_BYTES` so
+        // `decode_byte_view_slots` never falls into its `< 12`-byte 1-string-at-a-time loop.
+        let floor_bufs = LeafBuffers::allocate(
+            ValuesLayout::View,
+            false,
+            BatchSizing {
+                slots: 8192,
+                var_bytes: 0,
+            },
+            &[],
+        )
+        .unwrap();
+        let ValuesBuffers::View {
+            values: floor_values,
+            ..
+        } = floor_bufs.values
+        else {
+            panic!("expected view values buffer");
+        };
+        assert_eq!(floor_values.len(), VIEW_DATA_MIN_BYTES);
+
+        // Cold first batch starts at `VARIABLE_DATA_INIT_BYTES` (64 KiB).
+        let cold_bufs =
+            LeafBuffers::allocate(ValuesLayout::View, false, BatchSizing::for_rows(8192), &[])
+                .unwrap();
+        let ValuesBuffers::View {
+            values: cold_values,
+            ..
+        } = cold_bufs.values
+        else {
+            panic!("expected view values buffer");
+        };
+        assert_eq!(cold_values.len(), VARIABLE_DATA_INIT_BYTES);
+
+        // Adaptive hint larger than `VIEW_DATA_INIT_BYTES_MAX` is capped at 512 KiB so
+        // upfront zero-filling does not evict L2 before out-of-line data is written.
+        let capped_bufs = LeafBuffers::allocate(
+            ValuesLayout::View,
+            false,
+            BatchSizing {
+                slots: 8192,
+                var_bytes: 4 * 1024 * 1024,
+            },
+            &[],
+        )
+        .unwrap();
+        let ValuesBuffers::View {
+            values: capped_values,
+            ..
+        } = capped_bufs.values
+        else {
+            panic!("expected view values buffer");
+        };
+        assert_eq!(capped_values.len(), VIEW_DATA_INIT_BYTES_MAX);
     }
 }

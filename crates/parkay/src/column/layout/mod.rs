@@ -35,7 +35,7 @@ use crate::errors::PageReadError;
 use crate::primitives::BitMaskSlice;
 
 /// Narrow unsigned integer width for dictionary codes (`u8`, `u16`, or `u32`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DictionaryCodeWidth {
     /// 1-byte unsigned code (`u8`), for dictionaries with at most 256 entries.
     U8 = 1,
@@ -54,6 +54,17 @@ impl DictionaryCodeWidth {
             Self::U16
         } else {
             Self::U32
+        }
+    }
+
+    /// Narrowest code width at least as wide as `min_width` that represents every index
+    /// `0..dict_len` (never truncating when `dict_len` requires a wider code).
+    pub(super) const fn for_dict_len_with_min(dict_len: u32, min_width: Self) -> Self {
+        let natural = Self::for_dict_len(dict_len);
+        if (natural as u32) >= (min_width as u32) {
+            natural
+        } else {
+            min_width
         }
     }
 
@@ -558,6 +569,32 @@ mod tests {
             );
         }
         assert_eq!(DictionaryCodeWidth::U16.bytes(), 2);
+
+        // `for_dict_len_with_min` respects minimum width without ever truncating.
+        for (dict_len, min_width, expected) in [
+            (0, DictionaryCodeWidth::U8, DictionaryCodeWidth::U8),
+            (0, DictionaryCodeWidth::U16, DictionaryCodeWidth::U16),
+            (0, DictionaryCodeWidth::U32, DictionaryCodeWidth::U32),
+            (256, DictionaryCodeWidth::U8, DictionaryCodeWidth::U8),
+            (256, DictionaryCodeWidth::U16, DictionaryCodeWidth::U16),
+            (256, DictionaryCodeWidth::U32, DictionaryCodeWidth::U32),
+            (257, DictionaryCodeWidth::U8, DictionaryCodeWidth::U16),
+            (257, DictionaryCodeWidth::U16, DictionaryCodeWidth::U16),
+            (257, DictionaryCodeWidth::U32, DictionaryCodeWidth::U32),
+            (65_536, DictionaryCodeWidth::U8, DictionaryCodeWidth::U16),
+            (65_536, DictionaryCodeWidth::U16, DictionaryCodeWidth::U16),
+            (65_536, DictionaryCodeWidth::U32, DictionaryCodeWidth::U32),
+            (65_537, DictionaryCodeWidth::U8, DictionaryCodeWidth::U32),
+            (65_537, DictionaryCodeWidth::U16, DictionaryCodeWidth::U32),
+            (65_537, DictionaryCodeWidth::U32, DictionaryCodeWidth::U32),
+            (u32::MAX, DictionaryCodeWidth::U8, DictionaryCodeWidth::U32),
+        ] {
+            assert_eq!(
+                DictionaryCodeWidth::for_dict_len_with_min(dict_len, min_width),
+                expected,
+                "dict_len={dict_len} min={min_width:?}"
+            );
+        }
     }
 
     #[test]

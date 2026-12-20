@@ -274,12 +274,20 @@ impl ValuesState {
             (Self::RleBoolean(rle), EncodedFilter::RleBoolean(target)) => {
                 rle.eval_predicate(page.bytes, target, selection)
             }
-            (Self::Alp(alp), EncodedFilter::AlpFloat(op)) => {
-                alp.eval_f32(page.bytes, op, buffers.alp_unsorted_scratch, selection)
-            }
-            (Self::Alp(alp), EncodedFilter::AlpDouble(op)) => {
-                alp.eval_f64(page.bytes, op, buffers.alp_unsorted_scratch, selection)
-            }
+            (Self::Alp(alp), EncodedFilter::AlpFloat { op, total_order }) => alp.eval_f32(
+                page.bytes,
+                op,
+                total_order,
+                buffers.alp_unsorted_scratch,
+                selection,
+            ),
+            (Self::Alp(alp), EncodedFilter::AlpDouble { op, total_order }) => alp.eval_f64(
+                page.bytes,
+                op,
+                total_order,
+                buffers.alp_unsorted_scratch,
+                selection,
+            ),
             (Self::Plain(plain), EncodedFilter::PlainFixed(value_width)) => plain.eval_fixed(
                 page.bytes,
                 value_width,
