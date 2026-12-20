@@ -10,7 +10,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::{DataType, SchemaRef};
 use bytes::Bytes;
 use parkay::Limits;
-use parkay::column::{ChunkBytes, Codecs, ReadOptions, RowSelectionMut};
+use parkay::column::{ChunkBytes, ReadOptions, RowSelectionMut};
 use parkay::metadata::{
     ChunkFacts, ChunkSlot, Columns, Metadata, PageIndexLocations, Request, Schema as ParquetSchema,
 };
@@ -20,8 +20,12 @@ use super::metrics::ArrowReaderMetrics;
 use super::morsel::RowGroupMorsel;
 use super::{DEFAULT_BATCH_SIZE, ParquetFile};
 use crate::ArrowError;
-use crate::decoder::{CompiledBatchPredicate, DecoderReuse, RowGroupDecoder};
-use crate::filter::pipeline::{FilterStep, RowGroupFilterController, RowGroupFilterPlan};
+use crate::decoder::{
+    ChunkDataSource, CompiledBatchPredicate, DecoderReuse, DeferredSpan, RowGroupDecoder,
+};
+use crate::filter::pipeline::{
+    FilterStep, PendingFilter, RowGroupFilterController, RowGroupFilterPlan,
+};
 use crate::filter::{
     BatchPredicate, CompiledFilter, DeferredPredicate, DynamicRowFilter, RowFilter,
 };
@@ -50,7 +54,6 @@ impl RowWindow {
 
     /// Total surviving rows needed from the decoder before this window is satisfied
     /// (`remaining_offset + remaining_limit`), or `None` when unbounded.
-    #[cfg(feature = "async")]
     pub(crate) const fn remaining_rows_needed(self) -> Option<usize> {
         match self.remaining_limit {
             Some(limit) => Some(self.remaining_offset.saturating_add(limit)),
@@ -316,21 +319,8 @@ impl ReaderBuilderState {
     }
 }
 
-/// Result of starting per-row-group filter evaluation on [`RowGroupScanState`].
-pub(crate) enum FilterStart<'a> {
-    /// No active filter; the row group proceeds directly with this plan.
-    Unfiltered(RowGroupFilterPlan),
-    /// Filter machine is running and yielded its initial [`FilterStep`].
-    Active {
-        parquet_schema: &'a ParquetSchema,
-        limits: &'a Limits,
-        codecs: &'a mut Codecs,
-        step: FilterStep<'a>,
-    },
-}
-
 /// Shared row-group iteration and filter-planning state for synchronous
-/// [`ParquetRecordBatchReader`] and asynchronous `RgFetcher`.
+/// [`ParquetRecordBatchReader`], asynchronous `RgFetcher`, and sans-I/O `ParquetPushDecoder`.
 pub(crate) struct RowGroupScanState {
     pub(crate) metadata: Arc<Metadata>,
     pub(crate) parquet_schema: Arc<ParquetSchema>,
@@ -385,14 +375,14 @@ impl RowGroupScanState {
         rg_idx: u32,
         sub_selection: &MorselSelection,
         file_len: u64,
-    ) -> Result<FilterStart<'_>, ArrowError> {
+    ) -> Result<FilterStep, ArrowError> {
         let Some(filter) =
             self.filter
                 .prepare_for_row_group(&self.metadata, &self.parquet_schema, &self.plan)?
         else {
             let selection =
                 selection_for_morsel(&self.metadata, rg_idx, sub_selection, &self.limits)?;
-            return Ok(FilterStart::Unfiltered(RowGroupFilterPlan {
+            return Ok(FilterStep::Done(RowGroupFilterPlan {
                 selection,
                 ..RowGroupFilterPlan::default()
             }));
@@ -401,7 +391,7 @@ impl RowGroupScanState {
             .decoder_reuse
             .get_or_insert_with(DecoderReuse::new)
             .codecs;
-        let step = filter.start(
+        filter.start(
             &self.metadata,
             &self.parquet_schema,
             rg_idx,
@@ -409,13 +399,24 @@ impl RowGroupScanState {
             file_len,
             &self.limits,
             codecs,
-        )?;
-        Ok(FilterStart::Active {
-            parquet_schema: &self.parquet_schema,
-            limits: &self.limits,
-            codecs,
-            step,
-        })
+        )
+    }
+
+    pub(crate) fn feed_filter(
+        &mut self,
+        pending: PendingFilter,
+        fetched: Vec<Bytes>,
+    ) -> Result<FilterStep, ArrowError> {
+        let Some(machine) = self.filter.active_machine_mut() else {
+            return Err(ArrowError::InvalidFilter {
+                reason: "filter machine missing while feeding pending filter step".to_owned(),
+            });
+        };
+        let codecs = &mut self
+            .decoder_reuse
+            .get_or_insert_with(DecoderReuse::new)
+            .codecs;
+        pending.feed(machine, fetched, &self.parquet_schema, &self.limits, codecs)
     }
 
     pub(crate) fn prepare_decoder(
@@ -1146,6 +1147,94 @@ pub(crate) fn slice_owned_at(slices: &[(u64, Bytes)], offset: u64, len: usize) -
     let rel_start = usize::try_from(offset.checked_sub(*start)?).ok()?;
     let rel_end = rel_start.checked_add(len)?;
     (rel_end <= bytes.len()).then(|| bytes.slice(rel_start..rel_end))
+}
+
+/// Fetched column chunks (contiguous or sparse page ranges) for a single row group,
+/// backed by [`Bytes`] slices sorted by starting file offset per column.
+pub(crate) struct FetchedChunks {
+    pub(crate) chunks: HashMap<u32, Vec<(u64, Bytes)>>,
+}
+
+impl FetchedChunks {
+    pub(crate) fn new(chunks: HashMap<u32, Vec<(u64, Bytes)>>) -> Self {
+        debug_assert!(
+            chunks
+                .values()
+                .all(|slices| slices.windows(2).all(|w| w[0].0 <= w[1].0)),
+            "FetchedChunks column slices must be sorted by ascending start offset"
+        );
+        Self { chunks }
+    }
+}
+
+impl ChunkDataSource for FetchedChunks {
+    #[inline]
+    fn chunk_bytes(&self, column: u32) -> Option<ChunkBytes<'_>> {
+        slice_first(self.chunks.get(&column)?)
+    }
+
+    #[inline]
+    fn chunk_bytes_at(&self, column: u32, offset: u64) -> Option<ChunkBytes<'_>> {
+        slice_at(self.chunks.get(&column)?, offset)
+    }
+
+    #[inline]
+    fn chunk_bytes_owned_at(&self, column: u32, offset: u64, len: usize) -> Option<Bytes> {
+        slice_owned_at(self.chunks.get(&column)?, offset, len)
+    }
+}
+
+/// Target number of batches evaluated per streaming chunk in two-phase deferred filtering.
+const DEFERRED_CHUNK_BATCHES: usize = 4;
+
+/// Hard upper bound on selected rows buffered per streaming chunk in two-phase deferred
+/// filtering.
+const DEFERRED_CHUNK_ROWS_MAX: usize = 65_536;
+
+fn deferred_chunk_row_budget(batch_size: usize, row_budget: Option<usize>) -> usize {
+    let default_chunk = batch_size
+        .max(1)
+        .saturating_mul(DEFERRED_CHUNK_BATCHES)
+        .min(DEFERRED_CHUNK_ROWS_MAX);
+    match row_budget {
+        Some(limit) => limit.max(1).min(default_chunk),
+        None => default_chunk,
+    }
+}
+
+/// Bounded chunk of Stage 4b deferred spans evaluated before fetching payload pages.
+pub(crate) struct DeferredChunk {
+    pub(crate) spans: Vec<DeferredSpan>,
+    pub(crate) exhausted: bool,
+}
+
+pub(crate) fn collect_deferred_chunk(
+    decoder: &mut RowGroupDecoder,
+    filter_fetched: &FetchedChunks,
+    batch_size: usize,
+    row_budget: Option<usize>,
+) -> Result<DeferredChunk, ArrowError> {
+    let chunk_budget = deferred_chunk_row_budget(batch_size, row_budget);
+    let mut spans = Vec::new();
+    let mut total_selected = 0_usize;
+    let mut exhausted = false;
+    while total_selected < chunk_budget {
+        let remaining_limit = row_budget.map(|budget| budget.saturating_sub(total_selected));
+        if remaining_limit == Some(0) {
+            break;
+        }
+        let Some(span) = decoder.next_deferred_span(filter_fetched, batch_size, remaining_limit)?
+        else {
+            exhausted = true;
+            break;
+        };
+        total_selected = total_selected.saturating_add(span.selected());
+        spans.push(span);
+    }
+    if decoder.remaining_rows() == 0 {
+        exhausted = true;
+    }
+    Ok(DeferredChunk { spans, exhausted })
 }
 
 #[cfg(test)]

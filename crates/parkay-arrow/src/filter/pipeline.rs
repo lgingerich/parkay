@@ -82,35 +82,34 @@ pub(crate) struct RowGroupFilterPlan {
     pub(crate) deferred_filters: Vec<(u32, Vec<DeferredPredicate>)>,
 }
 
-/// Linear handle representing an in-flight sans-I/O filter step waiting for byte ranges.
+/// Owned handle representing an in-flight sans-I/O filter step waiting for byte ranges.
 ///
-/// Borrowing [`RowGroupFilterMachine`] mutably enforces at compile time that callers feed
-/// the requested ranges before starting another row group or calling `feed` out of order.
-pub(crate) struct PendingFilter<'a> {
-    machine: &'a mut RowGroupFilterMachine,
+/// Pass the fetched byte buffers back together with the active [`RowGroupFilterMachine`]
+/// via [`Self::feed`].
+pub(crate) struct PendingFilter {
     rg: ActiveRg,
     phase: FilterPhase,
     ranges: Vec<Range<u64>>,
 }
 
-impl<'a> PendingFilter<'a> {
+impl PendingFilter {
     /// Byte ranges to fetch from the Parquet file before calling [`Self::feed`].
     #[must_use]
     pub(crate) fn ranges(&self) -> &[Range<u64>] {
         &self.ranges
     }
 
-    /// Feeds the bytes fetched for [`Self::ranges`] and advances the filter pipeline to the
-    /// next I/O request, [`FilterStep::Skip`], or [`FilterStep::Done`].
+    /// Feeds the bytes fetched for [`Self::ranges`] into `machine` and advances the filter
+    /// pipeline to the next I/O request, [`FilterStep::Skip`], or [`FilterStep::Done`].
     pub(crate) fn feed(
         self,
+        machine: &mut RowGroupFilterMachine,
         fetched: Vec<Bytes>,
         parquet_schema: &ParquetSchema,
         limits: &Limits,
         codecs: &mut Codecs,
-    ) -> Result<FilterStep<'a>, ArrowError> {
+    ) -> Result<FilterStep, ArrowError> {
         let Self {
-            machine,
             mut rg,
             phase,
             ranges: _,
@@ -147,10 +146,10 @@ impl<'a> PendingFilter<'a> {
 }
 
 /// Outcome of one sans-I/O step of [`RowGroupFilterMachine`].
-pub(crate) enum FilterStep<'a> {
+pub(crate) enum FilterStep {
     /// Fetch [`PendingFilter::ranges`] (in any parallel/coalesced order) and pass the
     /// matching `Vec<Bytes>` (same length & order) to [`PendingFilter::feed`].
-    NeedBytes(PendingFilter<'a>),
+    NeedBytes(PendingFilter),
     /// Zero rows in this row group can match; skip fetching projected columns entirely.
     Skip,
     /// One or more rows survived Stages 1–4a; decode according to the returned plan.
@@ -362,6 +361,13 @@ impl RowGroupFilterController {
         *last_generation = Some(generation);
         Ok(machine.as_mut())
     }
+
+    /// Returns the currently prepared [`RowGroupFilterMachine`], if any.
+    pub(crate) fn active_machine_mut(&mut self) -> Option<&mut RowGroupFilterMachine> {
+        match self {
+            Self::Static(machine) | Self::Dynamic { machine, .. } => machine.as_mut(),
+        }
+    }
 }
 
 fn combine_filters(
@@ -428,7 +434,7 @@ impl RowGroupFilterMachine {
         file_len: u64,
         limits: &Limits,
         codecs: &mut Codecs,
-    ) -> Result<FilterStep<'_>, ArrowError> {
+    ) -> Result<FilterStep, ArrowError> {
         let Some(rg_rows) = metadata.row_group_row_count(row_group_index) else {
             return Err(ArrowError::InvalidRowGroup {
                 index: row_group_index,
@@ -522,7 +528,7 @@ impl RowGroupFilterMachine {
         parquet_schema: &ParquetSchema,
         limits: &Limits,
         codecs: &mut Codecs,
-    ) -> Result<FilterStep<'_>, ArrowError> {
+    ) -> Result<FilterStep, ArrowError> {
         let mut seen_cols: Vec<usize> = Vec::new();
         let mut pending: Vec<BloomFetch> = Vec::new();
         let mut ranges: Vec<Range<u64>> = Vec::new();
@@ -596,7 +602,6 @@ impl RowGroupFilterMachine {
             return self.begin_page_index_stage(rg, parquet_schema, limits, codecs);
         }
         Ok(FilterStep::NeedBytes(PendingFilter {
-            machine: self,
             rg,
             phase: FilterPhase::Bloom(pending),
             ranges,
@@ -611,7 +616,7 @@ impl RowGroupFilterMachine {
         parquet_schema: &ParquetSchema,
         limits: &Limits,
         codecs: &mut Codecs,
-    ) -> Result<FilterStep<'_>, ArrowError> {
+    ) -> Result<FilterStep, ArrowError> {
         if pending.len() != fetched.len() {
             return Err(ArrowError::InvalidFilter {
                 reason: format!(
@@ -698,7 +703,6 @@ impl RowGroupFilterMachine {
 
         if !follow_up.is_empty() {
             return Ok(FilterStep::NeedBytes(PendingFilter {
-                machine: self,
                 rg,
                 phase: FilterPhase::Bloom(follow_up),
                 ranges: follow_up_ranges,
@@ -719,7 +723,7 @@ impl RowGroupFilterMachine {
         parquet_schema: &ParquetSchema,
         limits: &Limits,
         codecs: &mut Codecs,
-    ) -> Result<FilterStep<'_>, ArrowError> {
+    ) -> Result<FilterStep, ArrowError> {
         let mut cols: Vec<usize> = Vec::new();
         let mut ranges: Vec<Range<u64>> = Vec::new();
 
@@ -753,7 +757,6 @@ impl RowGroupFilterMachine {
             return self.begin_row_level(rg, parquet_schema, limits, codecs);
         }
         Ok(FilterStep::NeedBytes(PendingFilter {
-            machine: self,
             rg,
             phase: FilterPhase::PageIndexes(cols),
             ranges,
@@ -768,7 +771,7 @@ impl RowGroupFilterMachine {
         parquet_schema: &ParquetSchema,
         limits: &Limits,
         codecs: &mut Codecs,
-    ) -> Result<FilterStep<'_>, ArrowError> {
+    ) -> Result<FilterStep, ArrowError> {
         if fetched.len() != cols.len() * 2 {
             return Err(ArrowError::InvalidFilter {
                 reason: format!(
@@ -881,7 +884,7 @@ impl RowGroupFilterMachine {
         parquet_schema: &ParquetSchema,
         limits: &Limits,
         codecs: &mut Codecs,
-    ) -> Result<FilterStep<'_>, ArrowError> {
+    ) -> Result<FilterStep, ArrowError> {
         let mut order: Vec<usize> = self
             .compiled
             .predicates
@@ -925,7 +928,7 @@ impl RowGroupFilterMachine {
         parquet_schema: &ParquetSchema,
         limits: &Limits,
         codecs: &mut Codecs,
-    ) -> Result<FilterStep<'_>, ArrowError> {
+    ) -> Result<FilterStep, ArrowError> {
         while order_pos < rg.row_level_order.len() {
             let pred_idx = rg.row_level_order[order_pos];
             let compiled = &self.compiled.predicates[pred_idx];
@@ -974,7 +977,6 @@ impl RowGroupFilterMachine {
             if !missing_ranges.is_empty() {
                 let starts: Vec<u64> = missing_ranges.iter().map(|r| r.start).collect();
                 return Ok(FilterStep::NeedBytes(PendingFilter {
-                    machine: self,
                     rg,
                     phase: FilterPhase::RowLevel {
                         order_pos,
@@ -1025,7 +1027,7 @@ impl RowGroupFilterMachine {
         self.finish_row_level_plan(rg)
     }
 
-    fn finish_row_level_plan(&self, mut rg: ActiveRg) -> Result<FilterStep<'_>, ArrowError> {
+    fn finish_row_level_plan(&self, mut rg: ActiveRg) -> Result<FilterStep, ArrowError> {
         let deferred_filters = collect_deferred_filters(&self.compiled, &self.deferred, &rg.states);
         let final_sel = RowSelectionMut::new(&mut rg.selection_bytes, rg.rg_rows_u32)?;
         if rg.stage4a_ran

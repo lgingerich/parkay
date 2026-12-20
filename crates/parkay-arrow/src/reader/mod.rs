@@ -6,11 +6,13 @@ mod file;
 mod metrics;
 pub(crate) mod morsel;
 mod options;
+mod push;
 
 pub use self::file::ParquetFile;
 pub use self::metrics::ArrowReaderMetrics;
 pub use self::morsel::{RowGroupMorsel, plan_row_group_morsels};
 pub use self::options::ArrowReaderOptions;
+pub use self::push::{ParquetPushDecoder, ParquetPushDecoderBuilder, ReadStep};
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -809,20 +811,9 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
         rg_idx: u32,
         sub_selection: &common::MorselSelection,
     ) -> Result<Option<RowGroupFilterPlan>, ArrowError> {
-        let metrics = self.scan.metrics.clone();
-        let (parquet_schema, limits, codecs, mut step) =
-            match self
-                .scan
-                .start_filter(rg_idx, sub_selection, self.reader.len())?
-            {
-                common::FilterStart::Unfiltered(plan) => return Ok(Some(plan)),
-                common::FilterStart::Active {
-                    parquet_schema,
-                    limits,
-                    codecs,
-                    step,
-                } => (parquet_schema, limits, codecs, step),
-            };
+        let mut step = self
+            .scan
+            .start_filter(rg_idx, sub_selection, self.reader.len())?;
         loop {
             match step {
                 FilterStep::NeedBytes(pending) => {
@@ -833,10 +824,8 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
                         fetched_bytes = fetched_bytes.saturating_add(bytes.len() as u64);
                         fetched.push(bytes);
                     }
-                    if let Some(ref metrics) = metrics {
-                        metrics.record_bytes_scanned(fetched_bytes);
-                    }
-                    step = pending.feed(fetched, parquet_schema, limits, codecs)?;
+                    self.scan.record_bytes_scanned(fetched_bytes);
+                    step = self.scan.feed_filter(pending, fetched)?;
                 }
                 FilterStep::Skip => return Ok(None),
                 FilterStep::Done(plan) => return Ok(Some(plan)),

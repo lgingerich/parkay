@@ -138,6 +138,14 @@ pub enum ArrowError {
         /// The invalid batch size provided by the caller.
         batch_size: usize,
     },
+
+    /// A sans-I/O push decoder method was called in an invalid state or with mismatched
+    /// byte buffers.
+    #[error("invalid push decoder state: {reason}")]
+    InvalidPushState {
+        /// Description of the state-machine or buffer mismatch.
+        reason: String,
+    },
 }
 
 impl From<ArrowError> for arrow_schema::ArrowError {

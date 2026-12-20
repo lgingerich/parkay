@@ -1,14 +1,12 @@
 //! Batch-synchronous Stage 4b deferred filtering for projected filter columns.
 
 use std::borrow::Cow;
-#[cfg(feature = "async")]
 use std::ops::Range;
 use std::sync::Arc;
 
 use arrow_array::{Array, ArrayRef, RecordBatch};
 use parkay::column::{Codecs, RowSelection, Stopped};
 
-#[cfg(feature = "async")]
 use super::collect_selected_page_ranges;
 use super::mask::{
     all_ones_mask, append_window_bits, append_zero_bits, apply_boolean_array_to_subset_mask,
@@ -179,13 +177,11 @@ pub(crate) struct DeferredSpan {
 
 impl DeferredSpan {
     /// Exclusive row index at the end of this span (`start + rows`).
-    #[cfg(feature = "async")]
     const fn end(&self) -> u64 {
         self.start + self.rows as u64
     }
 
     /// Number of surviving rows in this span.
-    #[cfg(feature = "async")]
     pub(crate) const fn selected(&self) -> usize {
         self.selected
     }
@@ -326,7 +322,6 @@ impl RowGroupDecoder {
     ///
     /// Returns an error if an attached [`OffsetIndex`](parkay::pruning::OffsetIndex)
     /// references bytes outside the column chunk or a span selection bitmask fails validation.
-    #[cfg(feature = "async")]
     #[inline(never)]
     pub(crate) fn required_payload_byte_ranges(
         &self,

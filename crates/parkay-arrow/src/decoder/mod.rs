@@ -19,7 +19,6 @@ use parkay::metadata::{
 };
 use parkay::pruning::OffsetIndex;
 
-#[cfg(feature = "async")]
 pub(crate) use self::deferred::DeferredSpan;
 use self::mask::{find_selection_window, last_set_bit};
 use crate::ArrowError;
@@ -583,7 +582,6 @@ impl RowGroupDecoder {
 
     /// Merges additional decoded [`OffsetIndex`]es keyed by Parquet leaf column index into
     /// this decoder.
-    #[cfg(feature = "async")]
     pub(crate) fn extend_offset_indexes(&mut self, offset_indexes: HashMap<u32, OffsetIndex>) {
         self.offset_indexes.extend(offset_indexes);
     }
@@ -739,7 +737,6 @@ impl RowGroupDecoder {
 
     /// Returns `true` if any active deferred filters or non-noop [`BatchPredicate`]s are
     /// attached to this decoder (justifying two-phase lazy payload I/O).
-    #[cfg(feature = "async")]
     #[must_use]
     pub(crate) fn has_deferred_filters(&self) -> bool {
         !self.deferred_plan.deferred_filters.is_empty()
@@ -765,7 +762,6 @@ impl RowGroupDecoder {
 
     /// Returns the sorted, deduplicated Parquet leaf column indices referenced by attached
     /// deferred filters and [`BatchPredicate`]s.
-    #[cfg(feature = "async")]
     #[must_use]
     pub(crate) fn filter_columns(&self) -> Vec<u32> {
         let mut cols: Vec<u32> = self
@@ -781,7 +777,6 @@ impl RowGroupDecoder {
 
     /// Returns the sorted, deduplicated Parquet leaf column indices in this projection that
     /// are not referenced by attached deferred filters or [`BatchPredicate`]s.
-    #[cfg(feature = "async")]
     #[must_use]
     pub(crate) fn payload_columns(&self) -> Vec<u32> {
         let filter_cols = self.filter_columns();

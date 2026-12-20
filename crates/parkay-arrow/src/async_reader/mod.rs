@@ -20,14 +20,13 @@ use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use bytes::Bytes;
 use futures_core::Stream;
-use parkay::column::ChunkBytes;
 use parkay::metadata::{Metadata, Schema as ParquetSchema};
 use parkay::pruning::OffsetIndex;
 
 pub use self::coalesce::CoalesceConfig;
 use self::coalesce::coalesce_ranges;
 use crate::ArrowError;
-use crate::decoder::{ChunkDataSource, DecoderReuse, DeferredSpan, RowGroupDecoder};
+use crate::decoder::{DecoderReuse, DeferredSpan, RowGroupDecoder};
 use crate::filter::pipeline::{FilterStep, RowGroupFilterPlan};
 use crate::filter::{BatchPredicate, DynamicRowFilter, RowFilter};
 use crate::reader::{
@@ -540,65 +539,10 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
     }
 }
 
-/// Fetched column chunks (contiguous or sparse page ranges) for a single row group,
-/// backed by [`Bytes`] slices sorted by starting file offset per column.
-struct FetchedRowGroup {
-    chunks: HashMap<u32, Vec<(u64, Bytes)>>,
-}
-
-impl FetchedRowGroup {
-    fn new(chunks: HashMap<u32, Vec<(u64, Bytes)>>) -> Self {
-        debug_assert!(
-            chunks
-                .values()
-                .all(|slices| slices.windows(2).all(|w| w[0].0 <= w[1].0)),
-            "FetchedRowGroup column slices must be sorted by ascending start offset"
-        );
-        Self { chunks }
-    }
-}
-
-impl ChunkDataSource for FetchedRowGroup {
-    #[inline]
-    fn chunk_bytes(&self, column: u32) -> Option<ChunkBytes<'_>> {
-        common::slice_first(self.chunks.get(&column)?)
-    }
-
-    #[inline]
-    fn chunk_bytes_at(&self, column: u32, offset: u64) -> Option<ChunkBytes<'_>> {
-        common::slice_at(self.chunks.get(&column)?, offset)
-    }
-
-    #[inline]
-    fn chunk_bytes_owned_at(&self, column: u32, offset: u64, len: usize) -> Option<Bytes> {
-        common::slice_owned_at(self.chunks.get(&column)?, offset, len)
-    }
-}
-
-/// Target number of batches evaluated per streaming chunk in async two-phase deferred
-/// filtering. Caps peak in-flight filter arrays and payload page buffers per chunk while
-/// still coalescing multiple batches of surviving payload pages into a single I/O round trip.
-const DEFERRED_CHUNK_BATCHES: usize = 4;
-
-/// Hard upper bound on selected rows buffered per streaming chunk in async two-phase
-/// deferred filtering.
-const DEFERRED_CHUNK_ROWS_MAX: usize = 65_536;
-
-fn deferred_chunk_row_budget(batch_size: usize, row_budget: Option<usize>) -> usize {
-    let default_chunk = batch_size
-        .max(1)
-        .saturating_mul(DEFERRED_CHUNK_BATCHES)
-        .min(DEFERRED_CHUNK_ROWS_MAX);
-    match row_budget {
-        Some(limit) => limit.max(1).min(default_chunk),
-        None => default_chunk,
-    }
-}
-
 /// Filter bytes and Stage 4a prefetched chunks retained while a large deferred row group
 /// streams across multiple bounded payload chunks.
 struct DeferredContinuation {
-    filter_fetched: FetchedRowGroup,
+    filter_fetched: common::FetchedChunks,
     prefetched_chunks: HashMap<u32, Vec<(u64, Bytes)>>,
 }
 
@@ -606,11 +550,11 @@ struct DeferredContinuation {
 enum ActiveRowGroup {
     Direct {
         decoder: RowGroupDecoder,
-        fetched: FetchedRowGroup,
+        fetched: common::FetchedChunks,
     },
     Deferred {
         decoder: RowGroupDecoder,
-        fetched: FetchedRowGroup,
+        fetched: common::FetchedChunks,
         spans: VecDeque<DeferredSpan>,
         continuation: Option<DeferredContinuation>,
     },
@@ -1026,40 +970,6 @@ async fn fetch_next_row_group<R: AsyncFileReader>(
     }
 }
 
-struct DeferredChunk {
-    spans: Vec<DeferredSpan>,
-    exhausted: bool,
-}
-
-fn collect_deferred_chunk(
-    decoder: &mut RowGroupDecoder,
-    filter_fetched: &FetchedRowGroup,
-    batch_size: usize,
-    row_budget: Option<usize>,
-) -> Result<DeferredChunk, ArrowError> {
-    let chunk_budget = deferred_chunk_row_budget(batch_size, row_budget);
-    let mut spans = Vec::new();
-    let mut total_selected = 0_usize;
-    let mut exhausted = false;
-    while total_selected < chunk_budget {
-        let remaining_limit = row_budget.map(|budget| budget.saturating_sub(total_selected));
-        if remaining_limit == Some(0) {
-            break;
-        }
-        let Some(span) = decoder.next_deferred_span(filter_fetched, batch_size, remaining_limit)?
-        else {
-            exhausted = true;
-            break;
-        };
-        total_selected = total_selected.saturating_add(span.selected());
-        spans.push(span);
-    }
-    if decoder.remaining_rows() == 0 {
-        exhausted = true;
-    }
-    Ok(DeferredChunk { spans, exhausted })
-}
-
 async fn fetch_two_phase_deferred_row_group<R: AsyncFileReader>(
     fetcher: &mut RgFetcher<R>,
     rg_idx: u32,
@@ -1095,7 +1005,7 @@ async fn fetch_two_phase_deferred_row_group<R: AsyncFileReader>(
     let filter_ranges = decoder.required_byte_ranges_for_columns(&filter_cols)?;
     let filter_fetched = fetch_ranges_async(fetcher, filter_ranges, &prefetched_chunks).await?;
 
-    let chunk = collect_deferred_chunk(
+    let chunk = common::collect_deferred_chunk(
         &mut decoder,
         &filter_fetched,
         fetcher.scan.batch_size,
@@ -1139,11 +1049,11 @@ async fn fetch_two_phase_deferred_row_group<R: AsyncFileReader>(
 async fn continue_deferred_row_group<R: AsyncFileReader>(
     mut fetcher: Box<RgFetcher<R>>,
     mut decoder: RowGroupDecoder,
-    prev_payload: FetchedRowGroup,
+    prev_payload: common::FetchedChunks,
     cont: DeferredContinuation,
     row_budget: Option<usize>,
 ) -> FetchOutput<R> {
-    let chunk = collect_deferred_chunk(
+    let chunk = common::collect_deferred_chunk(
         &mut decoder,
         &cont.filter_fetched,
         fetcher.scan.batch_size,
@@ -1184,16 +1094,7 @@ async fn run_filter_machine<R: AsyncFileReader>(
 ) -> Result<Option<RowGroupFilterPlan>, ArrowError> {
     let file_len = fetcher.reader.len();
     let metrics = fetcher.scan.metrics.clone();
-    let (parquet_schema, limits, codecs, mut step) =
-        match fetcher.scan.start_filter(rg_idx, sub_selection, file_len)? {
-            common::FilterStart::Unfiltered(plan) => return Ok(Some(plan)),
-            common::FilterStart::Active {
-                parquet_schema,
-                limits,
-                codecs,
-                step,
-            } => (parquet_schema, limits, codecs, step),
-        };
+    let mut step = fetcher.scan.start_filter(rg_idx, sub_selection, file_len)?;
     loop {
         match step {
             FilterStep::NeedBytes(pending) => {
@@ -1204,7 +1105,7 @@ async fn run_filter_machine<R: AsyncFileReader>(
                     metrics.as_deref(),
                 )
                 .await?;
-                step = pending.feed(buffers, parquet_schema, limits, codecs)?;
+                step = fetcher.scan.feed_filter(pending, buffers)?;
             }
             FilterStep::Skip => return Ok(None),
             FilterStep::Done(plan) => return Ok(Some(plan)),
@@ -1252,7 +1153,7 @@ async fn fetch_ranges_async<R: AsyncFileReader>(
     fetcher: &mut RgFetcher<R>,
     ranges: Vec<(u32, Range<u64>)>,
     prefetched_chunks: &HashMap<u32, Vec<(u64, Bytes)>>,
-) -> Result<FetchedRowGroup, ArrowError> {
+) -> Result<common::FetchedChunks, ArrowError> {
     fetch_ranges_with_cache_async(fetcher, ranges, prefetched_chunks, None).await
 }
 
@@ -1260,8 +1161,8 @@ async fn fetch_ranges_with_cache_async<R: AsyncFileReader>(
     fetcher: &mut RgFetcher<R>,
     ranges: Vec<(u32, Range<u64>)>,
     prefetched_chunks: &HashMap<u32, Vec<(u64, Bytes)>>,
-    prev_payload: Option<&FetchedRowGroup>,
-) -> Result<FetchedRowGroup, ArrowError> {
+    prev_payload: Option<&common::FetchedChunks>,
+) -> Result<common::FetchedChunks, ArrowError> {
     let (mut chunks, to_fetch) = common::partition_required_ranges_with_cache(
         ranges,
         prefetched_chunks,
@@ -1286,7 +1187,7 @@ async fn fetch_ranges_with_cache_async<R: AsyncFileReader>(
         }
     }
 
-    Ok(FetchedRowGroup::new(chunks))
+    Ok(common::FetchedChunks::new(chunks))
 }
 
 #[cfg(test)]

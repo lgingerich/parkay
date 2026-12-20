@@ -67,8 +67,8 @@ pub use filter::{
 pub use parkay::crypto::{AesKey, CryptoError, FileDecryptionProperties, KeyRetriever};
 pub use reader::{
     ArrowReaderMetrics, ArrowReaderOptions, ChunkReader, FileChunkReader, ParquetFile,
-    ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder, RowGroupMorsel,
-    plan_row_group_morsels,
+    ParquetPushDecoder, ParquetPushDecoderBuilder, ParquetRecordBatchReader,
+    ParquetRecordBatchReaderBuilder, ReadStep, RowGroupMorsel, plan_row_group_morsels,
 };
 pub use schema::{ArrowSchemaOptions, ArrowSchemaPlan, DictionaryPolicy, Projection};
 pub use variant::unshred_variant_array;
@@ -92,6 +92,9 @@ const _: () = {
     movable_and_shareable::<RowGroupDecoder>();
     movable_and_shareable::<FileChunkReader>();
     movable_and_shareable::<ParquetFile>();
+    movable_and_shareable::<ParquetPushDecoderBuilder>();
+    movable_and_shareable::<ParquetPushDecoder>();
+    movable_and_shareable::<ReadStep>();
     movable_and_shareable::<ParquetRecordBatchReaderBuilder<bytes::Bytes>>();
     movable_and_shareable::<ParquetRecordBatchReader<bytes::Bytes>>();
 };
