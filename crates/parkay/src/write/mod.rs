@@ -14,6 +14,7 @@ mod dictionary;
 mod file;
 mod input;
 mod options;
+mod stats;
 
 pub use crate::errors::WriteError;
 pub use crate::page::{BrotliLevel, Compression, Compressors, GzipLevel, ZstdLevel};

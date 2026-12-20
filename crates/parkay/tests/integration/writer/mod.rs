@@ -1,5 +1,7 @@
-//! Integration tests for `parkay::write` (Step 11a): dual-reader differential oracle
+//! Integration tests for `parkay::write`: dual-reader differential oracle
 //! verifying every written file with BOTH `parkay::read` AND `arrow-rs` (`parquet`).
+
+mod stats_and_indexes;
 
 use std::sync::Arc;
 

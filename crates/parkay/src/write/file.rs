@@ -1,11 +1,13 @@
 //! Sans-I/O Parquet file and row-group metadata assembler (`FileWriter` / `RowGroupWriter`).
 
 use crate::errors::WriteError;
+use crate::index::{ColumnIndexInput, PageLocation, encode_column_index, encode_offset_index};
 use crate::schema::{Schema, schema_encode_elements};
 use crate::thrift::{CompactWriter, ElementType};
 
 use super::column::FinishedChunkMeta;
 use super::options::{SortingColumn, WriterOptions};
+use super::stats::{ChunkStatistics, GeospatialStatsData};
 
 /// 4-byte Parquet magic header and footer trailer (`"PAR1"`).
 pub const PARQUET_MAGIC: &[u8; 4] = b"PAR1";
@@ -16,6 +18,12 @@ struct RecordedColumnChunk {
     meta: FinishedChunkMeta,
     dictionary_page_offset: Option<i64>,
     data_page_offset: i64,
+    bloom_filter_offset: Option<i64>,
+    bloom_filter_length: Option<i32>,
+    offset_index_offset: Option<i64>,
+    offset_index_length: Option<i32>,
+    column_index_offset: Option<i64>,
+    column_index_length: Option<i32>,
 }
 
 /// One finalized row group recorded in [`FileWriter`].
@@ -149,12 +157,13 @@ impl FileWriter {
         })
     }
 
-    /// Finalizes the file and returns the complete trailing bytes
-    /// (`[FileMetaData][footer_len: u32 LE]["PAR1"]`).
+    /// Finalizes the file and returns the complete contiguous trailing bytes:
+    /// `[All ColumnIndexes][All OffsetIndexes][FileMetaData][footer_len: u32 LE]["PAR1"]`.
     ///
     /// # Errors
     ///
-    /// Returns [`WriteError::FileAlreadyFinished`] if already finished, or
+    /// Returns [`WriteError::FileAlreadyFinished`] if already finished,
+    /// [`WriteError::OffsetOverflow`] if tail offsets overflow `i64::MAX`, or
     /// [`WriteError::FooterTooLarge`] if the serialized `FileMetaData` exceeds
     /// `Limits::footer_size_max` or `u32::MAX`.
     pub fn finish(mut self) -> Result<Vec<u8>, WriteError> {
@@ -164,6 +173,8 @@ impl FileWriter {
         self.finished = true;
 
         let mut tail = Vec::new();
+        self.encode_tail_page_indexes(&mut tail)?;
+
         let footer_start = tail.len();
         self.encode_file_metadata(&mut tail);
         let footer_len = tail.len() - footer_start;
@@ -183,6 +194,96 @@ impl FileWriter {
         tail.extend_from_slice(&footer_len_u32.to_le_bytes());
         tail.extend_from_slice(PARQUET_MAGIC);
         Ok(tail)
+    }
+
+    /// Emits `[All ColumnIndexes][All OffsetIndexes]` into `tail` and records their
+    /// absolute file offsets and lengths on every [`RecordedColumnChunk`].
+    fn encode_tail_page_indexes(&mut self, tail: &mut Vec<u8>) -> Result<(), WriteError> {
+        let tail_base = self.file_offset;
+        let max_index_bytes = self.options.limits().page_index_size_max() as usize;
+
+        // Pass 1: all `ColumnIndex` payloads across all row groups and columns.
+        let mut min_views: Vec<&[u8]> = Vec::new();
+        let mut max_views: Vec<&[u8]> = Vec::new();
+        for rg in &mut self.row_groups {
+            for col in &mut rg.columns {
+                if col.meta.page_locations.is_empty() {
+                    continue;
+                }
+                let Some(ci) = col.meta.column_index_data.as_ref() else {
+                    continue;
+                };
+                let start = tail.len();
+                min_views.clear();
+                min_views.extend(ci.min_values.iter().map(Vec::as_slice));
+                max_views.clear();
+                max_views.extend(ci.max_values.iter().map(Vec::as_slice));
+                encode_column_index(
+                    &ColumnIndexInput {
+                        null_pages: &ci.null_pages,
+                        min_values: &min_views,
+                        max_values: &max_views,
+                        boundary_order: ci.boundary_order,
+                        null_counts: Some(&ci.null_counts),
+                        repetition_level_histograms: None,
+                        definition_level_histograms: None,
+                        nan_counts: ci.nan_counts.as_deref(),
+                    },
+                    tail,
+                );
+                let len = tail.len() - start;
+                if len > 0
+                    && len <= max_index_bytes
+                    && let Ok(len_i32) = i32::try_from(len)
+                {
+                    let Ok(start_i64) = i64::try_from(start) else {
+                        return Err(WriteError::OffsetOverflow);
+                    };
+                    let offset = tail_base
+                        .checked_add(start_i64)
+                        .ok_or(WriteError::OffsetOverflow)?;
+                    col.column_index_offset = Some(offset);
+                    col.column_index_length = Some(len_i32);
+                } else {
+                    tail.truncate(start);
+                }
+            }
+        }
+
+        // Pass 2: all `OffsetIndex` payloads across all row groups and columns.
+        for rg in &mut self.row_groups {
+            for col in &mut rg.columns {
+                if col.meta.page_locations.is_empty() {
+                    continue;
+                }
+                let start = tail.len();
+                encode_offset_index(
+                    &col.meta.page_locations,
+                    col.meta.unencoded_byte_array_data_bytes.as_deref(),
+                    tail,
+                );
+                let len = tail.len() - start;
+                if len > 0
+                    && len <= max_index_bytes
+                    && let Ok(len_i32) = i32::try_from(len)
+                {
+                    let Ok(start_i64) = i64::try_from(start) else {
+                        return Err(WriteError::OffsetOverflow);
+                    };
+                    let offset = tail_base
+                        .checked_add(start_i64)
+                        .ok_or(WriteError::OffsetOverflow)?;
+                    col.offset_index_offset = Some(offset);
+                    col.offset_index_length = Some(len_i32);
+                } else {
+                    // Never leave a `ColumnIndex` pointing without a paired `OffsetIndex`.
+                    tail.truncate(start);
+                    col.column_index_offset = None;
+                    col.column_index_length = None;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn encode_file_metadata(&self, out: &mut Vec<u8>) {
@@ -313,6 +414,10 @@ fn encode_column_chunk(col: &RecordedColumnChunk, path: &[String], w: &mut Compa
             if let Some(dict_offset) = col.dictionary_page_offset {
                 m.field_i64(11, dict_offset);
             }
+            // Field 12: statistics (optional).
+            if let Some(stats) = &meta.statistics {
+                encode_statistics(stats, m);
+            }
             // Field 13: encoding_stats (omitting any `count == 0` entries).
             let non_zero_stats = meta.encoding_stats.iter().filter(|s| s.count > 0).count();
             if non_zero_stats > 0 {
@@ -326,7 +431,92 @@ fn encode_column_chunk(col: &RecordedColumnChunk, path: &[String], w: &mut Compa
                     }
                 });
             }
+            // Field 14: bloom_filter_offset (optional).
+            if let Some(bloom_offset) = col.bloom_filter_offset {
+                m.field_i64(14, bloom_offset);
+            }
+            // Field 15: bloom_filter_length (optional).
+            if let Some(bloom_len) = col.bloom_filter_length {
+                m.field_i32(15, bloom_len);
+            }
+            // Field 17: geospatial_statistics (optional).
+            if let Some(geo) = &meta.geospatial_statistics {
+                encode_geospatial_statistics(geo, m);
+            }
         });
+        // Fields 4-5: paired offset_index_offset & offset_index_length.
+        if let (Some(off), Some(len)) = (col.offset_index_offset, col.offset_index_length) {
+            cc.field_i64(4, off);
+            cc.field_i32(5, len);
+        }
+        // Fields 6-7: paired column_index_offset & column_index_length.
+        if let (Some(off), Some(len)) = (col.column_index_offset, col.column_index_length) {
+            cc.field_i64(6, off);
+            cc.field_i32(7, len);
+        }
+    });
+}
+
+fn encode_statistics(stats: &ChunkStatistics, m: &mut crate::thrift::StructWriter<'_, '_>) {
+    m.field_struct(12, |st| {
+        if stats.emit_deprecated_min_max {
+            if let Some(max_b) = &stats.max_value {
+                st.field_binary(1, max_b);
+            }
+            if let Some(min_b) = &stats.min_value {
+                st.field_binary(2, min_b);
+            }
+        }
+        st.field_i64(3, stats.null_count.cast_signed());
+        if let Some(distinct) = stats.distinct_count {
+            st.field_i64(4, distinct.cast_signed());
+        }
+        if let Some(max_b) = &stats.max_value {
+            st.field_binary(5, max_b);
+        }
+        if let Some(min_b) = &stats.min_value {
+            st.field_binary(6, min_b);
+        }
+        if stats.max_value.is_some() {
+            st.field_bool(7, stats.is_max_value_exact);
+        }
+        if stats.min_value.is_some() {
+            st.field_bool(8, stats.is_min_value_exact);
+        }
+        if let Some(nan_count) = stats.nan_count {
+            st.field_i64(9, nan_count.cast_signed());
+        }
+    });
+}
+
+fn encode_geospatial_statistics(
+    geo: &GeospatialStatsData,
+    m: &mut crate::thrift::StructWriter<'_, '_>,
+) {
+    m.field_struct(17, |g| {
+        if let Some(bbox) = geo.bbox {
+            g.field_struct(1, |b| {
+                b.field_double(1, bbox.xmin);
+                b.field_double(2, bbox.xmax);
+                b.field_double(3, bbox.ymin);
+                b.field_double(4, bbox.ymax);
+                if let Some((zmin, zmax)) = bbox.z_range {
+                    b.field_double(5, zmin);
+                    b.field_double(6, zmax);
+                }
+                if let Some((mmin, mmax)) = bbox.m_range {
+                    b.field_double(7, mmin);
+                    b.field_double(8, mmax);
+                }
+            });
+        }
+        if !geo.geospatial_types.is_empty() {
+            g.field_list(2, ElementType::I32, geo.geospatial_types.len(), |tw| {
+                for &code in &geo.geospatial_types {
+                    tw.write_i32(code);
+                }
+            });
+        }
     });
 }
 
@@ -352,7 +542,7 @@ impl RowGroupWriter<'_> {
     /// the next expected column, [`WriteError::RowCountMismatch`] if `meta.num_rows()`
     /// disagrees with the row group's declared row count, or [`WriteError::OffsetOverflow`]
     /// / [`WriteError::RowGroupTooLarge`] on `i64` overflow.
-    pub fn add_column_chunk(&mut self, meta: FinishedChunkMeta) -> Result<(), WriteError> {
+    pub fn add_column_chunk(&mut self, mut meta: FinishedChunkMeta) -> Result<(), WriteError> {
         let expected_col = self.columns.len() as u32;
         if meta.column_index != expected_col {
             return Err(WriteError::ColumnOrderMismatch {
@@ -386,6 +576,18 @@ impl RowGroupWriter<'_> {
             .checked_add(compressed_i64)
             .ok_or(WriteError::OffsetOverflow)?;
 
+        // Shift relative `OffsetIndex` page offsets into absolute file byte offsets.
+        let data_page_base = data_page_offset.cast_unsigned();
+        for loc in &mut meta.page_locations {
+            let abs_off = data_page_base
+                .checked_add(loc.offset())
+                .ok_or(WriteError::OffsetOverflow)?;
+            if i64::try_from(abs_off).is_err() {
+                return Err(WriteError::OffsetOverflow);
+            }
+            *loc = PageLocation::new(abs_off, loc.compressed_size(), loc.first_row_index());
+        }
+
         self.total_uncompressed_size = self
             .total_uncompressed_size
             .checked_add(uncompressed_i64)
@@ -399,6 +601,12 @@ impl RowGroupWriter<'_> {
             meta,
             dictionary_page_offset,
             data_page_offset,
+            bloom_filter_offset: None,
+            bloom_filter_length: None,
+            offset_index_offset: None,
+            offset_index_length: None,
+            column_index_offset: None,
+            column_index_length: None,
         });
         Ok(())
     }
@@ -409,9 +617,10 @@ impl RowGroupWriter<'_> {
     /// # Errors
     ///
     /// Returns [`WriteError::ColumnCountMismatch`] if fewer than `schema.column_count()`
-    /// column chunks were added, or [`WriteError::RowGroupTooLarge`] if total file rows
+    /// column chunks were added, [`WriteError::OffsetOverflow`] if Bloom filter offsets
+    /// overflow `i64::MAX`, or [`WriteError::RowGroupTooLarge`] if total file rows
     /// overflow `i64::MAX`.
-    pub fn finish(self, bloom_out: &mut Vec<u8>) -> Result<(), WriteError> {
+    pub fn finish(mut self, bloom_out: &mut Vec<u8>) -> Result<(), WriteError> {
         let expected = self.file.schema.column_count();
         let found = self.columns.len() as u32;
         if found != expected {
@@ -422,8 +631,33 @@ impl RowGroupWriter<'_> {
             .total_rows
             .checked_add(self.row_count_i64)
             .ok_or(WriteError::RowGroupTooLarge)?;
-        // Per-RG Bloom filters will be appended to `bloom_out` in Step 11b.
-        let _ = bloom_out;
+
+        // Pre-validate all Bloom filter lengths/offsets before mutating `bloom_out` so
+        // `finish()` remains atomic on error.
+        let mut bloom_cursor = self.cursor;
+        for col in &self.columns {
+            if let Some(bytes) = col.meta.bloom_filter.as_ref() {
+                let Ok(len_i32) = i32::try_from(bytes.len()) else {
+                    return Err(WriteError::RowGroupTooLarge);
+                };
+                bloom_cursor = bloom_cursor
+                    .checked_add(i64::from(len_i32))
+                    .ok_or(WriteError::OffsetOverflow)?;
+            }
+        }
+        for col in &mut self.columns {
+            if let Some(bytes) = col.meta.bloom_filter.take() {
+                let Ok(len_i32) = i32::try_from(bytes.len()) else {
+                    return Err(WriteError::RowGroupTooLarge);
+                };
+                col.bloom_filter_offset = Some(self.cursor);
+                col.bloom_filter_length = Some(len_i32);
+                self.cursor += i64::from(len_i32);
+                bloom_out.extend_from_slice(&bytes);
+            }
+        }
+        debug_assert_eq!(self.cursor, bloom_cursor);
+
         let ordinal = i16::try_from(self.file.row_groups.len()).ok();
         let sorting_columns = self.file.options.sorting_columns().to_vec();
         self.file.row_groups.push(RecordedRowGroup {

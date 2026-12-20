@@ -5,7 +5,8 @@ use crate::crypto::ColumnDecryptor;
 use crate::errors::{IndexError, IndexStructure};
 use crate::limits::Limits;
 use crate::thrift::{
-    CompactReader, ElementType, FieldType, Seen, decode_struct, read_enum, read_list_len,
+    CompactReader, CompactWriter, ElementType, FieldType, Seen, decode_struct, read_enum,
+    read_list_len,
 };
 use crate::types::BoundaryOrder;
 
@@ -423,6 +424,82 @@ fn histogram_slice(values: &[u64], stride: u32, page: u32) -> Option<&[u64]> {
     values.get(start..end)
 }
 
+/// Borrowed inputs for encoding a Parquet `ColumnIndex` Thrift struct.
+pub(crate) struct ColumnIndexInput<'a> {
+    pub(crate) null_pages: &'a [bool],
+    pub(crate) min_values: &'a [&'a [u8]],
+    pub(crate) max_values: &'a [&'a [u8]],
+    pub(crate) boundary_order: BoundaryOrder,
+    pub(crate) null_counts: Option<&'a [u64]>,
+    pub(crate) repetition_level_histograms: Option<&'a [u64]>,
+    pub(crate) definition_level_histograms: Option<&'a [u64]>,
+    pub(crate) nan_counts: Option<&'a [u64]>,
+}
+
+/// Encodes a `ColumnIndex` Thrift struct into `out`.
+pub(crate) fn encode_column_index(input: &ColumnIndexInput<'_>, out: &mut Vec<u8>) {
+    let page_count = input.null_pages.len();
+    debug_assert_eq!(input.min_values.len(), page_count);
+    debug_assert_eq!(input.max_values.len(), page_count);
+    if let Some(nc) = input.null_counts {
+        debug_assert_eq!(nc.len(), page_count);
+    }
+    if let Some(nans) = input.nan_counts {
+        debug_assert_eq!(nans.len(), page_count);
+    }
+
+    CompactWriter::new(out).write_struct(|s| {
+        s.field_list(1, ElementType::Bool, page_count, |w| {
+            for &is_null in input.null_pages {
+                w.write_bool_element(is_null);
+            }
+        });
+        s.field_list(2, ElementType::Binary, page_count, |w| {
+            for &min in input.min_values {
+                w.write_binary(min);
+            }
+        });
+        s.field_list(3, ElementType::Binary, page_count, |w| {
+            for &max in input.max_values {
+                w.write_binary(max);
+            }
+        });
+        s.field_i32(4, input.boundary_order.to_code());
+        if let Some(null_counts) = input.null_counts {
+            s.field_list(5, ElementType::I64, null_counts.len(), |w| {
+                for &count in null_counts {
+                    debug_assert!(i64::try_from(count).is_ok());
+                    w.write_i64(count.cast_signed());
+                }
+            });
+        }
+        if let Some(hist) = input.repetition_level_histograms {
+            s.field_list(6, ElementType::I64, hist.len(), |w| {
+                for &count in hist {
+                    debug_assert!(i64::try_from(count).is_ok());
+                    w.write_i64(count.cast_signed());
+                }
+            });
+        }
+        if let Some(hist) = input.definition_level_histograms {
+            s.field_list(7, ElementType::I64, hist.len(), |w| {
+                for &count in hist {
+                    debug_assert!(i64::try_from(count).is_ok());
+                    w.write_i64(count.cast_signed());
+                }
+            });
+        }
+        if let Some(nan_counts) = input.nan_counts {
+            s.field_list(8, ElementType::I64, nan_counts.len(), |w| {
+                for &count in nan_counts {
+                    debug_assert!(i64::try_from(count).is_ok());
+                    w.write_i64(count.cast_signed());
+                }
+            });
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -637,6 +714,54 @@ mod tests {
         assert_eq!(index.decode(&third, &Limits::default()), Ok(()));
         assert_eq!(index.repetition_level_histogram(0), Some([42].as_slice()));
         assert_eq!(index.definition_level_histogram(0), Some([7, 8].as_slice()));
+    }
+
+    #[test]
+    fn encode_column_index_roundtrips() {
+        let min0 = 1.5_f64.to_le_bytes();
+        let max0 = 3.5_f64.to_le_bytes();
+        let min2 = 4.0_f64.to_le_bytes();
+        let max2 = 9.0_f64.to_le_bytes();
+        let null_pages = [false, true, false];
+        let min_values: [&[u8]; 3] = [&min0, &[], &min2];
+        let max_values: [&[u8]; 3] = [&max0, &[], &max2];
+        let null_counts = [2_u64, 50, 0];
+        let nan_counts = [1_u64, 0, 0];
+
+        let mut buf = Vec::new();
+        super::encode_column_index(
+            &ColumnIndexInput {
+                null_pages: &null_pages,
+                min_values: &min_values,
+                max_values: &max_values,
+                boundary_order: BoundaryOrder::Ascending,
+                null_counts: Some(&null_counts),
+                repetition_level_histograms: None,
+                definition_level_histograms: None,
+                nan_counts: Some(&nan_counts),
+            },
+            &mut buf,
+        );
+
+        let mut decoded = ColumnIndex::new();
+        assert_eq!(decoded.decode(&buf, &Limits::default()), Ok(()));
+        assert_eq!(decoded.page_count(), 3);
+        assert_eq!(decoded.boundary_order(), BoundaryOrder::Ascending);
+        assert!(!decoded.is_null_page(0));
+        assert!(decoded.is_null_page(1));
+        assert!(!decoded.is_null_page(2));
+        assert_eq!(decoded.min_value(0), Some(min0.as_slice()));
+        assert_eq!(decoded.max_value(0), Some(max0.as_slice()));
+        assert_eq!(decoded.min_value(1), None);
+        assert_eq!(decoded.max_value(1), None);
+        assert_eq!(decoded.min_value(2), Some(min2.as_slice()));
+        assert_eq!(decoded.max_value(2), Some(max2.as_slice()));
+        assert_eq!(decoded.null_count(0), Some(2));
+        assert_eq!(decoded.null_count(1), Some(50));
+        assert_eq!(decoded.null_count(2), Some(0));
+        assert_eq!(decoded.nan_count(0), Some(1));
+        assert_eq!(decoded.nan_count(1), Some(0));
+        assert_eq!(decoded.nan_count(2), Some(0));
     }
 
     #[test]

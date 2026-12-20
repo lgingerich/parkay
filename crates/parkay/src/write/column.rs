@@ -3,12 +3,15 @@
 use crate::encoding::plain::{PlainBoolEncoder, encode_plain_byte_array};
 use crate::encoding::rle::RleEncoder;
 use crate::errors::WriteError;
+use crate::index::{BloomFilterBuilder, PageLocation};
 use crate::page::Compressors;
 use crate::page::write::{
     WrittenPageMeta, write_dictionary_page, write_v1_data_page, write_v2_data_page,
 };
 use crate::schema::Schema;
-use crate::types::{CompressionCodec, Encoding, Encodings, LogicalType, PageType, PhysicalType};
+use crate::types::{
+    ColumnOrder, CompressionCodec, Encoding, Encodings, LogicalType, PageType, PhysicalType,
+};
 
 use super::dictionary::{DictInsertOutcome, DictionaryTable};
 use super::input::{
@@ -16,7 +19,8 @@ use super::input::{
     ValidityInput, ValuesInput, byte_array32_slot, byte_array64_slot, byte_view_slot, check_utf8,
     decimal_slot_to_be, validate_values_layout,
 };
-use super::options::{PageVersion, ResolvedColumnOptions, WriterOptions};
+use super::options::{PageVersion, ResolvedColumnOptions, StatisticsLevel, WriterOptions};
+use super::stats::{ChunkStatistics, ColumnIndexData, GeospatialStatsData, StatsAccumulator};
 
 /// Reusable owned output buffers for one column chunk.
 ///
@@ -62,7 +66,7 @@ pub(crate) struct EncodingStat {
 
 /// Metadata summary of a completed column chunk, passed to
 /// [`super::RowGroupWriter::add_column_chunk`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FinishedChunkMeta {
     pub(crate) column_index: u32,
     pub(crate) physical_type: PhysicalType,
@@ -76,6 +80,14 @@ pub struct FinishedChunkMeta {
     pub(crate) dictionary_page_size: u64,
     pub(crate) data_pages_size: u64,
     pub(crate) has_dictionary_page: bool,
+    pub(crate) statistics: Option<ChunkStatistics>,
+    pub(crate) geospatial_statistics: Option<GeospatialStatsData>,
+    /// Data-page locations relative to the start of `data_pages` (shifted to absolute file
+    /// offsets by [`super::RowGroupWriter::add_column_chunk`]).
+    pub(crate) page_locations: Vec<PageLocation>,
+    pub(crate) unencoded_byte_array_data_bytes: Option<Vec<u64>>,
+    pub(crate) column_index_data: Option<ColumnIndexData>,
+    pub(crate) bloom_filter: Option<Vec<u8>>,
 }
 
 impl FinishedChunkMeta {
@@ -160,6 +172,7 @@ impl FinishedChunk {
 pub struct ColumnWriter {
     column_index: u32,
     physical_type: PhysicalType,
+    logical_type: Option<LogicalType>,
     type_length: Option<u32>,
     def_level_max: u8,
     rep_level_max: u8,
@@ -179,10 +192,15 @@ pub struct ColumnWriter {
     dict_remap: Vec<u32>,
     dict_remap_identity: Option<u64>,
 
+    // Statistics, page-index, and optional Bloom filter builders.
+    stats: StatsAccumulator,
+    bloom: Option<BloomFilterBuilder>,
+
     // Open-page staging buffers (reused across pages and row groups).
     page_value_count: u32,
     page_null_count: u32,
     page_row_count: u32,
+    page_byte_array_bytes: u64,
     page_plain_bytes: Vec<u8>,
     page_bool_encoder: PlainBoolEncoder,
     page_dict_ids: Vec<u32>,
@@ -197,6 +215,9 @@ pub struct ColumnWriter {
     chunk_compressed_bytes: u64,
     chunk_encodings: Encodings,
     chunk_encoding_stats: Vec<EncodingStat>,
+    chunk_page_locations: Vec<PageLocation>,
+    chunk_byte_array_page_bytes: Vec<u64>,
+    chunk_suppress_page_index: bool,
 }
 
 impl ColumnWriter {
@@ -227,9 +248,10 @@ impl ColumnWriter {
         let resolved = options.resolve_column(schema, column_index);
         resolved.validate_for_column(physical_type)?;
 
+        let logical_type = node.logical_type();
         let validate_utf8 = resolved.validate_utf8
             && matches!(
-                node.logical_type(),
+                logical_type,
                 Some(LogicalType::String | LogicalType::Enum | LogicalType::Json)
             );
         let dict_enabled = resolved.dictionary_enabled && physical_type != PhysicalType::Boolean;
@@ -241,10 +263,30 @@ impl ColumnWriter {
                 resolved.dictionary_entry_count_limit,
             )
         });
+        let stats = StatsAccumulator::new(
+            physical_type,
+            logical_type,
+            node.type_length(),
+            ColumnOrder::TypeDefined,
+            resolved.profile,
+            resolved.statistics_level,
+            resolved.statistics_truncate_length,
+            resolved.column_index_truncate_length,
+            resolved.limits.page_index_size_max(),
+        );
+        // Parquet does not support Bloom filters on `BOOLEAN`.
+        let bloom = if physical_type == PhysicalType::Boolean {
+            None
+        } else {
+            resolved
+                .bloom_filter
+                .map(|opts| BloomFilterBuilder::new(opts.fpp(), opts.max_bytes(), opts.ndv()))
+        };
 
         Ok(Self {
             column_index,
             physical_type,
+            logical_type,
             type_length: node.type_length(),
             def_level_max: node.definition_level_max(),
             rep_level_max: node.repetition_level_max(),
@@ -257,9 +299,12 @@ impl ColumnWriter {
             dict_pages_flushed: 0,
             dict_remap: Vec::new(),
             dict_remap_identity: None,
+            stats,
+            bloom,
             page_value_count: 0,
             page_null_count: 0,
             page_row_count: 0,
+            page_byte_array_bytes: 0,
             page_plain_bytes: Vec::new(),
             page_bool_encoder: PlainBoolEncoder::new(),
             page_dict_ids: Vec::new(),
@@ -272,6 +317,9 @@ impl ColumnWriter {
             chunk_compressed_bytes: 0,
             chunk_encodings: Encodings::default(),
             chunk_encoding_stats: Vec::new(),
+            chunk_page_locations: Vec::new(),
+            chunk_byte_array_page_bytes: Vec::new(),
+            chunk_suppress_page_index: false,
         })
     }
 
@@ -381,6 +429,10 @@ impl ColumnWriter {
         self.dict_pages_flushed = 0;
         self.dict_remap.clear();
         self.dict_remap_identity = None;
+        self.stats.reset_chunk();
+        if let Some(bloom) = &mut self.bloom {
+            bloom.reset(self.dict_active);
+        }
         self.reset_open_page();
         self.chunk_num_values = 0;
         self.chunk_num_rows = 0;
@@ -388,12 +440,16 @@ impl ColumnWriter {
         self.chunk_compressed_bytes = 0;
         self.chunk_encodings = Encodings::default();
         self.chunk_encoding_stats.clear();
+        self.chunk_page_locations.clear();
+        self.chunk_byte_array_page_bytes.clear();
+        self.chunk_suppress_page_index = false;
     }
 
     fn reset_open_page(&mut self) {
         self.page_value_count = 0;
         self.page_null_count = 0;
         self.page_row_count = 0;
+        self.page_byte_array_bytes = 0;
         self.page_plain_bytes.clear();
         self.page_bool_encoder.clear();
         self.page_dict_ids.clear();
@@ -572,6 +628,8 @@ impl ColumnWriter {
                         bits.bit_offset() + offset,
                         take,
                     );
+                    self.stats
+                        .update_bool_bits(bits.bytes(), bits.bit_offset() + offset, take);
                     self.page_value_count += take as u32;
                     self.page_row_count += take as u32;
                     offset += take;
@@ -592,7 +650,9 @@ impl ColumnWriter {
                     );
                     for i in offset..offset + take {
                         if val_bits.is_set(i) {
-                            self.page_bool_encoder.push_bit(bits.is_set(i));
+                            let val = bits.is_set(i);
+                            self.page_bool_encoder.push_bit(val);
+                            self.stats.update_bool(val);
                         } else {
                             self.page_null_count += 1;
                         }
@@ -690,9 +750,16 @@ impl ColumnWriter {
                     if self.def_level_max > 0 {
                         self.def_level_encoder.push_repeated(1, take);
                     }
-                    self.page_plain_bytes.extend_from_slice(
-                        &values[offset * value_size..(offset + take) * value_size],
-                    );
+                    let slice = &values[offset * value_size..(offset + take) * value_size];
+                    self.page_plain_bytes.extend_from_slice(slice);
+                    self.stats.update_fixed_slice(slice, value_size);
+                    if let Some(bloom) = self.bloom.as_mut()
+                        && !bloom.is_deferred()
+                    {
+                        for raw in slice.chunks_exact(value_size) {
+                            insert_bloom_raw(bloom, self.physical_type, self.logical_type, raw);
+                        }
+                    }
                     self.page_value_count += take as u32;
                     self.page_row_count += take as u32;
                     offset += take;
@@ -715,8 +782,14 @@ impl ColumnWriter {
                     );
                     for i in offset..offset + take {
                         if val_bits.is_set(i) {
-                            self.page_plain_bytes
-                                .extend_from_slice(&values[i * value_size..(i + 1) * value_size]);
+                            let raw = &values[i * value_size..(i + 1) * value_size];
+                            self.page_plain_bytes.extend_from_slice(raw);
+                            self.stats.update_bytes(raw);
+                            if let Some(bloom) = self.bloom.as_mut()
+                                && !bloom.is_deferred()
+                            {
+                                insert_bloom_raw(bloom, self.physical_type, self.logical_type, raw);
+                            }
                         } else {
                             self.page_null_count += 1;
                         }
@@ -947,6 +1020,12 @@ impl ColumnWriter {
                             self.def_level_encoder.push(1);
                         }
                         self.page_dict_ids.push(cached);
+                        if let Some(dict) = self.dict.as_ref() {
+                            self.stats.update_dict_id(cached, dict);
+                            if self.physical_type == PhysicalType::ByteArray {
+                                self.page_byte_array_bytes += dict.entry_byte_len(cached) as u64;
+                            }
+                        }
                         self.page_value_count += 1;
                         self.page_row_count += 1;
                     }
@@ -1049,28 +1128,34 @@ impl ColumnWriter {
         }
         match dict_values {
             ValuesInput::Bitmap(bits) => {
-                self.page_bool_encoder.push_bit(bits.is_set(dict_slot));
+                let val = bits.is_set(dict_slot);
+                self.page_bool_encoder.push_bit(val);
+                self.stats.update_bool(val);
             }
             ValuesInput::Fixed { values, value_size } => {
                 let sz = value_size as usize;
-                self.page_plain_bytes
-                    .extend_from_slice(&values[dict_slot * sz..(dict_slot + 1) * sz]);
+                let raw = &values[dict_slot * sz..(dict_slot + 1) * sz];
+                self.page_plain_bytes.extend_from_slice(raw);
+                self.record_plain_stats_and_bloom(raw);
             }
             ValuesInput::NarrowInt { values, width } => {
                 let raw = width.read_i32(values, dict_slot).to_le_bytes();
                 self.page_plain_bytes.extend_from_slice(&raw);
+                self.record_plain_stats_and_bloom(&raw);
             }
             ValuesInput::Decimal {
                 values,
                 input_width,
             } => match (input_width, self.physical_type) {
                 (DecimalInputWidth::Decimal32, PhysicalType::Int32) => {
-                    self.page_plain_bytes
-                        .extend_from_slice(&values[dict_slot * 4..(dict_slot + 1) * 4]);
+                    let raw = &values[dict_slot * 4..(dict_slot + 1) * 4];
+                    self.page_plain_bytes.extend_from_slice(raw);
+                    self.record_plain_stats_and_bloom(raw);
                 }
                 (DecimalInputWidth::Decimal64, PhysicalType::Int64) => {
-                    self.page_plain_bytes
-                        .extend_from_slice(&values[dict_slot * 8..(dict_slot + 1) * 8]);
+                    let raw = &values[dict_slot * 8..(dict_slot + 1) * 8];
+                    self.page_plain_bytes.extend_from_slice(raw);
+                    self.record_plain_stats_and_bloom(raw);
                 }
                 _ => {
                     let bytes = decimal_slot_to_be(
@@ -1083,25 +1168,33 @@ impl ColumnWriter {
                     )?;
                     if self.physical_type == PhysicalType::ByteArray {
                         encode_plain_byte_array(&mut self.page_plain_bytes, bytes);
+                        self.page_byte_array_bytes += bytes.len() as u64;
                     } else {
                         self.page_plain_bytes.extend_from_slice(bytes);
                     }
+                    self.record_plain_stats_and_bloom(bytes);
                 }
             },
             ValuesInput::ByteArray32 { values, offsets } => {
                 let bytes = byte_array32_slot(values, offsets, dict_slot)?;
                 check_utf8(bytes, dict_slot, self.validate_utf8)?;
                 encode_plain_byte_array(&mut self.page_plain_bytes, bytes);
+                self.page_byte_array_bytes += bytes.len() as u64;
+                self.record_plain_stats_and_bloom(bytes);
             }
             ValuesInput::ByteArray64 { values, offsets } => {
                 let bytes = byte_array64_slot(values, offsets, dict_slot)?;
                 check_utf8(bytes, dict_slot, self.validate_utf8)?;
                 encode_plain_byte_array(&mut self.page_plain_bytes, bytes);
+                self.page_byte_array_bytes += bytes.len() as u64;
+                self.record_plain_stats_and_bloom(bytes);
             }
             ValuesInput::ByteView { views, buffers } => {
                 let bytes = byte_view_slot(views, buffers, dict_slot)?;
                 check_utf8(bytes, dict_slot, self.validate_utf8)?;
                 encode_plain_byte_array(&mut self.page_plain_bytes, bytes);
+                self.page_byte_array_bytes += bytes.len() as u64;
+                self.record_plain_stats_and_bloom(bytes);
             }
             ValuesInput::AllNull | ValuesInput::Dictionary { .. } => {
                 unreachable!("validated")
@@ -1142,6 +1235,9 @@ impl ColumnWriter {
                         self.def_level_encoder.push(1);
                     }
                     self.page_dict_ids.push(id);
+                    if let Some(d) = self.dict.as_ref() {
+                        self.stats.update_dict_id(id, d);
+                    }
                     self.page_value_count += 1;
                     self.page_row_count += 1;
                     if allow_checkpoint1
@@ -1164,6 +1260,7 @@ impl ColumnWriter {
             self.def_level_encoder.push(1);
         }
         self.page_plain_bytes.extend_from_slice(raw);
+        self.record_plain_stats_and_bloom(raw);
         self.page_value_count += 1;
         self.page_row_count += 1;
         Ok(())
@@ -1195,6 +1292,10 @@ impl ColumnWriter {
                         self.def_level_encoder.push(1);
                     }
                     self.page_dict_ids.push(id);
+                    self.page_byte_array_bytes += bytes.len() as u64;
+                    if let Some(d) = self.dict.as_ref() {
+                        self.stats.update_dict_id(id, d);
+                    }
                     self.page_value_count += 1;
                     self.page_row_count += 1;
                     if allow_checkpoint1
@@ -1217,9 +1318,36 @@ impl ColumnWriter {
             self.def_level_encoder.push(1);
         }
         encode_plain_byte_array(&mut self.page_plain_bytes, bytes);
+        self.page_byte_array_bytes += bytes.len() as u64;
+        self.record_plain_stats_and_bloom(bytes);
         self.page_value_count += 1;
         self.page_row_count += 1;
         Ok(())
+    }
+
+    #[inline]
+    fn record_plain_stats_and_bloom(&mut self, raw: &[u8]) {
+        self.stats.update_bytes(raw);
+        if let Some(bloom) = self.bloom.as_mut()
+            && !bloom.is_deferred()
+        {
+            insert_bloom_raw(bloom, self.physical_type, self.logical_type, raw);
+        }
+    }
+
+    /// Transitions a deferred Bloom filter out of dictionary mode and seeds it with every
+    /// entry currently in `self.dict`.
+    fn activate_bloom_from_dict(&mut self) {
+        let (Some(bloom), Some(dict)) = (self.bloom.as_mut(), self.dict.as_ref()) else {
+            return;
+        };
+        if !bloom.is_deferred() {
+            return;
+        }
+        bloom.activate_from_deferred();
+        let phys = self.physical_type;
+        let logical = self.logical_type;
+        dict.for_each_entry(|raw| insert_bloom_raw(bloom, phys, logical, raw));
     }
 
     /// Abandons dictionary encoding before any dictionary data page has been flushed,
@@ -1227,7 +1355,9 @@ impl ColumnWriter {
     /// orphan `DictionaryPage` is ever emitted.
     fn abandon_dictionary_on_page_zero(&mut self) {
         debug_assert_eq!(self.dict_pages_flushed, 0);
+        self.activate_bloom_from_dict();
         if let Some(dict) = &mut self.dict {
+            self.stats.materialize_page_dict_bounds(dict);
             dict.reencode_ids_as_plain(&self.page_dict_ids, &mut self.page_plain_bytes);
             dict.release_memory();
         }
@@ -1252,6 +1382,7 @@ impl ColumnWriter {
         if self.page_value_count > 0 {
             self.flush_open_page(compressors)?;
         }
+        self.activate_bloom_from_dict();
         self.dict_active = false;
         self.dict_remap.clear();
         self.dict_remap_identity = None;
@@ -1325,6 +1456,8 @@ impl ColumnWriter {
             return Err(WriteError::ChunkNotStarted);
         };
         let out_buf = &mut active_buf.data_pages;
+        let page_rel_offset = out_buf.len() as u64;
+        let page_first_row = self.chunk_num_rows;
 
         let page_meta: WrittenPageMeta = match self.options.page_version {
             PageVersion::V1 => write_v1_data_page(
@@ -1366,19 +1499,12 @@ impl ColumnWriter {
         if self.options.page_version == PageVersion::V1 {
             self.chunk_encodings.insert(Encoding::Rle);
         }
-        if use_dict_page {
-            self.dict_pages_flushed += 1;
-            // Checkpoint 2: check marginal uniqueness at page boundary.
-            if self
-                .dict
-                .as_mut()
-                .is_some_and(DictionaryTable::check_page_boundary_abandon)
-            {
-                self.dict_active = false;
-                self.dict_remap.clear();
-                self.dict_remap_identity = None;
-            }
-        }
+        self.record_flushed_page_metadata(
+            page_rel_offset,
+            page_meta.total_compressed_bytes,
+            page_first_row,
+            use_dict_page,
+        );
 
         self.chunk_num_values = self
             .chunk_num_values
@@ -1399,6 +1525,55 @@ impl ColumnWriter {
 
         self.reset_open_page();
         Ok(())
+    }
+
+    fn record_flushed_page_metadata(
+        &mut self,
+        page_rel_offset: u64,
+        total_compressed_bytes: u32,
+        page_first_row: u64,
+        use_dict_page: bool,
+    ) {
+        if self.options.statistics_level == StatisticsLevel::Page && !self.chunk_suppress_page_index
+        {
+            if total_compressed_bytes > 0 && i32::try_from(total_compressed_bytes).is_ok() {
+                self.chunk_page_locations.push(PageLocation::new(
+                    page_rel_offset,
+                    total_compressed_bytes,
+                    page_first_row,
+                ));
+                if self.physical_type == PhysicalType::ByteArray {
+                    self.chunk_byte_array_page_bytes
+                        .push(self.page_byte_array_bytes);
+                }
+            } else {
+                self.chunk_suppress_page_index = true;
+                self.chunk_page_locations.clear();
+                self.chunk_byte_array_page_bytes.clear();
+            }
+        }
+        self.stats.finish_page(
+            u64::from(self.page_null_count),
+            if self.dict_active {
+                self.dict.as_ref()
+            } else {
+                None
+            },
+        );
+        if use_dict_page {
+            self.dict_pages_flushed += 1;
+            // Checkpoint 2: check marginal uniqueness at page boundary.
+            if self
+                .dict
+                .as_mut()
+                .is_some_and(DictionaryTable::check_page_boundary_abandon)
+            {
+                self.activate_bloom_from_dict();
+                self.dict_active = false;
+                self.dict_remap.clear();
+                self.dict_remap_identity = None;
+            }
+        }
     }
 
     fn finish_chunk_inner(
@@ -1444,6 +1619,31 @@ impl ColumnWriter {
                 .ok_or(WriteError::RowGroupTooLarge)?;
         }
 
+        let all_dictionary = self.dict_active && self.dict.is_some();
+        let dict_len = self.dict.as_ref().map_or(0, |d| u64::from(d.len()));
+        let (statistics, column_index_raw, geospatial_statistics) =
+            self.stats.finish_chunk(all_dictionary, dict_len);
+
+        let bloom_filter = self.finish_chunk_bloom();
+
+        let page_locations = if self.chunk_suppress_page_index {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.chunk_page_locations)
+        };
+        let unencoded_byte_array_data_bytes =
+            if !page_locations.is_empty() && self.physical_type == PhysicalType::ByteArray {
+                Some(std::mem::take(&mut self.chunk_byte_array_page_bytes))
+            } else {
+                None
+            };
+        // Never emit `ColumnIndex` without a corresponding `OffsetIndex`.
+        let column_index_data = if page_locations.is_empty() {
+            None
+        } else {
+            column_index_raw
+        };
+
         let Some(buffer) = self.active_buf.take() else {
             return Err(WriteError::ChunkNotStarted);
         };
@@ -1466,8 +1666,57 @@ impl ColumnWriter {
             dictionary_page_size,
             data_pages_size,
             has_dictionary_page,
+            statistics,
+            geospatial_statistics,
+            page_locations,
+            unencoded_byte_array_data_bytes,
+            column_index_data,
+            bloom_filter,
         };
         self.reset_chunk_state();
         Ok(FinishedChunk { meta, buffer })
+    }
+
+    fn finish_chunk_bloom(&mut self) -> Option<Vec<u8>> {
+        let bloom = self.bloom.as_mut()?;
+        if bloom.is_deferred() {
+            let dict = self.dict.as_ref()?;
+            let phys = self.physical_type;
+            let logical = self.logical_type;
+            bloom.finish_deferred(u64::from(dict.len()), |b| {
+                dict.for_each_entry(|raw| insert_bloom_raw(b, phys, logical, raw));
+            })
+        } else {
+            bloom.finish()
+        }
+    }
+}
+
+/// Inserts a raw physical value into `bloom`, preserving raw IEEE-754 bytes for floats
+/// while also inserting `+0.0` whenever `-0.0` is observed.
+#[inline]
+fn insert_bloom_raw(
+    bloom: &mut BloomFilterBuilder,
+    physical_type: PhysicalType,
+    logical_type: Option<LogicalType>,
+    raw: &[u8],
+) {
+    match physical_type {
+        PhysicalType::Float => {
+            if let Ok(arr) = <[u8; 4]>::try_from(raw) {
+                bloom.insert_f32(f32::from_le_bytes(arr));
+            }
+        }
+        PhysicalType::Double => {
+            if let Ok(arr) = <[u8; 8]>::try_from(raw) {
+                bloom.insert_f64(f64::from_le_bytes(arr));
+            }
+        }
+        PhysicalType::FixedLenByteArray if logical_type == Some(LogicalType::Float16) => {
+            if let Ok(arr) = <[u8; 2]>::try_from(raw) {
+                bloom.insert_f16(u16::from_le_bytes(arr));
+            }
+        }
+        _ => bloom.insert_bytes(raw),
     }
 }

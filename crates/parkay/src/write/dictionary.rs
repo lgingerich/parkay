@@ -513,6 +513,55 @@ impl DictionaryTable {
         }
     }
 
+    /// Returns the raw byte payload length of dictionary entry `id`.
+    #[must_use]
+    #[inline]
+    pub(crate) fn entry_byte_len(&self, id: u32) -> usize {
+        match &self.storage {
+            DictStorage::Fixed4 { .. } => 4,
+            DictStorage::Fixed8 { .. } => 8,
+            DictStorage::Bytes { refs, .. } => refs[id as usize].len as usize,
+        }
+    }
+
+    /// Returns the raw physical bytes of dictionary entry `id` (using `scratch` for
+    /// 4-byte or 8-byte fixed storage).
+    #[inline]
+    pub(crate) fn entry_bytes<'a>(&'a self, id: u32, scratch: &'a mut [u8; 8]) -> &'a [u8] {
+        match &self.storage {
+            DictStorage::Fixed4 { values, .. } => {
+                scratch[..4].copy_from_slice(&values[id as usize].to_le_bytes());
+                &scratch[..4]
+            }
+            DictStorage::Fixed8 { values, .. } => {
+                scratch.copy_from_slice(&values[id as usize].to_le_bytes());
+                scratch.as_slice()
+            }
+            DictStorage::Bytes { refs, slabs, .. } => slabs.get(refs[id as usize]),
+        }
+    }
+
+    /// Invokes `f` with the raw physical bytes of every entry currently in the dictionary.
+    pub(crate) fn for_each_entry(&self, mut f: impl FnMut(&[u8])) {
+        match &self.storage {
+            DictStorage::Fixed4 { values, .. } => {
+                for &v in values {
+                    f(&v.to_le_bytes());
+                }
+            }
+            DictStorage::Fixed8 { values, .. } => {
+                for &v in values {
+                    f(&v.to_le_bytes());
+                }
+            }
+            DictStorage::Bytes { refs, slabs, .. } => {
+                for &r in refs {
+                    f(slabs.get(r));
+                }
+            }
+        }
+    }
+
     /// Re-encodes a slice of dictionary IDs directly into `PLAIN` bytes (used when
     /// abandoning dictionary encoding on page 0 so zero orphan dictionaries are emitted).
     pub(crate) fn reencode_ids_as_plain(&self, ids: &[u32], out: &mut Vec<u8>) {

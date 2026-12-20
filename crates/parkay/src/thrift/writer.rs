@@ -56,7 +56,6 @@ impl<'a> CompactWriter<'a> {
 
     /// Writes one element of a `list<bool>` using Thrift Compact Protocol's canonical
     /// `BOOL_TRUE (1)` / `BOOL_FALSE (2)` encoding (never `0`).
-    #[cfg(test)]
     #[inline]
     pub(crate) fn write_bool_element(&mut self, value: bool) {
         self.out.push(if value {
@@ -91,7 +90,6 @@ impl<'a> CompactWriter<'a> {
     }
 
     /// Writes an 8-byte little-endian IEEE 754 `f64` value.
-    #[cfg(test)]
     #[inline]
     pub(crate) fn write_double(&mut self, value: f64) {
         self.out.extend_from_slice(&value.to_le_bytes());
@@ -179,7 +177,6 @@ impl<'buf> StructWriter<'_, 'buf> {
     }
 
     /// Writes a `double` (`f64`) struct field.
-    #[cfg(test)]
     #[inline]
     pub(crate) fn field_double(&mut self, field_id: i16, value: f64) {
         self.write_field_header(field_id, wire_type::DOUBLE);

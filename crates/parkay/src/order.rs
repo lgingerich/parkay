@@ -6,6 +6,7 @@
 
 use std::cmp::Ordering;
 
+use crate::primitives::float16::Float16;
 use crate::types::{ColumnOrder, LogicalType, PhysicalType};
 
 /// Trusted comparison order for a column's encoded min/max statistics bytes.
@@ -213,4 +214,75 @@ pub(crate) fn cmp_signed_be_decimal(a: &[u8], b: &[u8]) -> Option<Ordering> {
         }
     }
     Some(Ordering::Equal)
+}
+
+/// Compares two Parquet-encoded statistics / `ColumnIndex` bound byte slices under `order`.
+///
+/// Returns `None` if either slice has the wrong byte length for `order` or if comparing
+/// unordered `NaN` values under non-total IEEE 754 ordering.
+#[inline]
+pub(crate) fn cmp_encoded_bounds(order: ValueOrder, a: &[u8], b: &[u8]) -> Option<Ordering> {
+    match order {
+        ValueOrder::Boolean => {
+            if a.len() == 1 && b.len() == 1 {
+                Some((a[0] != 0).cmp(&(b[0] != 0)))
+            } else {
+                None
+            }
+        }
+        ValueOrder::SignedInt32 => {
+            let a = i32::from_le_bytes(a.try_into().ok()?);
+            let b = i32::from_le_bytes(b.try_into().ok()?);
+            Some(a.cmp(&b))
+        }
+        ValueOrder::UnsignedInt32 => {
+            let a = u32::from_le_bytes(a.try_into().ok()?);
+            let b = u32::from_le_bytes(b.try_into().ok()?);
+            Some(a.cmp(&b))
+        }
+        ValueOrder::SignedInt64 => {
+            let a = i64::from_le_bytes(a.try_into().ok()?);
+            let b = i64::from_le_bytes(b.try_into().ok()?);
+            Some(a.cmp(&b))
+        }
+        ValueOrder::UnsignedInt64 => {
+            let a = u64::from_le_bytes(a.try_into().ok()?);
+            let b = u64::from_le_bytes(b.try_into().ok()?);
+            Some(a.cmp(&b))
+        }
+        ValueOrder::Float { ieee_total } => {
+            let a = f32::from_le_bytes(a.try_into().ok()?);
+            let b = f32::from_le_bytes(b.try_into().ok()?);
+            if ieee_total {
+                Some(a.total_cmp(&b))
+            } else {
+                a.partial_cmp(&b)
+            }
+        }
+        ValueOrder::Double { ieee_total } => {
+            let a = f64::from_le_bytes(a.try_into().ok()?);
+            let b = f64::from_le_bytes(b.try_into().ok()?);
+            if ieee_total {
+                Some(a.total_cmp(&b))
+            } else {
+                a.partial_cmp(&b)
+            }
+        }
+        ValueOrder::Float16 { ieee_total } => {
+            let a = Float16::from_le_bytes(a.try_into().ok()?);
+            let b = Float16::from_le_bytes(b.try_into().ok()?);
+            if ieee_total {
+                Some(a.total_cmp(b))
+            } else {
+                a.partial_cmp(&b)
+            }
+        }
+        ValueOrder::UnsignedBytes => Some(a.cmp(b)),
+        ValueOrder::SignedDecimalBytes => cmp_signed_be_decimal(a, b),
+        ValueOrder::Int96Timestamp => {
+            let a: &[u8; 12] = a.try_into().ok()?;
+            let b: &[u8; 12] = b.try_into().ok()?;
+            Some(cmp_int96_timestamp(a, b))
+        }
+    }
 }

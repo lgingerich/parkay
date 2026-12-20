@@ -11,8 +11,11 @@ mod bloom;
 mod column_index;
 mod offset_index;
 
+pub(crate) use bloom::BloomFilterBuilder;
 pub use bloom::{BloomFilter, BloomFilterHeader};
 pub use column_index::ColumnIndex;
+pub(crate) use column_index::{ColumnIndexInput, encode_column_index};
+pub(crate) use offset_index::encode_offset_index;
 pub use offset_index::{OffsetIndex, PageLocation};
 
 pub use crate::errors::{IndexError, IndexStructure};

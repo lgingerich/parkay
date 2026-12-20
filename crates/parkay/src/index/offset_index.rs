@@ -7,7 +7,7 @@ use crate::crypto::ColumnDecryptor;
 use crate::errors::{IndexError, IndexStructure};
 use crate::limits::Limits;
 use crate::thrift::{
-    CompactReader, ElementType, FieldType, Seen, decode_struct, read_list_len,
+    CompactReader, CompactWriter, ElementType, FieldType, Seen, decode_struct, read_list_len,
     read_non_negative_i64,
 };
 
@@ -24,6 +24,16 @@ pub struct PageLocation {
 }
 
 impl PageLocation {
+    /// Creates a new [`PageLocation`] for serialization into an `OffsetIndex`.
+    #[must_use]
+    pub(crate) const fn new(offset: u64, compressed_size: u32, first_row_index: u64) -> Self {
+        Self {
+            offset,
+            compressed_size,
+            first_row_index,
+        }
+    }
+
     /// Byte offset of the page header in the file.
     #[must_use]
     pub const fn offset(&self) -> u64 {
@@ -337,6 +347,45 @@ fn decode_page_location(reader: &mut CompactReader<'_>) -> Result<PageLocation, 
     })
 }
 
+/// Encodes an `OffsetIndex` Thrift struct into `out`.
+///
+/// Each [`PageLocation`] must satisfy `offset <= i64::MAX`, `1 <= compressed_size <= i32::MAX`,
+/// and `first_row_index <= i64::MAX`. If `unencoded_byte_array_data_bytes` is `Some`, its
+/// length must equal `locations.len()`.
+pub(crate) fn encode_offset_index(
+    locations: &[PageLocation],
+    unencoded_byte_array_data_bytes: Option<&[u64]>,
+    out: &mut Vec<u8>,
+) {
+    if let Some(sizes) = unencoded_byte_array_data_bytes {
+        debug_assert_eq!(sizes.len(), locations.len());
+    }
+    CompactWriter::new(out).write_struct(|s| {
+        s.field_list(1, ElementType::Struct, locations.len(), |w| {
+            for loc in locations {
+                debug_assert!(i64::try_from(loc.offset).is_ok());
+                debug_assert!(
+                    loc.compressed_size > 0 && i32::try_from(loc.compressed_size).is_ok()
+                );
+                debug_assert!(i64::try_from(loc.first_row_index).is_ok());
+                w.write_struct(|p| {
+                    p.field_i64(1, loc.offset.cast_signed());
+                    p.field_i32(2, loc.compressed_size.cast_signed());
+                    p.field_i64(3, loc.first_row_index.cast_signed());
+                });
+            }
+        });
+        if let Some(sizes) = unencoded_byte_array_data_bytes {
+            s.field_list(2, ElementType::I64, sizes.len(), |w| {
+                for &sz in sizes {
+                    debug_assert!(i64::try_from(sz).is_ok());
+                    w.write_i64(sz.cast_signed());
+                }
+            });
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -399,6 +448,32 @@ mod tests {
             ));
             assert_eq!(index.page_count(), 0);
         }
+    }
+
+    #[test]
+    fn encode_offset_index_roundtrips() {
+        let locs = [
+            PageLocation::new(4, 120, 0),
+            PageLocation::new(124, 240, 100),
+            PageLocation::new(364, 80, 250),
+        ];
+        let sizes = [512_u64, 1024, 256];
+        let mut buf = Vec::new();
+        super::encode_offset_index(&locs, Some(&sizes), &mut buf);
+
+        let mut decoded = OffsetIndex::new();
+        assert_eq!(decoded.decode(&buf, 300, &Limits::default()), Ok(()));
+        assert_eq!(decoded.locations(), &locs);
+        assert_eq!(
+            decoded.unencoded_byte_array_data_bytes(),
+            Some(sizes.as_slice())
+        );
+
+        buf.clear();
+        super::encode_offset_index(&locs, None, &mut buf);
+        assert_eq!(decoded.decode(&buf, 300, &Limits::default()), Ok(()));
+        assert_eq!(decoded.locations(), &locs);
+        assert_eq!(decoded.unencoded_byte_array_data_bytes(), None);
     }
 
     #[test]
