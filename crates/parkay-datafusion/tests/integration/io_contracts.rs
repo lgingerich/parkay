@@ -625,3 +625,125 @@ async fn io_nested_struct_subfield_pruning_skips_unused_leaves() -> DFResult<()>
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn io_file_pruner_skips_file_with_zero_io() -> DFResult<()> {
+    use datafusion::common::stats::Precision;
+    use datafusion::common::{ColumnStatistics, ScalarValue, Statistics};
+    use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
+    use datafusion::datasource::listing::PartitionedFile;
+    use datafusion::datasource::physical_plan::FileScanConfigBuilder;
+    use datafusion::datasource::source::DataSourceExec;
+    use datafusion::datasource::table_schema::TableSchema;
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_expr::PhysicalExpr;
+    use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
+    use datafusion::physical_plan::collect;
+    use parkay_datafusion::ParkaySource;
+
+    let dir = TempDir::new()?;
+    let file_name = "pruned_file.parquet";
+    let path = dir.path().join(file_name);
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("val", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+            Arc::new(StringArray::from(vec!["a", "b", "c", "d"])),
+        ],
+    )?;
+    let file_size = write_parquet(&path, &batch, WriterProperties::builder().build())?;
+
+    let local = Arc::new(LocalFileSystem::new_with_prefix(dir.path())?);
+    let spy = Arc::new(SpyObjectStore::new(local));
+    let ctx = SessionContext::new();
+    let store_url = ObjectStoreUrl::parse("spy://bucket")?;
+    let spy_cloned = Arc::clone(&spy);
+    let store_arc: Arc<dyn ObjectStore> = spy_cloned;
+    ctx.register_object_store(store_url.as_ref(), store_arc);
+
+    let file_stats = Statistics {
+        num_rows: Precision::Exact(4),
+        total_byte_size: Precision::Inexact(usize::try_from(file_size).unwrap_or(0)),
+        column_statistics: vec![
+            ColumnStatistics {
+                null_count: Precision::Exact(0),
+                min_value: Precision::Exact(ScalarValue::Int64(Some(1))),
+                max_value: Precision::Exact(ScalarValue::Int64(Some(4))),
+                ..ColumnStatistics::new_unknown()
+            },
+            ColumnStatistics::new_unknown(),
+        ],
+    };
+    let pf = PartitionedFile::new(file_name, file_size).with_statistics(Arc::new(file_stats));
+    let pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::new(Column::new("id", 0)),
+        Operator::Eq,
+        Arc::new(Literal::new(ScalarValue::Int64(Some(999)))),
+    ));
+    let source = ParkaySource::new(TableSchema::from(schema)).with_predicate(pred);
+    let config =
+        FileScanConfigBuilder::new(ObjectStoreUrl::parse("spy://bucket")?, Arc::new(source))
+            .with_file(pf)
+            .with_file_compression_type(FileCompressionType::UNCOMPRESSED)
+            .build();
+
+    let batches = collect(DataSourceExec::from_data_source(config), ctx.task_ctx()).await?;
+    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(total_rows, 0);
+    // FilePruner must prune the file before opening the footer: zero I/O requests.
+    assert_eq!(spy.snapshot().total_read_calls(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn io_general_pruning_predicate_prunes_arithmetic_row_groups() -> DFResult<()> {
+    let dir = TempDir::new()?;
+    let file_name = "arith_prune.parquet";
+    let path = dir.path().join(file_name);
+
+    let rows = 8_000_usize;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+    let id = Int64Array::from_iter_values((0..rows).map(|i| i64::try_from(i).unwrap_or(0)));
+    let payload = StringArray::from_iter_values((0..rows).map(|r| {
+        format!("arith-row-{r:06}-padding-0123456789abcdef-0123456789abcdef-0123456789abcdef")
+    }));
+    let batch = RecordBatch::try_new(schema, vec![Arc::new(id), Arc::new(payload)])?;
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(1_000))
+        .set_dictionary_enabled(false)
+        .set_compression(Compression::UNCOMPRESSED)
+        .set_statistics_enabled(EnabledStatistics::Chunk)
+        .build();
+    let file_size = write_parquet(&path, &batch, props)?;
+
+    let (ctx, spy) = register_spy_table(dir.path(), file_name, ParkayOptions::new()).await?;
+    spy.reset();
+
+    // `id + 1000 > 8500` cannot translate to a simple `ColumnFilter`; DataFusion's general
+    // `PruningPredicate` + `ParkayRowGroupPruningStats` must prune 7 of the 8 row groups.
+    let batches = ctx
+        .sql("SELECT payload FROM t WHERE id + 1000 > 8500")
+        .await?
+        .collect()
+        .await?;
+    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(total_rows, 499);
+
+    let stats = spy.snapshot();
+    assert!(
+        stats.total_bytes_fetched < file_size / 3,
+        "arithmetic PruningPredicate fetched {} bytes out of {} (expected < {})",
+        stats.total_bytes_fetched,
+        file_size,
+        file_size / 3
+    );
+    Ok(())
+}

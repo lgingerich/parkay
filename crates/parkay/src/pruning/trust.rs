@@ -26,8 +26,10 @@ pub(super) enum ValueOrder {
 /// for value ordering and exact min/max summaries under Parquet's fail-closed trust rules.
 ///
 /// Rejects deprecated bounds from buggy `parquet-mr < 1.8.0` writers, unsigned/float/string
-/// deprecated bounds, unrecognized or missing modern `ColumnOrder`s, and `TYPE_DEFINED_ORDER`
-/// floating-point bounds unless `nan_count == Some(0)`.
+/// deprecated bounds, unrecognized or missing modern `ColumnOrder`s, and floating-point
+/// bounds (under both `TYPE_DEFINED_ORDER` and `IEEE_754_TOTAL_ORDER`, since writers
+/// including `parquet-rs` exclude NaNs from `min_value`/`max_value` per PARQUET-2249
+/// whenever non-NaN values exist) unless `nan_count == Some(0)`.
 #[must_use]
 pub fn can_trust_statistics_bounds(
     physical_type: PhysicalType,
@@ -51,9 +53,9 @@ pub fn can_trust_statistics_bounds(
     };
 
     match order {
-        ValueOrder::Float { ieee_total: false }
-        | ValueOrder::Double { ieee_total: false }
-        | ValueOrder::Float16 { ieee_total: false } => nan_count == Some(0),
+        ValueOrder::Float { .. } | ValueOrder::Double { .. } | ValueOrder::Float16 { .. } => {
+            nan_count == Some(0)
+        }
         _ => true,
     }
 }
@@ -428,6 +430,50 @@ mod tests {
                     "Variant on {phys:?} must not resolve to a trusted order"
                 );
                 assert_eq!(resolve_deprecated_order(phys, variant), None);
+            }
+        }
+    }
+
+    #[test]
+    fn float_bounds_require_zero_nan_count_under_both_column_orders() {
+        let cases = [
+            (PhysicalType::Float, None, None),
+            (PhysicalType::Double, None, None),
+            (
+                PhysicalType::FixedLenByteArray,
+                Some(LogicalType::Float16),
+                Some(2),
+            ),
+        ];
+        for (phys, logical, type_length) in cases {
+            for order in [ColumnOrder::TypeDefined, ColumnOrder::Ieee754Total] {
+                assert!(can_trust_statistics_bounds(
+                    phys,
+                    logical,
+                    type_length,
+                    Some(order),
+                    None,
+                    false,
+                    Some(0),
+                ));
+                assert!(!can_trust_statistics_bounds(
+                    phys,
+                    logical,
+                    type_length,
+                    Some(order),
+                    None,
+                    false,
+                    Some(1),
+                ));
+                assert!(!can_trust_statistics_bounds(
+                    phys,
+                    logical,
+                    type_length,
+                    Some(order),
+                    None,
+                    false,
+                    None,
+                ));
             }
         }
     }

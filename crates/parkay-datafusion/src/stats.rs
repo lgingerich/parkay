@@ -523,7 +523,7 @@ fn wrap_dictionary_scalar(mut scalar: ScalarValue, arrow_type: &DataType) -> Sca
     scalar
 }
 
-fn decode_bound_scalar(
+pub(crate) fn decode_bound_scalar(
     bytes: &[u8],
     phys: PhysicalType,
     logical: Option<LogicalType>,

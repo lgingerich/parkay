@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use arrow_array::{BooleanArray, RecordBatch};
 use arrow_schema::{DataType, FieldRef, Schema};
+use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion, TreeNodeVisitor};
 use datafusion_common::{DataFusionError, Result as DFResult, ScalarValue};
 use datafusion_expr::Operator;
 use datafusion_physical_expr::expressions::{
@@ -24,6 +25,7 @@ use parkay_arrow::{
     FloatOrder, RowFilter,
 };
 
+use crate::projection::extract_get_field_chain;
 use crate::stats::unwrap_dictionary_type;
 
 fn is_pushdown_column_type(data_type: &DataType) -> bool {
@@ -31,27 +33,153 @@ fn is_pushdown_column_type(data_type: &DataType) -> bool {
     !leaf.is_nested() && !matches!(leaf, DataType::Null)
 }
 
+fn resolve_struct_path_type<'a>(mut dt: &'a DataType, path: &[String]) -> Option<&'a DataType> {
+    for segment in path {
+        let DataType::Struct(fields) = dt else {
+            return None;
+        };
+        dt = fields.iter().find(|f| f.name() == segment)?.data_type();
+    }
+    Some(dt)
+}
+
+struct PushdownFilterVisitor<'a> {
+    file_schema: &'a Schema,
+    has_column_ref: bool,
+    supported: bool,
+}
+
+impl TreeNodeVisitor<'_> for PushdownFilterVisitor<'_> {
+    type Node = Arc<dyn PhysicalExpr>;
+
+    fn f_down(&mut self, node: &Self::Node) -> DFResult<TreeNodeRecursion> {
+        if let Some((col_name, path)) = extract_get_field_chain(node) {
+            let Ok(idx) = self.file_schema.index_of(col_name) else {
+                self.supported = false;
+                return Ok(TreeNodeRecursion::Stop);
+            };
+            let field_dt = self.file_schema.field(idx).data_type();
+            if matches!(field_dt, DataType::Struct(_))
+                && let Some(leaf_dt) = resolve_struct_path_type(field_dt, &path)
+                && is_pushdown_column_type(leaf_dt)
+            {
+                self.has_column_ref = true;
+                return Ok(TreeNodeRecursion::Jump);
+            }
+            self.supported = false;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+
+        if let Some(col) = node.downcast_ref::<Column>() {
+            let idx = col.index();
+            if idx < self.file_schema.fields().len()
+                && is_pushdown_column_type(self.file_schema.field(idx).data_type())
+            {
+                self.has_column_ref = true;
+                return Ok(TreeNodeRecursion::Jump);
+            }
+            self.supported = false;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+
+        Ok(TreeNodeRecursion::Continue)
+    }
+}
+
 /// Returns `true` if `expr` can be pushed down into Parkay's scan filter pipeline.
 ///
 /// Every top-level `AND` conjunct must reference at least one non-nested, non-`Null` file
-/// column (no 0-column constants/volatile expressions, partition columns, or virtual
-/// columns).
+/// column or struct `get_field` leaf path (no 0-column constants/volatile expressions,
+/// partition columns, or virtual columns).
 pub(crate) fn can_pushdown_filter(expr: &Arc<dyn PhysicalExpr>, file_schema: &Schema) -> bool {
     let conjuncts = split_conjunction(expr);
     if conjuncts.is_empty() {
         return false;
     }
-    let file_field_count = file_schema.fields().len();
     conjuncts.into_iter().all(|conjunct| {
-        let cols = collect_columns(conjunct);
-        if cols.is_empty() {
-            return false;
-        }
-        cols.iter().all(|col| {
-            let idx = col.index();
-            idx < file_field_count && is_pushdown_column_type(file_schema.field(idx).data_type())
-        })
+        let mut visitor = PushdownFilterVisitor {
+            file_schema,
+            has_column_ref: false,
+            supported: true,
+        };
+        conjunct.visit(&mut visitor).is_ok() && visitor.supported && visitor.has_column_ref
     })
+}
+
+/// Coalesces `GtEq(low)` + `LtEq(high)` [`ColumnFilter`] pairs targeting the same Parquet
+/// leaf column and [`FloatOrder`] into a single [`FilterPredicate::Between`] predicate so
+/// range queries evaluate in a single pass through statistics, page indexes, and SIMD kernels.
+pub(crate) fn coalesce_between_filters(filters: &mut Vec<ColumnFilter>) {
+    if filters.len() < 2 {
+        return;
+    }
+    let mut consumed = vec![false; filters.len()];
+    let mut coalesced: Vec<ColumnFilter> = Vec::with_capacity(filters.len());
+
+    for i in 0..filters.len() {
+        if consumed[i] {
+            continue;
+        }
+        if let Some(leaf_i) = filters[i].leaf_index()
+            && let FilterPredicate::GtEq(ref low) = *filters[i].predicate()
+        {
+            let order_i = filters[i].float_order();
+            let pair = ((i + 1)..filters.len()).find(|&j| {
+                !consumed[j]
+                    && filters[j].leaf_index() == Some(leaf_i)
+                    && filters[j].float_order() == order_i
+                    && matches!(filters[j].predicate(), FilterPredicate::LtEq(_))
+            });
+            if let Some(j) = pair
+                && let FilterPredicate::LtEq(ref high) = *filters[j].predicate()
+            {
+                consumed[i] = true;
+                consumed[j] = true;
+                coalesced.push(
+                    ColumnFilter::by_leaf(
+                        leaf_i,
+                        FilterPredicate::Between {
+                            low: low.clone(),
+                            high: high.clone(),
+                        },
+                    )
+                    .with_float_order(order_i),
+                );
+                continue;
+            }
+        }
+        if let Some(leaf_i) = filters[i].leaf_index()
+            && let FilterPredicate::LtEq(ref high) = *filters[i].predicate()
+        {
+            let order_i = filters[i].float_order();
+            let pair = ((i + 1)..filters.len()).find(|&j| {
+                !consumed[j]
+                    && filters[j].leaf_index() == Some(leaf_i)
+                    && filters[j].float_order() == order_i
+                    && matches!(filters[j].predicate(), FilterPredicate::GtEq(_))
+            });
+            if let Some(j) = pair
+                && let FilterPredicate::GtEq(ref low) = *filters[j].predicate()
+            {
+                consumed[i] = true;
+                consumed[j] = true;
+                coalesced.push(
+                    ColumnFilter::by_leaf(
+                        leaf_i,
+                        FilterPredicate::Between {
+                            low: low.clone(),
+                            high: high.clone(),
+                        },
+                    )
+                    .with_float_order(order_i),
+                );
+                continue;
+            }
+        }
+        coalesced.push(filters[i].clone());
+    }
+
+    *filters = coalesced;
 }
 
 /// Returns `true` when a Parquet leaf uses IEEE 754 floating-point semantics.
@@ -1142,6 +1270,7 @@ impl DynamicRowFilter for DataFusionDynamicRowFilter {
         if cols.is_empty() {
             Ok(None)
         } else {
+            coalesce_between_filters(&mut cols);
             Ok(Some(RowFilter::new(cols)))
         }
     }
@@ -2236,5 +2365,51 @@ mod tests {
             assert_eq!(out.len(), 1);
             assert_eq!(out[0].predicate(), &FilterPredicate::Eq(expected));
         }
+    }
+
+    #[test]
+    fn coalesce_between_filters_merges_matching_bounds_only() {
+        let mut filters = vec![
+            ColumnFilter::by_leaf(0, FilterPredicate::GtEq(FilterValue::Int64(10))),
+            ColumnFilter::by_leaf(1, FilterPredicate::LtEq(FilterValue::Int64(50))),
+            ColumnFilter::by_leaf(0, FilterPredicate::LtEq(FilterValue::Int64(20))),
+            ColumnFilter::by_leaf(2, FilterPredicate::LtEq(FilterValue::Double(5.0)))
+                .with_float_order(FloatOrder::Total),
+            ColumnFilter::by_leaf(2, FilterPredicate::GtEq(FilterValue::Double(1.0)))
+                .with_float_order(FloatOrder::Total),
+            ColumnFilter::by_leaf(3, FilterPredicate::GtEq(FilterValue::Double(1.0)))
+                .with_float_order(FloatOrder::Sql),
+            ColumnFilter::by_leaf(3, FilterPredicate::LtEq(FilterValue::Double(5.0)))
+                .with_float_order(FloatOrder::Total),
+        ];
+
+        coalesce_between_filters(&mut filters);
+
+        assert_eq!(filters.len(), 5);
+        assert_eq!(filters[0].leaf_index(), Some(0));
+        assert_eq!(
+            filters[0].predicate(),
+            &FilterPredicate::Between {
+                low: FilterValue::Int64(10),
+                high: FilterValue::Int64(20),
+            }
+        );
+        assert_eq!(filters[1].leaf_index(), Some(1));
+        assert_eq!(
+            filters[1].predicate(),
+            &FilterPredicate::LtEq(FilterValue::Int64(50))
+        );
+        assert_eq!(filters[2].leaf_index(), Some(2));
+        assert_eq!(filters[2].float_order(), FloatOrder::Total);
+        assert_eq!(
+            filters[2].predicate(),
+            &FilterPredicate::Between {
+                low: FilterValue::Double(1.0),
+                high: FilterValue::Double(5.0),
+            }
+        );
+        // Mismatched float orders on leaf 3 must not be coalesced.
+        assert_eq!(filters[3].leaf_index(), Some(3));
+        assert_eq!(filters[4].leaf_index(), Some(3));
     }
 }

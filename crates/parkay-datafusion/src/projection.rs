@@ -228,7 +228,7 @@ impl TreeNodeVisitor<'_> for ColumnAccessVisitor<'_> {
 
 /// Extracts `(root_column_name, ["field1", "field2", ...])` from a (possibly nested)
 /// `get_field(Column, Literal(str))` chain.
-fn extract_get_field_chain(expr: &Arc<dyn PhysicalExpr>) -> Option<(&str, Vec<String>)> {
+pub(crate) fn extract_get_field_chain(expr: &Arc<dyn PhysicalExpr>) -> Option<(&str, Vec<String>)> {
     let mut path_rev = Vec::new();
     let mut current: &Arc<dyn PhysicalExpr> = expr;
     let mut steps: u16 = 0;

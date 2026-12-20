@@ -54,6 +54,7 @@ mod format;
 mod morsel;
 mod options;
 mod projection;
+mod pruning;
 mod reader;
 mod source;
 mod stats;

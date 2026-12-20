@@ -2758,4 +2758,59 @@ mod tests {
 
         Ok(())
     }
+
+    #[tokio::test]
+    async fn between_and_nested_struct_filter_pushdown_eliminate_filter_exec() -> DFResult<()> {
+        use arrow_array::StructArray;
+        use arrow_schema::Fields;
+
+        let dir = TempDir::new()?;
+        let path = dir.path().join("struct_filter.parquet");
+        let s_fields = Fields::from(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("label", DataType::Utf8, false),
+        ]);
+        let s_arr = StructArray::try_new(
+            s_fields.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![10, 20, 30, 40])),
+                Arc::new(StringArray::from(vec!["a", "b", "c", "d"])),
+            ],
+            None,
+        )?;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("s", DataType::Struct(s_fields), false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+                Arc::new(s_arr),
+            ],
+        )?;
+        write_parquet_file(&path, &[batch], 2)?;
+
+        let ctx = SessionContext::new();
+        let table = ParkayTable::try_from_path(&ctx.state(), &path).await?;
+        ctx.register_table("sf", Arc::new(table))?;
+
+        let explain = explain_text(
+            &ctx,
+            "EXPLAIN SELECT id FROM sf WHERE id BETWEEN 2 AND 3 AND s['k'] >= 20",
+        )
+        .await?;
+        assert!(
+            !explain.contains("FilterExec"),
+            "expected BETWEEN + nested struct filter to eliminate FilterExec, got:\n{explain}"
+        );
+
+        let rows = ctx
+            .sql("SELECT id FROM sf WHERE id BETWEEN 2 AND 3 AND s['k'] >= 20 ORDER BY id")
+            .await?
+            .collect()
+            .await?;
+        assert_eq!(collect_i64_col(&rows, 0)?, vec![2, 3]);
+        Ok(())
+    }
 }

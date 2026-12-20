@@ -592,6 +592,15 @@ impl ColumnFilter {
     pub const fn predicate(&self) -> &FilterPredicate {
         &self.predicate
     }
+
+    /// The zero-based Parquet leaf column index when constructed via [`Self::by_leaf`].
+    #[must_use]
+    pub const fn leaf_index(&self) -> Option<u32> {
+        match self.target {
+            ColumnTarget::Leaf(idx) => Some(idx),
+            ColumnTarget::Name(_) => None,
+        }
+    }
 }
 
 /// Conjunction (`AND`) of [`ColumnFilter`] predicates applied during Parquet reading.
