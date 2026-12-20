@@ -296,10 +296,96 @@ fn find_byte(bytes: &[u8], byte: u8) -> Option<usize> {
     None
 }
 
+/// Packs 16 two-byte pair comparisons (`a[i] == b1 && b[i] == b2`) into an LSB-first
+/// `u16` mask. Fixed 16-byte chunks lower directly to 128-bit vector compares (`cmeq` +
+/// `and` on aarch64 NEON; `pcmpeqb` + `pand` + `pmovmskb` on `x86_64`).
+#[inline(always)]
+fn pair_match_mask_16(a: &[u8; 16], b: &[u8; 16], b1: u8, b2: u8) -> u16 {
+    let mut mask = 0_u16;
+    for bit in 0..16 {
+        mask |= u16::from(a[bit] == b1 && b[bit] == b2) << bit;
+    }
+    mask
+}
+
+/// Chooses a second probe offset `pos2` (`1..needle.len()`) for two-byte SIMD filtering,
+/// preferring a byte distinct from `needle[0]` (e.g. avoiding repeated `"` delimiters in
+/// JSON needles like `"\"collection\":\"app.bsky.feed.post\""`).
+#[inline]
+fn choose_second_probe_pos(needle: &[u8]) -> usize {
+    let first = needle[0];
+    let last = needle.len() - 1;
+    if needle[last] != first {
+        return last;
+    }
+    let mid = needle.len() / 2;
+    if needle[mid] != first {
+        return mid;
+    }
+    for (idx, &b) in needle.iter().enumerate().skip(1) {
+        if b != first {
+            return idx;
+        }
+    }
+    last
+}
+
+/// Returns the starting byte index of the first occurrence of `needle` in `haystack`
+/// (case-sensitive), using 16-byte vectorized two-byte pair filtering when `haystack` is
+/// large enough.
+#[inline]
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let Some((&first, rest)) = needle.split_first() else {
+        return Some(0);
+    };
+    if needle.len() > haystack.len() {
+        return None;
+    }
+    if rest.is_empty() {
+        return find_byte(haystack, first);
+    }
+
+    let limit = haystack.len() - needle.len();
+    let pos2 = choose_second_probe_pos(needle);
+    let b2 = needle[pos2];
+    let search_len = limit + 1;
+
+    let mut base = 0_usize;
+    if search_len >= 16 {
+        let a_chunks = haystack[..search_len].as_chunks::<16>().0;
+        let b_chunks = haystack[pos2..pos2 + search_len].as_chunks::<16>().0;
+        for (a, b) in a_chunks.iter().zip(b_chunks.iter()) {
+            let mut mask = pair_match_mask_16(a, b, first, b2);
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                let start = base + bit;
+                if &haystack[start + 1..start + needle.len()] == rest {
+                    return Some(start);
+                }
+                mask &= mask - 1;
+            }
+            base += 16;
+        }
+    }
+
+    for start in base..=limit {
+        if haystack[start] == first
+            && haystack[start + pos2] == b2
+            && &haystack[start + 1..start + needle.len()] == rest
+        {
+            return Some(start);
+        }
+    }
+    None
+}
+
 /// Returns `true` if `haystack` contains `needle` (optionally ASCII case-insensitive).
 #[inline]
 #[must_use]
 pub fn bytes_contains(haystack: &[u8], needle: &[u8], ignore_ascii_case: bool) -> bool {
+    if !ignore_ascii_case {
+        return find_subslice(haystack, needle).is_some();
+    }
     let Some((&first, rest)) = needle.split_first() else {
         return true;
     };
@@ -307,26 +393,14 @@ pub fn bytes_contains(haystack: &[u8], needle: &[u8], ignore_ascii_case: bool) -
         return false;
     }
     let limit = haystack.len() - needle.len();
-    if ignore_ascii_case {
-        let mut i = 0;
-        while i <= limit {
-            if haystack[i].eq_ignore_ascii_case(&first)
-                && haystack[i + 1..i + needle.len()].eq_ignore_ascii_case(rest)
-            {
-                return true;
-            }
-            i += 1;
-        }
-        return false;
-    }
-    let search = &haystack[..=limit];
-    let mut pos = 0_usize;
-    while let Some(offset) = find_byte(&search[pos..], first) {
-        let start = pos + offset;
-        if rest.is_empty() || &haystack[start + 1..start + needle.len()] == rest {
+    let mut i = 0;
+    while i <= limit {
+        if haystack[i].eq_ignore_ascii_case(&first)
+            && haystack[i + 1..i + needle.len()].eq_ignore_ascii_case(rest)
+        {
             return true;
         }
-        pos = start + 1;
+        i += 1;
     }
     false
 }
@@ -351,10 +425,57 @@ fn utf8_char_len(bytes: &[u8]) -> usize {
     }
 }
 
+/// Fast path for case-sensitive `LIKE` patterns containing only literals and `%`
+/// wildcards (no `_` or `\` escapes): matches anchored prefix/suffix directly and
+/// scans inner literal segments with [`find_subslice`].
+fn bytes_like_percent_only(haystack: &[u8], pattern: &[u8]) -> bool {
+    let Some(first_pct) = find_byte(pattern, b'%') else {
+        return haystack == pattern;
+    };
+    let prefix = &pattern[..first_pct];
+    if !haystack.starts_with(prefix) {
+        return false;
+    }
+    let mut hay = &haystack[prefix.len()..];
+    let mut pat = &pattern[first_pct + 1..];
+
+    // Anchor trailing literal suffix before scanning middle segments.
+    let mut last_pct = pat.len();
+    while last_pct > 0 && pat[last_pct - 1] != b'%' {
+        last_pct -= 1;
+    }
+    if last_pct < pat.len() {
+        let suffix = &pat[last_pct..];
+        if !hay.ends_with(suffix) {
+            return false;
+        }
+        hay = &hay[..hay.len() - suffix.len()];
+        pat = &pat[..last_pct];
+    }
+
+    for seg in pat.split(|&b| b == b'%') {
+        if seg.is_empty() {
+            continue;
+        }
+        let Some(pos) = find_subslice(hay, seg) else {
+            return false;
+        };
+        hay = &hay[pos + seg.len()..];
+    }
+    true
+}
+
 /// Zero-allocation SQL `LIKE` / `ILIKE` matcher (`%` matches 0+ UTF-8 characters / bytes,
 /// `_` matches 1 UTF-8 character or 1 invalid byte, `\` escapes the next byte).
 #[must_use]
 pub fn bytes_like_match(haystack: &[u8], pattern: &[u8], ignore_ascii_case: bool) -> bool {
+    if !ignore_ascii_case
+        && find_byte(pattern, b'_').is_none()
+        && find_byte(pattern, b'\\').is_none()
+    {
+        return bytes_like_percent_only(haystack, pattern);
+    }
+
     let mut h = 0_usize;
     let mut p = 0_usize;
     let mut star_p: Option<usize> = None;

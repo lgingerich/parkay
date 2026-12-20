@@ -2124,4 +2124,275 @@ mod tests {
 
         Ok(())
     }
+
+    fn write_stats_fixture(
+        path: &Path,
+        long_a: &str,
+        long_z: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use arrow_array::Int32Array;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("opt_val", DataType::Int32, true),
+            Field::new("long_str", DataType::Utf8, true),
+        ]));
+        let batch1 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![10, 20, 30])),
+                Arc::new(Int32Array::from(vec![Some(100), None, Some(300)])),
+                Arc::new(StringArray::from(vec![Some(long_a), None, Some("mid")])),
+            ],
+        )?;
+        let batch2 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![5, 40, 25])),
+                Arc::new(Int32Array::from(vec![None, None, None])),
+                Arc::new(StringArray::from(vec![
+                    Some("beta"),
+                    Some(long_z),
+                    Some("gamma"),
+                ])),
+            ],
+        )?;
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(3))
+            .build();
+        let mut writer = ArrowWriter::try_new(File::create(path)?, schema, Some(props))?;
+        writer.write(&batch1)?;
+        writer.write(&batch2)?;
+        writer.close()?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn column_statistics_enable_aggregate_statistics_and_handle_truncation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use arrow_array::Int32Array;
+        let dir = TempDir::new()?;
+        let path = dir.path().join("stats.parquet");
+        let long_a = format!("aaa_{}_end_1", "x".repeat(80));
+        let long_z = format!("zzz_{}_end_2", "y".repeat(80));
+        write_stats_fixture(&path, &long_a, &long_z)?;
+
+        let ctx = SessionContext::new();
+        ctx.register_table(
+            "stats_tbl",
+            Arc::new(ParkayTable::try_from_path(&ctx.state(), &path).await?),
+        )?;
+
+        let agg_sql = "SELECT MIN(id), MAX(id), MIN(opt_val), MAX(opt_val), COUNT(opt_val), COUNT(*) FROM stats_tbl";
+        let plan_batches = ctx
+            .sql(&format!("EXPLAIN {agg_sql}"))
+            .await?
+            .collect()
+            .await?;
+        let has_scan = plan_batches.iter().any(|b| {
+            let col = b.column(1).as_any().downcast_ref::<StringArray>().unwrap();
+            (0..col.len()).any(|i| col.value(i).contains("DataSourceExec"))
+        });
+        assert!(
+            !has_scan,
+            "expected AggregateStatistics to eliminate DataSourceExec"
+        );
+
+        let rows = ctx.sql(agg_sql).await?.collect().await?;
+        let b = &rows[0];
+        let i64_at = |c: usize| {
+            b.column(c)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0)
+        };
+        let i32_at = |c: usize| {
+            b.column(c)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .value(0)
+        };
+        assert_eq!(
+            (
+                i64_at(0),
+                i64_at(1),
+                i32_at(2),
+                i32_at(3),
+                i64_at(4),
+                i64_at(5)
+            ),
+            (5, 40, 100, 300, 2, 6)
+        );
+
+        // Truncated string bounds must NOT be treated as Exact, so MIN/MAX return full strings.
+        let str_rows = ctx
+            .sql("SELECT MIN(long_str), MAX(long_str) FROM stats_tbl")
+            .await?
+            .collect()
+            .await?;
+        let sb = &str_rows[0];
+        let str_at = |c: usize| {
+            sb.column(c)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .value(0)
+        };
+        assert_eq!((str_at(0), str_at(1)), (long_a.as_str(), long_z.as_str()));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn limit_pushdown_sort_pushdown_and_large_in_list()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("ordered.parquet");
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("ts", DataType::Int64, false),
+            Field::new("body", DataType::Utf8, false),
+            Field::new("payload", DataType::Int64, false),
+        ]));
+
+        // 8 row groups of 1,000 rows each, ascending in `ts`.
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(1_000))
+            .build();
+        let file = File::create(&path)?;
+        let mut writer = ArrowWriter::try_new(file, Arc::clone(&schema), Some(props))?;
+        for rg in 0..8_i64 {
+            let base = rg * 1_000;
+            let ts: Vec<i64> = (base..base + 1_000).collect();
+            let body: Vec<String> = (base..base + 1_000)
+                .map(|i| {
+                    if i % 5 == 0 {
+                        format!("row-{i}-https://example.com/google/hit")
+                    } else {
+                        format!("row-{i}-plain-text")
+                    }
+                })
+                .collect();
+            let payload: Vec<i64> = ts.iter().map(|&v| v * 10).collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(ts)),
+                    Arc::new(StringArray::from(body)),
+                    Arc::new(Int64Array::from(payload)),
+                ],
+            )?;
+            writer.write(&batch)?;
+        }
+        writer.close()?;
+
+        let ctx = SessionContext::new();
+        let table = ParkayTable::try_from_path(&ctx.state(), &path).await?;
+        ctx.register_table("ordered", Arc::new(table))?;
+
+        // 1. Selective LIKE + LIMIT returns exact count.
+        let limited = ctx
+            .sql("SELECT ts, body, payload FROM ordered WHERE body LIKE '%google%' LIMIT 25")
+            .await?
+            .collect()
+            .await?;
+        let limited_rows: usize = limited.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(limited_rows, 25);
+
+        // 2. ORDER BY ts DESC LIMIT 10 with LIKE filter exercises sort pushdown + TopK.
+        let topk_desc = ctx
+            .sql("SELECT ts FROM ordered WHERE body LIKE '%google%' ORDER BY ts DESC LIMIT 10")
+            .await?
+            .collect()
+            .await?;
+        let topk_vals = collect_i64_col(&topk_desc, 0)?;
+        let expected_desc: Vec<i64> = (0..10).map(|k| 7_995 - k * 5).collect();
+        assert_eq!(topk_vals, expected_desc);
+
+        // 3. Large IN list (>8 elements) exercises range + blocked bloom filter path.
+        let targets: Vec<i64> = (0..40).map(|k| k * 197).collect();
+        let in_clause = targets
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let in_batches = ctx
+            .sql(&format!(
+                "SELECT ts FROM ordered WHERE ts IN ({in_clause}) ORDER BY ts"
+            ))
+            .await?
+            .collect()
+            .await?;
+        assert_eq!(collect_i64_col(&in_batches, 0)?, targets);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dictionary_stats_flba_decimal_and_string_udf_pushdown()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use arrow_array::Decimal128Array;
+
+        let dir = TempDir::new()?;
+        let path = dir.path().join("dict_dec.parquet");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("tag", DataType::Utf8, false),
+            Field::new("price", DataType::Decimal128(15, 2), false),
+            Field::new("url", DataType::Utf8, false),
+        ]));
+
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec!["alpha", "beta", "alpha", "gamma"])),
+                Arc::new(
+                    Decimal128Array::from(vec![100_i128, 1550, 2500, 500])
+                        .with_precision_and_scale(15, 2)?,
+                ),
+                Arc::new(StringArray::from(vec![
+                    "https://example.com/a",
+                    "http://test.org/google/b",
+                    "https://example.com/google/c.parquet",
+                    "ftp://other.net/d",
+                ])),
+            ],
+        )?;
+        let mut writer = ArrowWriter::try_new(File::create(&path)?, schema, None)?;
+        writer.write(&batch)?;
+        writer.close()?;
+
+        let ctx = SessionContext::new();
+        let options = ParkayOptions::new().with_preserve_dictionary(true);
+        let table = ParkayTable::try_from_path_with_options(&ctx.state(), &path, options).await?;
+        ctx.register_table("dict_dec", Arc::new(table))?;
+
+        // Dictionary-typed column stats must match Dictionary schema without ArrowError.
+        let dict_agg = ctx
+            .sql("SELECT MIN(tag), MAX(tag) FROM dict_dec")
+            .await?
+            .collect()
+            .await?;
+        assert_eq!(dict_agg[0].num_rows(), 1);
+
+        // FLBA Decimal128 + string UDF pushdown (`starts_with`, `contains`, `ends_with`).
+        let dec_rows = ctx
+            .sql("SELECT url FROM dict_dec WHERE price >= 15.50 AND starts_with(url, 'https://') AND contains(url, 'google') AND ends_with(url, '.parquet')")
+            .await?
+            .collect()
+            .await?;
+        let total: usize = dec_rows.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total, 1);
+
+        // Empty build-side join exercises `lit(false)` dynamic filter short-circuit.
+        let empty_join = ctx
+            .sql("SELECT a.url FROM dict_dec a JOIN dict_dec b ON a.tag = b.tag WHERE b.price > 9999.00")
+            .await?
+            .collect()
+            .await?;
+        let empty_total: usize = empty_join.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(empty_total, 0);
+
+        Ok(())
+    }
 }

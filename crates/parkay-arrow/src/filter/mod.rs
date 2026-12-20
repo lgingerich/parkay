@@ -27,6 +27,16 @@ pub trait BatchPredicate: Send + Sync {
     /// evaluate this predicate.
     fn projected_field_indices(&self) -> &[usize];
 
+    /// Returns `true` if this predicate is currently a guaranteed no-op (matches every row)
+    /// and can be skipped without decoding its columns or constructing a mini-batch.
+    ///
+    /// Dynamic predicates may override this to return `true` while their snapshot is
+    /// `lit(true)` or already enforced losslessly by [`DynamicRowFilter`] for the active
+    /// row group.
+    fn is_noop(&self) -> bool {
+        false
+    }
+
     /// Evaluates this predicate on a [`RecordBatch`] containing only the fields named by
     /// [`Self::projected_field_indices`] (in that exact order).
     ///

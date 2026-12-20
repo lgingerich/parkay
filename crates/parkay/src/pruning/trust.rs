@@ -22,6 +22,42 @@ pub(super) enum ValueOrder {
     Int96Timestamp,
 }
 
+/// Returns `true` when Parquet row-group `min`/`max` statistics bounds are sound to use
+/// for value ordering and exact min/max summaries under Parquet's fail-closed trust rules.
+///
+/// Rejects deprecated bounds from buggy `parquet-mr < 1.8.0` writers, unsigned/float/string
+/// deprecated bounds, unrecognized or missing modern `ColumnOrder`s, and `TYPE_DEFINED_ORDER`
+/// floating-point bounds unless `nan_count == Some(0)`.
+#[must_use]
+pub fn can_trust_statistics_bounds(
+    physical_type: PhysicalType,
+    logical_type: Option<LogicalType>,
+    type_length: Option<u32>,
+    column_order: Option<ColumnOrder>,
+    created_by: Option<&str>,
+    bounds_are_deprecated: bool,
+    nan_count: Option<u64>,
+) -> bool {
+    if bounds_are_deprecated {
+        if is_buggy_deprecated_writer(created_by) {
+            return false;
+        }
+        return resolve_deprecated_order(physical_type, logical_type).is_some();
+    }
+
+    let Some(order) = resolve_modern_order(physical_type, logical_type, type_length, column_order)
+    else {
+        return false;
+    };
+
+    match order {
+        ValueOrder::Float { ieee_total: false }
+        | ValueOrder::Double { ieee_total: false }
+        | ValueOrder::Float16 { ieee_total: false } => nan_count == Some(0),
+        _ => true,
+    }
+}
+
 /// Resolves the trusted [`ValueOrder`] for modern `min_value`/`max_value` and
 /// `ColumnIndex` bounds under `column_order`.
 pub(super) fn resolve_modern_order(

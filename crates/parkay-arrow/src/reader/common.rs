@@ -47,6 +47,16 @@ impl RowWindow {
         matches!(self.remaining_limit, Some(0))
     }
 
+    /// Total surviving rows needed from the decoder before this window is satisfied
+    /// (`remaining_offset + remaining_limit`), or `None` when unbounded.
+    #[cfg(feature = "async")]
+    pub(crate) const fn remaining_rows_needed(self) -> Option<usize> {
+        match self.remaining_limit {
+            Some(limit) => Some(self.remaining_offset.saturating_add(limit)),
+            None => None,
+        }
+    }
+
     /// Maximum rows to request from the underlying decoder for the next batch.
     pub(crate) fn next_batch_size(self, batch_size: usize) -> usize {
         if self.remaining_offset > 0 {
@@ -138,6 +148,26 @@ impl ReaderBuilderState {
             morsels: morsels.into_iter().collect(),
             preloaded_offset_indexes: HashMap::new(),
         };
+    }
+
+    #[cfg(feature = "async")]
+    pub(crate) fn reorder_row_groups_by(
+        &mut self,
+        mut cmp: impl FnMut(u32, u32) -> std::cmp::Ordering,
+    ) {
+        match &mut self.row_selection {
+            RowGroupSelection::All => {
+                let mut rgs: Vec<u32> = (0..self.metadata.row_group_count()).collect();
+                rgs.sort_by(|&a, &b| cmp(a, b));
+                self.row_selection = RowGroupSelection::RowGroups(rgs);
+            }
+            RowGroupSelection::RowGroups(rgs) => {
+                rgs.sort_by(|&a, &b| cmp(a, b));
+            }
+            RowGroupSelection::Morsels { morsels, .. } => {
+                morsels.sort_by(|a, b| cmp(a.row_group(), b.row_group()));
+            }
+        }
     }
 
     pub(crate) fn set_filter(&mut self, filter: &RowFilter) -> Result<(), ArrowError> {

@@ -185,6 +185,12 @@ impl DeferredSpan {
         self.start + self.rows as u64
     }
 
+    /// Number of surviving rows in this span.
+    #[cfg(feature = "async")]
+    pub(crate) const fn selected(&self) -> usize {
+        self.selected
+    }
+
     #[inline(never)]
     fn from_first(
         start: u64,
@@ -243,9 +249,19 @@ impl RowGroupDecoder {
         &mut self,
         source: &impl ChunkDataSource,
         batch_size: usize,
+        row_limit: Option<usize>,
     ) -> Result<Option<DeferredSpan>, ArrowError> {
+        const LIMIT_WINDOW_FLOOR: usize = 1024;
         let batch_cap = batch_size.max(1);
-        let target_min = batch_cap.div_ceil(2);
+        let (target_min, window_cap) = match row_limit {
+            Some(limit) => {
+                let effective = limit.max(1);
+                let target = batch_cap.div_ceil(2).min(effective);
+                let cap = batch_cap.min(effective.max(LIMIT_WINDOW_FLOOR.min(batch_cap)));
+                (target, cap)
+            }
+            None => (batch_cap.div_ceil(2), batch_cap),
+        };
         let max_span_rows = batch_cap
             .saturating_mul(MAX_DEFERRED_SPAN_MULTIPLIER)
             .min(MAX_DEFERRED_SPAN_ROWS_MAX) as u32;
@@ -253,7 +269,7 @@ impl RowGroupDecoder {
         let mut span: Option<DeferredSpan> = None;
 
         while self.remaining_rows() > 0 {
-            let remaining_cap = batch_cap - span.as_ref().map_or(0, |s| s.selected);
+            let remaining_cap = window_cap.min(batch_cap - span.as_ref().map_or(0, |s| s.selected));
             let Some(window) = self.eval_deferred_window(source, remaining_cap, &mut eval_buf)?
             else {
                 self.rows_read = self.row_group_rows;
@@ -380,7 +396,7 @@ impl RowGroupDecoder {
         source: &impl ChunkDataSource,
         batch_cap: usize,
     ) -> Result<Option<RecordBatch>, ArrowError> {
-        let Some(span) = self.next_deferred_span(source, batch_cap)? else {
+        let Some(span) = self.next_deferred_span(source, batch_cap, None)? else {
             return Ok(None);
         };
         self.finish_deferred_span(source, span).map(Some)
@@ -412,6 +428,17 @@ impl RowGroupDecoder {
         }
         if !self.deferred_plan.batch_predicates.is_empty() {
             self.eval_batch_predicates(source, &mut state)?;
+        }
+
+        // Any filter leaf skipped by a currently-noop `BatchPredicate` still belongs to
+        // `filter_leaf_positions`, so decode only the surviving rows before finishing the window.
+        if !state.selection.is_empty() {
+            for slot_idx in 0..self.deferred_plan.filter_leaf_positions.len() {
+                if state.slots[slot_idx].is_none() {
+                    let leaf_pos = self.deferred_plan.filter_leaf_positions[slot_idx];
+                    self.ensure_window_leaf(source, &mut state, leaf_pos, slot_idx)?;
+                }
+            }
         }
 
         self.rows_read = state.start + u64::from(state.rows);
@@ -455,6 +482,13 @@ impl RowGroupDecoder {
         for pred_idx in 0..self.deferred_plan.batch_predicates.len() {
             if state.selection.is_empty() {
                 break;
+            }
+            if self.deferred_plan.batch_predicates[pred_idx]
+                .compiled
+                .predicate
+                .is_noop()
+            {
+                continue;
             }
             let leaf_count = self.deferred_plan.batch_predicates[pred_idx]
                 .compiled

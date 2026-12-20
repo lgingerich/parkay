@@ -1,6 +1,7 @@
 //! `DataFusion` [`FileSource`] and [`FileOpener`] implementations backed by
 //! [`ParquetRecordBatchStream`](parkay_arrow::ParquetRecordBatchStream).
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt::{self, Formatter};
 use std::sync::Arc;
@@ -10,19 +11,23 @@ use arrow_schema::{DataType, FieldRef, Schema, SchemaRef};
 use datafusion_common::arrow::compute::{cast, filter_record_batch};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::TreeNodeRecursion;
-use datafusion_common::{DataFusionError, Result as DFResult};
+use datafusion_common::{DataFusionError, Result as DFResult, ScalarValue};
 use datafusion_datasource::file::FileSource;
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::file_stream::{FileOpenFuture, FileOpener};
 use datafusion_datasource::projection::{ProjectionOpener, SplitProjection};
 use datafusion_datasource::{PartitionedFile, TableSchema};
-use datafusion_physical_expr::expressions::DynamicFilterPhysicalExpr;
+use datafusion_physical_expr::expressions::{Column, DynamicFilterPhysicalExpr};
 use datafusion_physical_expr::projection::ProjectionExprs;
 use datafusion_physical_expr::utils::collect_columns;
-use datafusion_physical_expr::{PhysicalExpr, conjunction};
+use datafusion_physical_expr::{
+    EquivalenceProperties, LexOrdering, PhysicalExpr, PhysicalSortExpr, conjunction,
+};
 use datafusion_physical_plan::filter_pushdown::{FilterPushdownPropagation, PushedDown};
-use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
-use datafusion_physical_plan::{DisplayFormatType, apply_expression_roots};
+use datafusion_physical_plan::metrics::{Count, ExecutionPlanMetricsSet, MetricBuilder};
+use datafusion_physical_plan::{
+    DisplayFormatType, SortOrderPushdownResult, apply_expression_roots,
+};
 use futures_util::{FutureExt, StreamExt};
 use object_store::ObjectStore;
 use parkay_arrow::{
@@ -35,8 +40,10 @@ use crate::filter::{
     PostFilter, can_pushdown_filter, split_static_and_dynamic_filters,
     translate_phys_expr_to_column_filters,
 };
+use crate::format::ParquetFileCache;
 use crate::options::ParkayOptions;
 use crate::reader::ObjectStoreReader;
+use crate::stats::row_group_sort_keys;
 
 const DEFAULT_BATCH_SIZE: usize = 8192;
 const SCHEMA_DEPTH_MAX: u16 = 256;
@@ -53,6 +60,8 @@ pub struct ParkaySource {
     batch_size: Option<usize>,
     predicate: Option<Arc<dyn PhysicalExpr>>,
     projection: SplitProjection,
+    sort_order: Option<LexOrdering>,
+    file_cache: Arc<ParquetFileCache>,
     metrics: ExecutionPlanMetricsSet,
 }
 
@@ -67,6 +76,8 @@ impl ParkaySource {
             batch_size: None,
             predicate: None,
             projection,
+            sort_order: None,
+            file_cache: Arc::new(ParquetFileCache::new()),
             metrics: ExecutionPlanMetricsSet::new(),
         }
     }
@@ -75,6 +86,12 @@ impl ParkaySource {
     #[must_use]
     pub fn with_options(mut self, options: ParkayOptions) -> Self {
         self.options = options;
+        self.file_cache = Arc::new(ParquetFileCache::new());
+        self
+    }
+
+    pub(crate) fn with_file_cache(mut self, file_cache: Arc<ParquetFileCache>) -> Self {
+        self.file_cache = file_cache;
         self
     }
 
@@ -96,8 +113,8 @@ impl FileSource for ParkaySource {
     fn create_file_opener(
         &self,
         object_store: Arc<dyn ObjectStore>,
-        _base_config: &FileScanConfig,
-        _partition: usize,
+        base_config: &FileScanConfig,
+        partition: usize,
     ) -> DFResult<Arc<dyn FileOpener>> {
         let batch_size = self
             .options
@@ -105,13 +122,18 @@ impl FileSource for ParkaySource {
             .or(self.batch_size)
             .unwrap_or(DEFAULT_BATCH_SIZE);
 
+        let metrics = ParkayScanMetrics::new(&self.metrics, partition);
         let inner: Arc<dyn FileOpener> = Arc::new(ParkayOpener {
             object_store,
             file_schema: Arc::clone(self.table_schema.file_schema()),
             options: self.options.clone(),
             batch_size,
+            limit: base_config.limit,
             file_indices: self.projection.file_indices.clone(),
             predicate: self.predicate.clone(),
+            sort_order: self.sort_order.clone(),
+            file_cache: Arc::clone(&self.file_cache),
+            metrics,
         });
 
         ProjectionOpener::try_new(
@@ -160,6 +182,9 @@ impl FileSource for ParkaySource {
             DisplayFormatType::Default | DisplayFormatType::Verbose => {
                 if let Some(predicate) = &self.predicate {
                     write!(f, ", predicate={predicate}")?;
+                }
+                if let Some(sort_order) = &self.sort_order {
+                    write!(f, ", sort_order=[{sort_order}]")?;
                 }
                 Ok(())
             }
@@ -221,6 +246,65 @@ impl FileSource for ParkaySource {
         )
     }
 
+    fn reorder_files(&self, mut files: Vec<PartitionedFile>) -> Vec<PartitionedFile> {
+        let Some(sort_order) = &self.sort_order else {
+            return files;
+        };
+        let first = sort_order.first();
+        let Some(col) = first.expr.downcast_ref::<Column>() else {
+            return files;
+        };
+        let Ok(col_idx) = self.table_schema.table_schema().index_of(col.name()) else {
+            return files;
+        };
+        let descending = first.options.descending;
+        files.sort_by(|a, b| {
+            let key_a = file_sort_key(a, col_idx, descending);
+            let key_b = file_sort_key(b, col_idx, descending);
+            compare_optional_scalars(key_a, key_b, descending)
+        });
+        files
+    }
+
+    fn try_pushdown_sort(
+        &self,
+        order: &[PhysicalSortExpr],
+        eq_properties: &EquivalenceProperties,
+    ) -> DFResult<SortOrderPushdownResult<Arc<dyn FileSource>>> {
+        if order.is_empty() {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        }
+        if eq_properties.ordering_satisfy(order.iter().cloned())? {
+            let inner: Arc<dyn FileSource> = Arc::new(self.clone());
+            return Ok(SortOrderPushdownResult::Exact { inner });
+        }
+        // Preserve DataFusion's prefix-aware TopK early termination when a proper prefix
+        // of the requested ordering is already satisfied.
+        for prefix_len in 1..order.len() {
+            if eq_properties.ordering_satisfy(order[..prefix_len].iter().cloned())? {
+                return Ok(SortOrderPushdownResult::Unsupported);
+            }
+        }
+        let Some(col) = order[0].expr.downcast_ref::<Column>() else {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        };
+        if self
+            .table_schema
+            .file_schema()
+            .index_of(col.name())
+            .is_err()
+        {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        }
+        let Some(lex) = LexOrdering::new(order.to_vec()) else {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        };
+        let mut updated = self.clone();
+        updated.sort_order = Some(lex);
+        let inner: Arc<dyn FileSource> = Arc::new(updated);
+        Ok(SortOrderPushdownResult::Inexact { inner })
+    }
+
     fn apply_expressions(
         &self,
         f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DFResult<TreeNodeRecursion>,
@@ -234,6 +318,29 @@ impl FileSource for ParkaySource {
     }
 }
 
+#[derive(Debug, Clone)]
+struct ParkayScanMetrics {
+    files_opened: Count,
+    metadata_cache_hits: Count,
+    metadata_cache_misses: Count,
+    batches_emitted: Count,
+    rows_emitted: Count,
+}
+
+impl ParkayScanMetrics {
+    fn new(metrics: &ExecutionPlanMetricsSet, partition: usize) -> Self {
+        Self {
+            files_opened: MetricBuilder::new(metrics).counter("files_opened", partition),
+            metadata_cache_hits: MetricBuilder::new(metrics)
+                .counter("metadata_cache_hits", partition),
+            metadata_cache_misses: MetricBuilder::new(metrics)
+                .counter("metadata_cache_misses", partition),
+            batches_emitted: MetricBuilder::new(metrics).counter("batches_emitted", partition),
+            rows_emitted: MetricBuilder::new(metrics).counter("rows_emitted", partition),
+        }
+    }
+}
+
 /// Per-file async opener used by [`ParkaySource`].
 #[derive(Debug)]
 struct ParkayOpener {
@@ -241,8 +348,12 @@ struct ParkayOpener {
     file_schema: SchemaRef,
     options: ParkayOptions,
     batch_size: usize,
+    limit: Option<usize>,
     file_indices: Vec<usize>,
     predicate: Option<Arc<dyn PhysicalExpr>>,
+    sort_order: Option<LexOrdering>,
+    file_cache: Arc<ParquetFileCache>,
+    metrics: ParkayScanMetrics,
 }
 
 impl FileOpener for ParkayOpener {
@@ -251,25 +362,50 @@ impl FileOpener for ParkayOpener {
         let file_schema = Arc::clone(&self.file_schema);
         let options = self.options.clone();
         let batch_size = self.batch_size;
+        let limit = self.limit;
         let output_file_indices = self.file_indices.clone();
         let predicate = self.predicate.clone();
+        let sort_order = self.sort_order.clone();
+        let file_cache = Arc::clone(&self.file_cache);
+        let metrics = self.metrics.clone();
 
         Ok(async move {
-            let reader =
+            metrics.files_opened.add(1);
+            let mut reader =
                 ObjectStoreReader::from_meta(Arc::clone(&store), &partitioned_file.object_meta);
             let mut reader_options = options.reader_options().clone();
             // When `infer_schema` unified mixed dictionary/plain files into plain value
             // types, materializing directly during Parquet decode avoids per-batch casts.
-            if options.preserve_dictionary() && !schema_contains_dictionary(&file_schema) {
+            let materialize_dict =
+                options.preserve_dictionary() && !schema_contains_dictionary(&file_schema);
+            if materialize_dict {
                 let schema_options = reader_options
                     .schema_options()
                     .with_dictionary_policy(DictionaryPolicy::Materialize);
                 reader_options = reader_options.with_schema_options(schema_options);
             }
-            let builder =
-                ParquetRecordBatchStreamBuilder::try_new_with_options(reader, reader_options).await;
-            let builder = builder
-                .map_err(parkay_err_to_df)?
+            let (file, cache_hit) = file_cache
+                .get_or_open_with_hit(
+                    &mut reader,
+                    &partitioned_file.object_meta,
+                    &reader_options,
+                    materialize_dict,
+                )
+                .await
+                .map_err(parkay_err_to_df)?;
+            if cache_hit {
+                metrics.metadata_cache_hits.add(1);
+            } else {
+                metrics.metadata_cache_misses.add(1);
+            }
+            // Resolve leading sort-column leaf before projection shrinks the builder plan.
+            let sort_leaf = sort_order.as_ref().and_then(|lex| {
+                let col = lex.first().expr.downcast_ref::<Column>()?;
+                let field_idx = file_schema.index_of(col.name()).ok()?;
+                let leaf_idx = file.plan().flat_leaf_column(col.name())?;
+                Some((leaf_idx, field_idx, lex.first().options.descending))
+            });
+            let builder = ParquetRecordBatchStreamBuilder::from_file(reader, file)
                 .with_batch_size(batch_size)
                 .with_coalesce_config(options.coalesce_config());
 
@@ -281,6 +417,13 @@ impl FileOpener for ParkayOpener {
                 &options,
             )?;
 
+            if let Some(limit) = limit {
+                if !batch_transform.has_post_filters() {
+                    builder = builder.with_limit(limit);
+                }
+                builder = builder.with_prefetch_row_groups(false);
+            }
+
             if let Some(range) = partitioned_file.range.as_ref() {
                 let start = u64::try_from(range.start).unwrap_or(0);
                 let end = u64::try_from(range.end).unwrap_or(0);
@@ -290,10 +433,30 @@ impl FileOpener for ParkayOpener {
                     .map_err(parkay_err_to_df)?;
             }
 
+            if let Some((leaf_idx, field_idx, descending)) = sort_leaf {
+                let arrow_type = file_schema.field(field_idx).data_type();
+                if let Some(keys) = row_group_sort_keys(
+                    builder.metadata(),
+                    builder.parquet_schema(),
+                    leaf_idx,
+                    arrow_type,
+                    descending,
+                ) {
+                    builder = builder.reorder_row_groups_by(|rg_a, rg_b| {
+                        let ka = keys.get(rg_a as usize).and_then(Option::as_ref);
+                        let kb = keys.get(rg_b as usize).and_then(Option::as_ref);
+                        compare_optional_scalars(ka, kb, descending)
+                    });
+                }
+            }
+
             let stream = builder.build().map_err(parkay_err_to_df)?;
             let mapped = stream.map(move |item| {
                 let batch = item.map_err(DataFusionError::from)?;
-                batch_transform.apply(batch)
+                let out = batch_transform.apply(batch)?;
+                metrics.batches_emitted.add(1);
+                metrics.rows_emitted.add(out.num_rows());
+                Ok(out)
             });
 
             Ok(mapped.boxed())
@@ -376,6 +539,13 @@ enum BatchTransform {
 }
 
 impl BatchTransform {
+    fn has_post_filters(&self) -> bool {
+        match self {
+            Self::PassThrough | Self::Trim { .. } => false,
+            Self::Adapt(adapter) => !adapter.post_filters.is_empty(),
+        }
+    }
+
     fn apply(&self, batch: RecordBatch) -> DFResult<RecordBatch> {
         match self {
             Self::PassThrough => Ok(batch),
@@ -558,15 +728,16 @@ fn configure_builder_filters(
     }
 
     if !classified.dynamic_filters.is_empty() {
-        let dyn_row_filter =
-            DataFusionDynamicRowFilter::new(classified.dynamic_filters.clone(), leaf_resolver);
+        let (dyn_row_filter, paired_dynamic) =
+            DataFusionDynamicRowFilter::new(classified.dynamic_filters, leaf_resolver);
         builder = builder.with_dynamic_filter(Arc::new(dyn_row_filter));
 
         // Prepend dynamic batch predicates before static ones so tightening thresholds
         // reject rows before evaluating heavier predicates such as `LIKE`.
-        for dyn_expr in classified.dynamic_filters {
+        for (dyn_expr, exact_gen) in paired_dynamic {
             if let Some(pred) = DynamicBatchPredicate::try_new(
                 Arc::clone(&dyn_expr),
+                exact_gen,
                 &proj.present_table_indices,
                 file_schema,
             ) {
@@ -806,6 +977,33 @@ fn trim_batch(
     } else {
         let columns = batch.columns()[..output_col_count].to_vec();
         RecordBatch::try_new(Arc::clone(schema), columns).map_err(DataFusionError::from)
+    }
+}
+
+fn file_sort_key(file: &PartitionedFile, col_idx: usize, descending: bool) -> Option<&ScalarValue> {
+    let col_stats = file.statistics.as_ref()?.column_statistics.get(col_idx)?;
+    let precision = if descending {
+        &col_stats.max_value
+    } else {
+        &col_stats.min_value
+    };
+    precision.get_value().filter(|v| !v.is_null())
+}
+
+fn compare_optional_scalars(
+    a: Option<&ScalarValue>,
+    b: Option<&ScalarValue>,
+    descending: bool,
+) -> Ordering {
+    match (a, b) {
+        (Some(va), Some(vb)) => {
+            let ord = va.partial_cmp(vb).unwrap_or(Ordering::Equal);
+            if descending { ord.reverse() } else { ord }
+        }
+        // Files/row groups with missing statistics always sort last.
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
     }
 }
 

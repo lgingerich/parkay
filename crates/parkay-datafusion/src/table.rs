@@ -105,6 +105,8 @@ impl ParkayTable {
         let listing_options = ListingOptions::new(Arc::new(format)).with_file_extension(".parquet");
         let config = ListingTableConfig::new(url)
             .with_listing_options(listing_options)
+            .infer_partitions_from_path(session)
+            .await?
             .infer_schema(session)
             .await?;
         let inner = ListingTable::try_new(config)?;
@@ -182,5 +184,84 @@ impl TableProvider for ParkayTable {
 
     fn get_column_default(&self, column: &str) -> Option<&Expr> {
         self.inner.get_column_default(column)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, File};
+
+    use arrow_array::{Int32Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
+    use datafusion::prelude::SessionContext;
+    use parquet::arrow::ArrowWriter;
+    use tempfile::tempdir;
+
+    use super::*;
+
+    fn write_sample_parquet(path: &Path, values: &[i32]) {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(values.to_vec()))],
+        )
+        .expect("batch");
+        let file = File::create(path).expect("create file");
+        let mut writer = ArrowWriter::try_new(file, schema, None).expect("writer");
+        writer.write(&batch).expect("write");
+        writer.close().expect("close");
+    }
+
+    #[tokio::test]
+    async fn try_from_path_infers_hive_partitions() {
+        let dir = tempdir().expect("tempdir");
+        let part_a = dir.path().join("region=us");
+        let part_b = dir.path().join("region=eu");
+        fs::create_dir_all(&part_a).expect("mkdir part_a");
+        fs::create_dir_all(&part_b).expect("mkdir part_b");
+        write_sample_parquet(&part_a.join("part-0.parquet"), &[1, 2]);
+        write_sample_parquet(&part_b.join("part-1.parquet"), &[3, 4]);
+
+        let ctx = SessionContext::new();
+        let table = ParkayTable::try_from_path(&ctx.state(), dir.path())
+            .await
+            .expect("create hive table");
+        let schema = table.schema();
+        schema.index_of("id").expect("id column present");
+        schema
+            .index_of("region")
+            .expect("region partition column present");
+
+        ctx.register_table("t", Arc::new(table))
+            .expect("register table");
+        let batches = ctx
+            .sql("SELECT COUNT(*) FROM t WHERE region = 'eu'")
+            .await
+            .expect("plan")
+            .collect()
+            .await
+            .expect("collect");
+        let count = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow_array::Int64Array>()
+            .expect("int64")
+            .value(0);
+        assert_eq!(count, 2);
+    }
+
+    #[tokio::test]
+    async fn try_from_path_single_file_has_no_partitions() {
+        let dir = tempdir().expect("tempdir");
+        let file_path = dir.path().join("single.parquet");
+        write_sample_parquet(&file_path, &[10, 20, 30]);
+
+        let ctx = SessionContext::new();
+        let table = ParkayTable::try_from_path(&ctx.state(), &file_path)
+            .await
+            .expect("create single-file table");
+        let schema = table.schema();
+        assert_eq!(schema.fields().len(), 1);
+        assert_eq!(schema.field(0).name(), "id");
     }
 }

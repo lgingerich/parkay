@@ -261,6 +261,15 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
         self
     }
 
+    /// Reorders the currently selected row groups (or sub-row-group morsels) according to
+    /// `cmp` (for example, ordering row groups by a sort column's min/max statistics to
+    /// accelerate `TopK` dynamic filter convergence).
+    #[must_use]
+    pub fn reorder_row_groups_by(mut self, cmp: impl FnMut(u32, u32) -> Ordering) -> Self {
+        self.state.reorder_row_groups_by(cmp);
+        self
+    }
+
     /// Plans page-aligned [`RowGroupMorsel`]s targeting approximately `target_rows` rows
     /// each across the currently selected row groups.
     ///
@@ -608,7 +617,7 @@ impl<R: AsyncFileReader + 'static> ParquetRecordBatchStream<R> {
                 if fetcher.scan.next_morsel_pos >= fetcher.scan.morsels.len() {
                     return;
                 }
-                Box::pin(fetch_next_row_group(fetcher))
+                Box::pin(fetch_next_row_group(fetcher, None))
             }
             FetchState::InFlight(fut) => fut,
             other @ (FetchState::Prefetched(_) | FetchState::Done) => {
@@ -665,7 +674,8 @@ impl<R: AsyncFileReader + 'static> Stream for ParquetRecordBatchStream<R> {
                 this.fail();
                 return Poll::Ready(None);
             }
-            if this.active.is_some() && this.prefetch_row_groups {
+            let row_budget = this.window.remaining_rows_needed();
+            if this.active.is_some() && this.prefetch_row_groups && row_budget.is_none() {
                 this.drive_prefetch_nonblocking(cx);
             }
 
@@ -695,7 +705,7 @@ impl<R: AsyncFileReader + 'static> Stream for ParquetRecordBatchStream<R> {
                 FetchState::Done => return Poll::Ready(None),
                 FetchState::Idle(fetcher) => {
                     this.fetch_state =
-                        FetchState::InFlight(Box::pin(fetch_next_row_group(fetcher)));
+                        FetchState::InFlight(Box::pin(fetch_next_row_group(fetcher, row_budget)));
                 }
                 FetchState::Prefetched(output) => {
                     if let Some(poll) = this.apply_fetch_output(output) {
@@ -782,6 +792,7 @@ async fn fetch_coalesced<R: AsyncFileReader>(
 
 async fn fetch_next_row_group<R: AsyncFileReader>(
     mut fetcher: Box<RgFetcher<R>>,
+    row_budget: Option<usize>,
 ) -> FetchOutput<R> {
     'rg: loop {
         let Some(morsel) = fetcher.scan.next_morsel() else {
@@ -820,6 +831,7 @@ async fn fetch_next_row_group<R: AsyncFileReader>(
                 decoder,
                 offset_indexes,
                 &prefetched_chunks,
+                row_budget,
             )
             .await?
             {
@@ -861,6 +873,7 @@ async fn fetch_two_phase_deferred_row_group<R: AsyncFileReader>(
     mut decoder: RowGroupDecoder,
     mut offset_indexes: HashMap<u32, OffsetIndex>,
     prefetched_chunks: &HashMap<u32, (u64, Bytes)>,
+    row_budget: Option<usize>,
 ) -> Result<Option<Box<ActiveRowGroup>>, ArrowError> {
     // Phase 1: fetch Stage 4b filter columns only (and their OffsetIndexes if Stage 4a
     // produced a selection bitmask), evaluate deferred windows, and drop filter buffers.
@@ -889,8 +902,27 @@ async fn fetch_two_phase_deferred_row_group<R: AsyncFileReader>(
     let filter_fetched = fetch_ranges_async(fetcher, filter_ranges, prefetched_chunks).await?;
 
     let mut spans = Vec::new();
-    while let Some(span) = decoder.next_deferred_span(&filter_fetched, fetcher.scan.batch_size)? {
+    let mut total_selected = 0_usize;
+    loop {
+        let remaining_budget = row_budget.map(|budget| budget.saturating_sub(total_selected));
+        if remaining_budget == Some(0) {
+            break;
+        }
+        let Some(span) = decoder.next_deferred_span(
+            &filter_fetched,
+            fetcher.scan.batch_size,
+            remaining_budget,
+        )?
+        else {
+            break;
+        };
+        total_selected = total_selected.saturating_add(span.selected());
         spans.push(span);
+        if let Some(budget) = row_budget
+            && total_selected >= budget
+        {
+            break;
+        }
     }
     drop(filter_fetched);
 

@@ -53,6 +53,7 @@ mod format;
 mod options;
 mod reader;
 mod source;
+mod stats;
 mod table;
 
 pub use format::ParkayFormat;

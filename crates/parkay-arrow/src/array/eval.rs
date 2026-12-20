@@ -2,17 +2,17 @@
 //! filtering of projected filter columns (avoiding double decompression).
 
 use arrow_array::types::{
-    ArrowDictionaryKeyType, ArrowPrimitiveType, ByteArrayType, Date32Type, Date64Type,
-    Decimal32Type, Decimal64Type, Decimal128Type, DurationMicrosecondType, DurationMillisecondType,
-    DurationNanosecondType, DurationSecondType, Float16Type, Float32Type, Float64Type, Int8Type,
-    Int16Type, Int32Type, Int64Type, Time32MillisecondType, Time32SecondType,
-    Time64MicrosecondType, Time64NanosecondType, TimestampMicrosecondType,
+    ArrowDictionaryKeyType, ArrowPrimitiveType, ByteArrayType, ByteViewType, Date32Type,
+    Date64Type, Decimal32Type, Decimal64Type, Decimal128Type, DurationMicrosecondType,
+    DurationMillisecondType, DurationNanosecondType, DurationSecondType, Float16Type, Float32Type,
+    Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, Time32MillisecondType,
+    Time32SecondType, Time64MicrosecondType, Time64NanosecondType, TimestampMicrosecondType,
     TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type,
     UInt32Type, UInt64Type,
 };
 use arrow_array::{
-    Array, BinaryViewArray, BooleanArray, DictionaryArray, FixedSizeBinaryArray, GenericByteArray,
-    OffsetSizeTrait, PrimitiveArray, StringViewArray,
+    Array, BooleanArray, DictionaryArray, FixedSizeBinaryArray, GenericByteArray,
+    GenericByteViewArray, OffsetSizeTrait, PrimitiveArray,
 };
 use arrow_buffer::{ArrowNativeType as _, NullBuffer};
 use arrow_schema::{DataType, TimeUnit};
@@ -243,11 +243,6 @@ fn eval_one_flat(
             eval_ord_mapped(vals, nulls, pred, $map, $parse, out)
         }};
     }
-    macro_rules! bytes {
-        ($arr:ty, $get:expr) => {
-            eval_bytes_array::<$arr>(array, pred, out, $get, parse_byte_array)
-        };
-    }
     match array.data_type() {
         DataType::Boolean => eval_bool(array, pred, out),
         DataType::Int8 => prim_mapped!(Int8Type, i32::from, parse_i32),
@@ -294,12 +289,16 @@ fn eval_one_flat(
         DataType::LargeUtf8 => {
             eval_generic_bytes::<arrow_array::types::LargeUtf8Type>(array, pred, out)
         }
-        DataType::Utf8View => bytes!(StringViewArray, |s, i| s.value(i).as_bytes()),
+        DataType::Utf8View => {
+            eval_byte_view_array::<arrow_array::types::StringViewType>(array, pred, out)
+        }
         DataType::Binary => eval_generic_bytes::<arrow_array::types::BinaryType>(array, pred, out),
         DataType::LargeBinary => {
             eval_generic_bytes::<arrow_array::types::LargeBinaryType>(array, pred, out)
         }
-        DataType::BinaryView => bytes!(BinaryViewArray, BinaryViewArray::value),
+        DataType::BinaryView => {
+            eval_byte_view_array::<arrow_array::types::BinaryViewType>(array, pred, out)
+        }
         DataType::FixedSizeBinary(width) => {
             let expected_len = usize::try_from(*width).unwrap_or(0);
             eval_bytes_array::<FixedSizeBinaryArray>(
@@ -355,6 +354,109 @@ fn downcast_prim<T: ArrowPrimitiveType>(
     Ok((arr.values().as_ref(), arr.nulls()))
 }
 
+/// 2,048-bit (256-byte) single-word 2-bit blocked bloom filter for large `IN` sets.
+/// Both probe bits live in one `u64` word (at most one L1D load); every hit is verified
+/// by exact `binary_search` so false positives never affect results.
+struct InBloomFilter {
+    words: [u64; 32],
+}
+
+impl InBloomFilter {
+    const MAX_LEN: usize = 1_536;
+    const MIX: u64 = 0x9E37_79B9_7F4A_7C15;
+
+    #[inline(always)]
+    const fn hash(v: u64) -> u64 {
+        (v ^ (v >> 32)).wrapping_mul(Self::MIX)
+    }
+
+    #[inline(always)]
+    const fn slot(h: u64) -> (usize, u64) {
+        let word_index = (h >> 59) as usize;
+        let bit1 = (h >> 53) & 63;
+        let bit2 = (h >> 47) & 63;
+        (word_index, (1_u64 << bit1) | (1_u64 << bit2))
+    }
+
+    fn build<V: OrdBloomKey>(values: &[V]) -> Option<Self> {
+        if values.len() > Self::MAX_LEN {
+            return None;
+        }
+        let mut words = [0_u64; 32];
+        for &v in values {
+            let (word_index, mask) = Self::slot(Self::hash(v.bloom_key()));
+            words[word_index] |= mask;
+        }
+        Some(Self { words })
+    }
+
+    #[inline(always)]
+    const fn might_contain(&self, key: u64) -> bool {
+        let (word_index, mask) = Self::slot(Self::hash(key));
+        (self.words[word_index] & mask) == mask
+    }
+}
+
+trait OrdBloomKey: Ord + Copy {
+    fn bloom_key(self) -> u64;
+}
+
+impl OrdBloomKey for i8 {
+    #[inline(always)]
+    fn bloom_key(self) -> u64 {
+        u64::from(self.cast_unsigned())
+    }
+}
+impl OrdBloomKey for i16 {
+    #[inline(always)]
+    fn bloom_key(self) -> u64 {
+        u64::from(self.cast_unsigned())
+    }
+}
+impl OrdBloomKey for i32 {
+    #[inline(always)]
+    fn bloom_key(self) -> u64 {
+        u64::from(self.cast_unsigned())
+    }
+}
+impl OrdBloomKey for i64 {
+    #[inline(always)]
+    fn bloom_key(self) -> u64 {
+        self.cast_unsigned()
+    }
+}
+impl OrdBloomKey for u8 {
+    #[inline(always)]
+    fn bloom_key(self) -> u64 {
+        u64::from(self)
+    }
+}
+impl OrdBloomKey for u16 {
+    #[inline(always)]
+    fn bloom_key(self) -> u64 {
+        u64::from(self)
+    }
+}
+impl OrdBloomKey for u32 {
+    #[inline(always)]
+    fn bloom_key(self) -> u64 {
+        u64::from(self)
+    }
+}
+impl OrdBloomKey for u64 {
+    #[inline(always)]
+    fn bloom_key(self) -> u64 {
+        self
+    }
+}
+impl OrdBloomKey for i128 {
+    #[inline(always)]
+    fn bloom_key(self) -> u64 {
+        let u = self.cast_unsigned();
+        (u as u64) ^ ((u >> 64) as u64)
+    }
+}
+
 enum ParsedOrdPred<V> {
     Eq(V),
     NotEq(V),
@@ -362,12 +464,18 @@ enum ParsedOrdPred<V> {
     LtEq(V),
     Gt(V),
     GtEq(V),
-    Between { low: V, high: V },
+    Between {
+        low: V,
+        high: V,
+    },
     InSmall(Vec<V>),
-    InSorted(Vec<V>),
+    InSorted {
+        set: Vec<V>,
+        bloom: Option<Box<InBloomFilter>>,
+    },
 }
 
-fn parse_ord_pred<V: Ord + Copy>(
+fn parse_ord_pred<V: OrdBloomKey>(
     pred: &FilterPredicate,
     parse: fn(&FilterValue) -> Result<V, ArrowError>,
 ) -> Result<Option<ParsedOrdPred<V>>, ArrowError> {
@@ -389,7 +497,11 @@ fn parse_ord_pred<V: Ord + Copy>(
             } else {
                 targets.sort_unstable();
                 targets.dedup();
-                Some(ParsedOrdPred::InSorted(targets))
+                let bloom = InBloomFilter::build(&targets).map(Box::new);
+                Some(ParsedOrdPred::InSorted {
+                    set: targets,
+                    bloom,
+                })
             }
         }
         FilterPredicate::IsNull | FilterPredicate::IsNotNull => None,
@@ -410,7 +522,7 @@ fn parse_ord_pred<V: Ord + Copy>(
 }
 
 #[inline(never)]
-fn eval_ord_slice_op<V: Ord + Copy>(vals: &[V], op: &ParsedOrdPred<V>, out: &mut [bool]) {
+fn eval_ord_slice_op<V: OrdBloomKey>(vals: &[V], op: &ParsedOrdPred<V>, out: &mut [bool]) {
     match op {
         ParsedOrdPred::Eq(t) => apply_slice_mask(vals, out, |x| x == *t),
         ParsedOrdPred::NotEq(t) => apply_slice_mask(vals, out, |x| x != *t),
@@ -432,14 +544,27 @@ fn eval_ord_slice_op<V: Ord + Copy>(vals: &[V], op: &ParsedOrdPred<V>, out: &mut
                 hit
             });
         }
-        ParsedOrdPred::InSorted(set) => {
-            apply_slice_mask(vals, out, |x| set.binary_search(&x).is_ok());
+        ParsedOrdPred::InSorted { set, bloom } => {
+            let lo = set[0];
+            let hi = set[set.len() - 1];
+            if let Some(bloom) = bloom {
+                apply_slice_mask(vals, out, |x| {
+                    x >= lo
+                        && x <= hi
+                        && bloom.might_contain(x.bloom_key())
+                        && set.binary_search(&x).is_ok()
+                });
+            } else {
+                apply_slice_mask(vals, out, |x| {
+                    x >= lo && x <= hi && set.binary_search(&x).is_ok()
+                });
+            }
         }
     }
 }
 
 #[inline(never)]
-fn eval_ord_slice<V: Ord + Copy>(
+fn eval_ord_slice<V: OrdBloomKey>(
     vals: &[V],
     nulls: Option<&NullBuffer>,
     pred: &FilterPredicate,
@@ -458,7 +583,7 @@ fn eval_ord_slice<V: Ord + Copy>(
 }
 
 #[inline(never)]
-fn eval_ord_mapped<T: Copy, W: Ord + Copy + Default>(
+fn eval_ord_mapped<T: Copy, W: OrdBloomKey + Default>(
     vals: &[T],
     nulls: Option<&NullBuffer>,
     pred: &FilterPredicate,
@@ -526,6 +651,261 @@ fn eval_byte_offsets<'a, O: OffsetSizeTrait>(
         parse_byte_array,
         out,
     )
+}
+
+fn eval_byte_view_array<T: ByteViewType>(
+    array: &dyn Array,
+    pred: &FilterPredicate,
+    out: &mut [bool],
+) -> Result<(), ArrowError> {
+    let Some(arr) = array.as_any().downcast_ref::<GenericByteViewArray<T>>() else {
+        return Err(ArrowError::InvalidFilter {
+            reason: format!("unexpected byte view array type {}", array.data_type()),
+        });
+    };
+    eval_byte_view_core(
+        arr.views().as_ref(),
+        arr.nulls(),
+        |i| arr.value(i).as_ref(),
+        pred,
+        out,
+    )
+}
+
+/// Encodes a byte slice of length `<= 12` into its canonical little-endian Arrow `ByteView`
+/// representation (4-byte length followed by inline bytes, zero-padded to 16 bytes).
+#[inline]
+fn inline_byte_view(target: &[u8]) -> u128 {
+    debug_assert!(target.len() <= 12);
+    let mut raw = [0u8; 16];
+    raw[..4].copy_from_slice(&(target.len() as u32).to_le_bytes());
+    raw[4..4 + target.len()].copy_from_slice(target);
+    u128::from_le_bytes(raw)
+}
+
+/// Packs a 32-bit length and 4-byte little-endian prefix into the low 64 bits of a `ByteView`.
+#[inline]
+fn view_len_and_prefix(len: u32, bytes: &[u8]) -> u64 {
+    debug_assert!(bytes.len() >= 4);
+    let prefix = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    u64::from(len) | (u64::from(prefix) << 32)
+}
+
+#[inline(never)]
+fn eval_byte_view_core<'a>(
+    views: &'a [u128],
+    nulls: Option<&'a NullBuffer>,
+    get: impl Fn(usize) -> &'a [u8],
+    pred: &'a FilterPredicate,
+    out: &mut [bool],
+) -> Result<(), ArrowError> {
+    let out = &mut out[..views.len()];
+    match pred {
+        FilterPredicate::Eq(v) => {
+            let target = parse_byte_array(v)?;
+            eval_byte_view_eq(views, nulls, &get, target, false, out);
+            Ok(())
+        }
+        FilterPredicate::NotEq(v) => {
+            let target = parse_byte_array(v)?;
+            eval_byte_view_eq(views, nulls, &get, target, true, out);
+            Ok(())
+        }
+        FilterPredicate::StartsWith {
+            prefix,
+            ignore_ascii_case: false,
+        } => {
+            eval_byte_view_starts_with(views, nulls, &get, prefix, out);
+            Ok(())
+        }
+        FilterPredicate::EndsWith {
+            suffix,
+            ignore_ascii_case: false,
+        } => {
+            eval_byte_view_ends_with(views, nulls, &get, suffix, out);
+            Ok(())
+        }
+        FilterPredicate::Contains {
+            needle,
+            ignore_ascii_case: false,
+        } => {
+            eval_byte_view_contains(views, nulls, &get, needle, out);
+            Ok(())
+        }
+        _ => eval_bytes_core(views.len(), nulls, get, pred, parse_byte_array, out),
+    }
+}
+
+fn eval_byte_view_eq<'a>(
+    views: &[u128],
+    nulls: Option<&NullBuffer>,
+    get: &impl Fn(usize) -> &'a [u8],
+    target: &[u8],
+    negate: bool,
+    out: &mut [bool],
+) {
+    if target.len() <= 12 {
+        let expected = inline_byte_view(target);
+        if negate {
+            apply_slice_mask(views, out, |v| v != expected);
+        } else {
+            apply_slice_mask(views, out, |v| v == expected);
+        }
+        if let Some(nulls) = nulls.filter(|n| n.null_count() > 0) {
+            clear_nulls(nulls, out);
+        }
+        return;
+    }
+    let Ok(target_len) = u32::try_from(target.len()) else {
+        if negate {
+            if let Some(nulls) = nulls.filter(|n| n.null_count() > 0) {
+                clear_nulls(nulls, out);
+            }
+        } else {
+            out.fill(false);
+        }
+        return;
+    };
+    let expected_lo = view_len_and_prefix(target_len, target);
+    let has_nulls = nulls.is_some_and(|n| n.null_count() > 0);
+    let is_null = |i| nulls.is_some_and(|n| n.is_null(i));
+    if negate {
+        apply_mask(
+            views.len(),
+            has_nulls,
+            is_null,
+            |i| (views[i] as u64) != expected_lo || get(i) != target,
+            out,
+        );
+    } else {
+        apply_mask(
+            views.len(),
+            has_nulls,
+            is_null,
+            |i| (views[i] as u64) == expected_lo && get(i) == target,
+            out,
+        );
+    }
+}
+
+fn eval_byte_view_starts_with<'a>(
+    views: &[u128],
+    nulls: Option<&NullBuffer>,
+    get: &impl Fn(usize) -> &'a [u8],
+    prefix: &[u8],
+    out: &mut [bool],
+) {
+    if prefix.is_empty() {
+        if let Some(nulls) = nulls.filter(|n| n.null_count() > 0) {
+            clear_nulls(nulls, out);
+        }
+        return;
+    }
+    let Ok(prefix_len) = u32::try_from(prefix.len()) else {
+        out.fill(false);
+        return;
+    };
+    if prefix.len() <= 4 {
+        apply_slice_mask(views, out, |view| {
+            (view as u32) >= prefix_len
+                && ((view >> 32) as u32).to_le_bytes()[..prefix.len()] == *prefix
+        });
+        if let Some(nulls) = nulls.filter(|n| n.null_count() > 0) {
+            clear_nulls(nulls, out);
+        }
+        return;
+    }
+    let prefix4 = u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]);
+    let has_nulls = nulls.is_some_and(|n| n.null_count() > 0);
+    let is_null = |i| nulls.is_some_and(|n| n.is_null(i));
+    if prefix.len() <= 12 {
+        apply_mask(
+            views.len(),
+            has_nulls,
+            is_null,
+            |i| {
+                let view = views[i];
+                let row_len = view as u32;
+                if row_len < prefix_len || ((view >> 32) as u32) != prefix4 {
+                    false
+                } else if row_len <= 12 {
+                    view.to_le_bytes()[4..4 + prefix.len()] == *prefix
+                } else {
+                    get(i).starts_with(prefix)
+                }
+            },
+            out,
+        );
+    } else {
+        apply_mask(
+            views.len(),
+            has_nulls,
+            is_null,
+            |i| {
+                let view = views[i];
+                (view as u32) >= prefix_len
+                    && ((view >> 32) as u32) == prefix4
+                    && get(i).starts_with(prefix)
+            },
+            out,
+        );
+    }
+}
+
+fn eval_byte_view_ends_with<'a>(
+    views: &[u128],
+    nulls: Option<&NullBuffer>,
+    get: &impl Fn(usize) -> &'a [u8],
+    suffix: &[u8],
+    out: &mut [bool],
+) {
+    if suffix.is_empty() {
+        if let Some(nulls) = nulls.filter(|n| n.null_count() > 0) {
+            clear_nulls(nulls, out);
+        }
+        return;
+    }
+    let Ok(suffix_len) = u32::try_from(suffix.len()) else {
+        out.fill(false);
+        return;
+    };
+    let has_nulls = nulls.is_some_and(|n| n.null_count() > 0);
+    let is_null = |i| nulls.is_some_and(|n| n.is_null(i));
+    apply_mask(
+        views.len(),
+        has_nulls,
+        is_null,
+        |i| (views[i] as u32) >= suffix_len && get(i).ends_with(suffix),
+        out,
+    );
+}
+
+fn eval_byte_view_contains<'a>(
+    views: &[u128],
+    nulls: Option<&NullBuffer>,
+    get: &impl Fn(usize) -> &'a [u8],
+    needle: &[u8],
+    out: &mut [bool],
+) {
+    if needle.is_empty() {
+        if let Some(nulls) = nulls.filter(|n| n.null_count() > 0) {
+            clear_nulls(nulls, out);
+        }
+        return;
+    }
+    let Ok(needle_len) = u32::try_from(needle.len()) else {
+        out.fill(false);
+        return;
+    };
+    let has_nulls = nulls.is_some_and(|n| n.null_count() > 0);
+    let is_null = |i| nulls.is_some_and(|n| n.is_null(i));
+    apply_mask(
+        views.len(),
+        has_nulls,
+        is_null,
+        |i| (views[i] as u32) >= needle_len && bytes_contains(get(i), needle, false),
+        out,
+    );
 }
 
 fn eval_bytes_array<'a, A: Array + 'static>(
@@ -731,7 +1111,9 @@ fn apply_mask(
         }
     } else {
         for (i, slot) in out[..len].iter_mut().enumerate() {
-            *slot &= keep(i);
+            if *slot && !keep(i) {
+                *slot = false;
+            }
         }
     }
 }
@@ -1130,7 +1512,9 @@ fn parse_f64(v: &FilterValue) -> Result<f64, ArrowError> {
 mod tests {
     use std::sync::Arc;
 
-    use arrow_array::{Float16Array, Float32Array, Float64Array, Int32Array};
+    use arrow_array::{
+        BinaryViewArray, Float16Array, Float32Array, Float64Array, Int32Array, StringViewArray,
+    };
 
     use super::*;
 
@@ -1319,6 +1703,362 @@ mod tests {
                 FloatOrder::Total
             ),
             vec![false, false, false, true, false]
+        );
+    }
+
+    fn sample_string_view() -> StringViewArray {
+        StringViewArray::from(vec![
+            Some(""),                       // 0: empty
+            Some("hi"),                     // 1: short inline (2 bytes)
+            Some("abcd"),                   // 2: 4-byte inline
+            Some("abcdef"),                 // 3: 6-byte inline (5..=12)
+            Some("0123456789ab"),           // 4: exact 12-byte inline
+            Some("abcd_long_string_alpha"), // 5: long out-of-line, prefix "abcd"
+            Some("abcd_long_string_betax"), // 6: long out-of-line, same len & prefix "abcd"
+            Some("wxyz_long_string_alpha"), // 7: long out-of-line, different prefix "wxyz"
+            None,                           // 8: null
+        ])
+    }
+
+    fn eval_bytes_single(array: &dyn Array, predicate: FilterPredicate) -> Vec<bool> {
+        eval_single(array, predicate, FloatOrder::Sql)
+    }
+
+    fn eval_with_mask(
+        array: &dyn Array,
+        predicate: FilterPredicate,
+        mut mask: Vec<bool>,
+    ) -> Vec<bool> {
+        let deferred = DeferredPredicate {
+            predicate,
+            float_order: FloatOrder::Sql,
+        };
+        eval_one_flat(array, LeafConversion::Identity, &deferred, &mut mask).unwrap();
+        mask
+    }
+
+    #[test]
+    fn string_view_eq_and_not_eq() {
+        let arr = sample_string_view();
+        let bv = |s: &str| FilterValue::ByteArray(s.as_bytes().to_vec());
+
+        assert_eq!(
+            eval_bytes_single(&arr, FilterPredicate::Eq(bv(""))),
+            vec![true, false, false, false, false, false, false, false, false]
+        );
+        assert_eq!(
+            eval_bytes_single(&arr, FilterPredicate::NotEq(bv(""))),
+            vec![false, true, true, true, true, true, true, true, false]
+        );
+        assert_eq!(
+            eval_bytes_single(&arr, FilterPredicate::Eq(bv("hi"))),
+            vec![false, true, false, false, false, false, false, false, false]
+        );
+        assert_eq!(
+            eval_bytes_single(&arr, FilterPredicate::Eq(bv("0123456789ab"))),
+            vec![false, false, false, false, true, false, false, false, false]
+        );
+        assert_eq!(
+            eval_bytes_single(&arr, FilterPredicate::NotEq(bv("0123456789ab"))),
+            vec![true, true, true, true, false, true, true, true, false]
+        );
+        // Long out-of-line sharing 4-byte prefix and exact length with index 6.
+        assert_eq!(
+            eval_bytes_single(&arr, FilterPredicate::Eq(bv("abcd_long_string_alpha"))),
+            vec![false, false, false, false, false, true, false, false, false]
+        );
+        assert_eq!(
+            eval_bytes_single(&arr, FilterPredicate::NotEq(bv("abcd_long_string_alpha"))),
+            vec![true, true, true, true, true, false, true, true, false]
+        );
+        // Long out-of-line with no match.
+        assert_eq!(
+            eval_bytes_single(&arr, FilterPredicate::Eq(bv("abcd_long_string_gamma"))),
+            vec![false; 9]
+        );
+
+        // Non-null array exercises the `!has_nulls` path.
+        let non_null = StringViewArray::from(vec![
+            "",
+            "0123456789ab",
+            "abcd_long_string_alpha",
+            "abcd_long_string_betax",
+        ]);
+        assert_eq!(
+            eval_bytes_single(&non_null, FilterPredicate::Eq(bv("abcd_long_string_alpha"))),
+            vec![false, false, true, false]
+        );
+        assert_eq!(
+            eval_bytes_single(&non_null, FilterPredicate::Eq(bv("0123456789ab"))),
+            vec![false, true, false, false]
+        );
+    }
+
+    #[test]
+    fn string_view_starts_with_ends_with_contains_and_fallbacks() {
+        let arr = sample_string_view();
+        let sw = |p: &str, ci: bool| FilterPredicate::StartsWith {
+            prefix: p.as_bytes().to_vec(),
+            ignore_ascii_case: ci,
+        };
+        let ew = |s: &str, ci: bool| FilterPredicate::EndsWith {
+            suffix: s.as_bytes().to_vec(),
+            ignore_ascii_case: ci,
+        };
+        let ct = |n: &str, ci: bool| FilterPredicate::Contains {
+            needle: n.as_bytes().to_vec(),
+            ignore_ascii_case: ci,
+        };
+
+        // StartsWith: empty, <=4, 5..=12 inline & out-of-line, exact 12, >12.
+        assert_eq!(
+            eval_bytes_single(&arr, sw("", false)),
+            vec![true, true, true, true, true, true, true, true, false]
+        );
+        assert_eq!(
+            eval_bytes_single(&arr, sw("ab", false)),
+            vec![false, false, true, true, false, true, true, false, false]
+        );
+        assert_eq!(
+            eval_bytes_single(&arr, sw("abcd", false)),
+            vec![false, false, true, true, false, true, true, false, false]
+        );
+        assert_eq!(
+            eval_bytes_single(&arr, sw("abcdef", false)),
+            vec![false, false, false, true, false, false, false, false, false]
+        );
+        assert_eq!(
+            eval_bytes_single(&arr, sw("abcd_long", false)),
+            vec![false, false, false, false, false, true, true, false, false]
+        );
+        assert_eq!(
+            eval_bytes_single(&arr, sw("0123456789ab", false)),
+            vec![false, false, false, false, true, false, false, false, false]
+        );
+        assert_eq!(
+            eval_bytes_single(&arr, sw("abcd_long_string_a", false)),
+            vec![false, false, false, false, false, true, false, false, false]
+        );
+
+        // EndsWith & Contains.
+        assert_eq!(
+            eval_bytes_single(&arr, ew("", false)),
+            vec![true, true, true, true, true, true, true, true, false]
+        );
+        assert_eq!(
+            eval_bytes_single(&arr, ew("alpha", false)),
+            vec![false, false, false, false, false, true, false, true, false]
+        );
+        assert_eq!(
+            eval_bytes_single(&arr, ew("9ab", false)),
+            vec![false, false, false, false, true, false, false, false, false]
+        );
+        assert_eq!(
+            eval_bytes_single(&arr, ct("", false)),
+            vec![true, true, true, true, true, true, true, true, false]
+        );
+        assert_eq!(
+            eval_bytes_single(&arr, ct("long_string", false)),
+            vec![false, false, false, false, false, true, true, true, false]
+        );
+        assert_eq!(
+            eval_bytes_single(&arr, ct("456", false)),
+            vec![false, false, false, false, true, false, false, false, false]
+        );
+
+        // Fallback paths: ignore_ascii_case, Gt, In.
+        assert_eq!(
+            eval_bytes_single(&arr, sw("ABCD", true)),
+            vec![false, false, true, true, false, true, true, false, false]
+        );
+        assert_eq!(
+            eval_bytes_single(
+                &arr,
+                FilterPredicate::Gt(FilterValue::ByteArray(b"hi".to_vec()))
+            ),
+            vec![false, false, false, false, false, false, false, true, false]
+        );
+        assert_eq!(
+            eval_bytes_single(
+                &arr,
+                FilterPredicate::In(vec![
+                    FilterValue::ByteArray(b"hi".to_vec()),
+                    FilterValue::ByteArray(b"wxyz_long_string_alpha".to_vec()),
+                ])
+            ),
+            vec![false, true, false, false, false, false, false, true, false]
+        );
+    }
+
+    #[test]
+    fn string_view_preserves_prefiltered_false_slots() {
+        let arr = sample_string_view();
+        // Pre-mask out indices 0, 2, 4, 5, 7 (leaving 1, 3, 6, 8 active).
+        let base_mask = vec![false, true, false, true, false, false, true, false, true];
+        let bv = |s: &str| FilterValue::ByteArray(s.as_bytes().to_vec());
+
+        assert_eq!(
+            eval_with_mask(&arr, FilterPredicate::Eq(bv("hi")), base_mask.clone()),
+            vec![false, true, false, false, false, false, false, false, false]
+        );
+        assert_eq!(
+            eval_with_mask(&arr, FilterPredicate::NotEq(bv("hi")), base_mask.clone()),
+            vec![false, false, false, true, false, false, true, false, false]
+        );
+        assert_eq!(
+            eval_with_mask(
+                &arr,
+                FilterPredicate::Eq(bv("abcd_long_string_alpha")),
+                base_mask.clone()
+            ),
+            vec![false; 9]
+        );
+        assert_eq!(
+            eval_with_mask(
+                &arr,
+                FilterPredicate::NotEq(bv("abcd_long_string_alpha")),
+                base_mask.clone()
+            ),
+            vec![false, true, false, true, false, false, true, false, false]
+        );
+        for pred in [
+            FilterPredicate::StartsWith {
+                prefix: Vec::new(),
+                ignore_ascii_case: false,
+            },
+            FilterPredicate::EndsWith {
+                suffix: Vec::new(),
+                ignore_ascii_case: false,
+            },
+            FilterPredicate::Contains {
+                needle: Vec::new(),
+                ignore_ascii_case: false,
+            },
+        ] {
+            assert_eq!(
+                eval_with_mask(&arr, pred, base_mask.clone()),
+                vec![false, true, false, true, false, false, true, false, false]
+            );
+        }
+        assert_eq!(
+            eval_with_mask(
+                &arr,
+                FilterPredicate::StartsWith {
+                    prefix: b"ab".to_vec(),
+                    ignore_ascii_case: false,
+                },
+                base_mask.clone()
+            ),
+            vec![false, false, false, true, false, false, true, false, false]
+        );
+        assert_eq!(
+            eval_with_mask(
+                &arr,
+                FilterPredicate::StartsWith {
+                    prefix: b"abcd_long_string_b".to_vec(),
+                    ignore_ascii_case: false,
+                },
+                base_mask
+            ),
+            vec![false, false, false, false, false, false, true, false, false]
+        );
+    }
+
+    #[test]
+    fn binary_view_fast_paths_and_prefiltered_mask() {
+        let exact12: &[u8] = b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c";
+        let long_a: &[u8] = b"\xde\xad\xbe\xef_payload_aaaa_01";
+        let long_b: &[u8] = b"\xde\xad\xbe\xef_payload_bbbb_01";
+        let long_c: &[u8] = b"\xca\xfe\xba\xbe_payload_aaaa_01";
+        let arr = BinaryViewArray::from(vec![
+            Some(b"".as_slice()),
+            Some(b"\xde\xad".as_slice()),
+            Some(exact12),
+            Some(long_a),
+            Some(long_b),
+            Some(long_c),
+            None,
+        ]);
+        let bv = |b: &[u8]| FilterValue::ByteArray(b.to_vec());
+
+        assert_eq!(
+            eval_bytes_single(&arr, FilterPredicate::Eq(bv(b""))),
+            vec![true, false, false, false, false, false, false]
+        );
+        assert_eq!(
+            eval_bytes_single(&arr, FilterPredicate::Eq(bv(exact12))),
+            vec![false, false, true, false, false, false, false]
+        );
+        assert_eq!(
+            eval_bytes_single(&arr, FilterPredicate::Eq(bv(long_a))),
+            vec![false, false, false, true, false, false, false]
+        );
+        assert_eq!(
+            eval_bytes_single(&arr, FilterPredicate::NotEq(bv(long_a))),
+            vec![true, true, true, false, true, true, false]
+        );
+        assert_eq!(
+            eval_bytes_single(
+                &arr,
+                FilterPredicate::StartsWith {
+                    prefix: b"\xde\xad".to_vec(),
+                    ignore_ascii_case: false,
+                }
+            ),
+            vec![false, true, false, true, true, false, false]
+        );
+        assert_eq!(
+            eval_bytes_single(
+                &arr,
+                FilterPredicate::StartsWith {
+                    prefix: b"\xde\xad\xbe\xef_pay".to_vec(),
+                    ignore_ascii_case: false,
+                }
+            ),
+            vec![false, false, false, true, true, false, false]
+        );
+        assert_eq!(
+            eval_bytes_single(
+                &arr,
+                FilterPredicate::StartsWith {
+                    prefix: b"\xde\xad\xbe\xef_payload_bb".to_vec(),
+                    ignore_ascii_case: false,
+                }
+            ),
+            vec![false, false, false, false, true, false, false]
+        );
+        assert_eq!(
+            eval_bytes_single(
+                &arr,
+                FilterPredicate::EndsWith {
+                    suffix: b"aaaa_01".to_vec(),
+                    ignore_ascii_case: false,
+                }
+            ),
+            vec![false, false, false, true, false, true, false]
+        );
+        assert_eq!(
+            eval_bytes_single(
+                &arr,
+                FilterPredicate::Contains {
+                    needle: b"payload".to_vec(),
+                    ignore_ascii_case: false,
+                }
+            ),
+            vec![false, false, false, true, true, true, false]
+        );
+
+        let pre_mask = vec![true, false, true, false, true, false, true];
+        assert_eq!(
+            eval_with_mask(
+                &arr,
+                FilterPredicate::Contains {
+                    needle: b"payload".to_vec(),
+                    ignore_ascii_case: false,
+                },
+                pre_mask
+            ),
+            vec![false, false, false, false, true, false, false]
         );
     }
 }

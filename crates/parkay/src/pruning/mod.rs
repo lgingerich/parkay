@@ -23,6 +23,7 @@ pub use column_index::ColumnIndex;
 pub use offset_index::{OffsetIndex, PageLocation};
 pub use predicate::{FloatOrder, Predicate, PruneResult, Value, bytes_contains, bytes_like_match};
 pub use stats::{ColumnPruner, PageSelection};
+pub use trust::can_trust_statistics_bounds;
 
 /// Ceiling on upfront element reservations before decoding a Thrift list.
 ///

@@ -227,6 +227,48 @@ impl std::fmt::Debug for CompiledBatchPredicate {
     }
 }
 
+const fn is_variable_byte_type(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+    )
+}
+
+fn single_predicate_cost(deferred: &DeferredPredicate, is_variable: bool) -> u8 {
+    use crate::filter::FilterPredicate;
+
+    match &deferred.predicate {
+        FilterPredicate::IsNull | FilterPredicate::IsNotNull => 0,
+        FilterPredicate::Eq(_)
+        | FilterPredicate::NotEq(_)
+        | FilterPredicate::Lt(_)
+        | FilterPredicate::LtEq(_)
+        | FilterPredicate::Gt(_)
+        | FilterPredicate::GtEq(_)
+        | FilterPredicate::Between { .. } => u8::from(is_variable),
+        FilterPredicate::In(list) => u8::from(is_variable || list.len() > 8),
+        FilterPredicate::StartsWith { .. } | FilterPredicate::EndsWith { .. } => 1,
+        FilterPredicate::Contains { .. }
+        | FilterPredicate::Like { .. }
+        | FilterPredicate::EqIgnoreAsciiCase(_)
+        | FilterPredicate::NotEqIgnoreAsciiCase(_)
+        | FilterPredicate::InIgnoreAsciiCase(_) => 2,
+    }
+}
+
+fn deferred_filter_cost(predicates: &[DeferredPredicate], is_variable: bool) -> u8 {
+    predicates
+        .iter()
+        .map(|p| single_predicate_cost(p, is_variable))
+        .min()
+        .unwrap_or(3)
+}
+
 /// Unified late-materialization filter plan mapping projected filter leaves to dense window
 /// slot indices.
 #[derive(Debug, Default)]
@@ -546,16 +588,26 @@ impl RowGroupDecoder {
         mut self,
         filters: Vec<(u32, Vec<DeferredPredicate>)>,
     ) -> Self {
-        for (col_idx, predicates) in filters {
+        for (col_idx, mut predicates) in filters {
             let leaf_pos = self.leaves.iter().position(|l| l.column_index == col_idx);
             debug_assert!(
                 leaf_pos.is_some(),
                 "deferred filter column {col_idx} must be projected"
             );
             if let Some(leaf_pos) = leaf_pos {
+                let is_variable = is_variable_byte_type(self.plan.leaves()[leaf_pos].value_type());
+                if predicates.len() > 1 {
+                    predicates.sort_by_key(|p| single_predicate_cost(p, is_variable));
+                }
                 self.deferred_plan.add_deferred_filter(leaf_pos, predicates);
             }
         }
+        // Evaluate cheap fixed-width/equality filters before expensive string substring/LIKE
+        // scans so selective numeric or TopK dynamic filters reject rows first.
+        self.deferred_plan.deferred_filters.sort_by_key(|f| {
+            let is_variable = is_variable_byte_type(self.plan.leaves()[f.leaf_pos].value_type());
+            deferred_filter_cost(&f.predicates, is_variable)
+        });
         self
     }
 
@@ -590,12 +642,17 @@ impl RowGroupDecoder {
         Ok(self)
     }
 
-    /// Returns `true` if any deferred filters or [`BatchPredicate`]s are attached
-    /// to this decoder.
+    /// Returns `true` if any active deferred filters or non-noop [`BatchPredicate`]s are
+    /// attached to this decoder (justifying two-phase lazy payload I/O).
     #[cfg(feature = "async")]
     #[must_use]
-    pub(crate) const fn has_deferred_filters(&self) -> bool {
-        !self.deferred_plan.is_empty()
+    pub(crate) fn has_deferred_filters(&self) -> bool {
+        !self.deferred_plan.deferred_filters.is_empty()
+            || self
+                .deferred_plan
+                .batch_predicates
+                .iter()
+                .any(|bp| !bp.compiled.predicate.is_noop())
     }
 
     /// Returns `true` if a row-selection bitmask is attached to this decoder.
