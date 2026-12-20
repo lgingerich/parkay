@@ -1,7 +1,7 @@
 //! Per-page CRC-32 checksum verification and skip interaction tests.
 
 use parkay::Limits;
-use parkay::column::{
+use parkay::read::column::{
     ChunkBytes, Codecs, ColumnOutput, ColumnReader, PageError, ReadError, ReadOptions, Stopped,
 };
 use parquet::data_type::Int32Type;
@@ -51,7 +51,7 @@ fn corrupt_page_checksums_are_rejected_unless_disabled() {
                 read_chunk(&file, &col_a, batch_row_count),
                 Err(ReadError::Page {
                     offset,
-                    source: parkay::column::PageReadError::Framing(PageError::Checksum {
+                    source: parkay::read::column::PageReadError::Framing(PageError::Checksum {
                         expected,
                         found,
                     }),
@@ -64,7 +64,7 @@ fn corrupt_page_checksums_are_rejected_unless_disabled() {
                 read_chunk(&file, &col_b, batch_row_count),
                 Err(ReadError::Page {
                     offset,
-                    source: parkay::column::PageReadError::Framing(PageError::Checksum {
+                    source: parkay::read::column::PageReadError::Framing(PageError::Checksum {
                         expected,
                         found,
                     }),
@@ -110,7 +110,7 @@ fn skipping_a_corrupt_checksum_page_reads_the_valid_sibling_page() {
         reader.read(bytes, &mut codecs, &mut partial_out, 10),
         Err(ReadError::Page {
             offset,
-            source: parkay::column::PageReadError::Framing(PageError::Checksum { .. })
+            source: parkay::read::column::PageReadError::Framing(PageError::Checksum { .. })
         }) if offset == col_a.byte_range().start
     ));
 

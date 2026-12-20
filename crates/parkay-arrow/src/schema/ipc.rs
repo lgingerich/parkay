@@ -13,12 +13,11 @@ use base64::Engine as _;
 use base64::alphabet::STANDARD;
 use base64::engine::DecodePaddingMode;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
-use parkay::metadata::Metadata;
 
 use crate::ArrowError;
 
 /// Parquet `FileMetaData.key_value_metadata` key carrying the embedded Arrow IPC schema.
-const ARROW_SCHEMA_KEY: &str = "ARROW:schema";
+pub(crate) const ARROW_SCHEMA_KEY: &str = "ARROW:schema";
 
 /// Upper bound on decoded `"ARROW:schema"` bytes (64 MiB) to bound allocations on
 /// untrusted footers.
@@ -33,23 +32,11 @@ const BASE64_ENGINE: GeneralPurpose = GeneralPurpose::new(
     GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
 );
 
-/// Extracts and decodes the embedded `"ARROW:schema"` from `metadata`, if present.
+/// Decodes a Base64-encoded `"ARROW:schema"` value string into an Arrow [`Schema`].
 ///
-/// Returns `Ok(None)` when the footer carries no `"ARROW:schema"` entry (or an empty
-/// value). Returns `Err(ArrowError::InvalidArrowSchema)` if the entry is present and
-/// malformed.
-pub(crate) fn decode_arrow_schema(metadata: &Metadata) -> Result<Option<Schema>, ArrowError> {
-    let mut encoded: Option<&str> = None;
-    for kv in metadata.key_value_metadata() {
-        let kv = kv?;
-        if kv.key() == ARROW_SCHEMA_KEY {
-            encoded = kv.value();
-            break;
-        }
-    }
-    let Some(encoded) = encoded else {
-        return Ok(None);
-    };
+/// Returns `Ok(None)` when `encoded` is empty. Returns `Err(ArrowError::InvalidArrowSchema)`
+/// if the entry is malformed.
+pub(crate) fn decode_arrow_schema_base64(encoded: &str) -> Result<Option<Schema>, ArrowError> {
     if encoded.is_empty() {
         return Ok(None);
     }

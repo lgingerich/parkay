@@ -6,8 +6,8 @@
 //! pages, parquet-testing's files (against arrow-rs and their CSV), and the pages a
 //! column's type does not allow.
 
-use parkay::column::{ReadError, ReadOptions, ValuesLayout};
-use parkay::metadata::{Encoding, PhysicalType};
+use parkay::read::column::{ReadError, ReadOptions, ValuesLayout};
+use parkay::types::{Encoding, PhysicalType};
 use parquet::basic::{Compression, Encoding as ArrowEncoding};
 use parquet::data_type::{ByteArray, FixedLenByteArray, Int96};
 use parquet::file::properties::{WriterPropertiesBuilder, WriterVersion};
@@ -286,18 +286,18 @@ fn a_delta_page_in_a_column_whose_type_does_not_allow_it_is_an_error() {
         let file = with_first_page_claimed(&written, &chunk, 100, DELTA_BINARY_PACKED);
         let expected = ReadError::Page {
             offset: chunk.byte_range().start,
-            source: parkay::column::PageReadError::EncodingNotAllowed {
+            source: parkay::read::column::PageReadError::EncodingNotAllowed {
                 encoding: Encoding::DeltaBinaryPacked,
             },
         };
         let result = read_rows(&file, &chunk, 10, 1 << 16, ReadOptions::new());
         assert_eq!(result, Err(expected), "{:?}", chunk.physical_type());
         // A skip reads the header too, and turns the page away alike.
-        let mut reader = parkay::column::ColumnReader::new();
+        let mut reader = parkay::read::column::ColumnReader::new();
         reader.begin(&chunk, &parkay::Limits::new(), ReadOptions::new());
         let skipped = reader.skip(
-            parkay::column::ChunkBytes::new(&file, 0),
-            &mut parkay::column::Codecs::new(),
+            parkay::read::column::ChunkBytes::new(&file, 0),
+            &mut parkay::read::column::Codecs::new(),
             10,
         );
         assert_eq!(skipped, Err(expected));

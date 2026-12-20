@@ -3,9 +3,9 @@
 //! trailing-byte checks, V1 `BIT_PACKED` levels, malformed section errors, and chunks
 //! whose physical type does not allow `ALP`.
 
-use parkay::column::{Codecs, ColumnOutput, ReadError, ReadOptions, RowSelectionMut};
 use parkay::errors::AlpError;
-use parkay::pruning::{Predicate, Value};
+use parkay::read::column::{Codecs, ColumnOutput, ReadError, ReadOptions, RowSelectionMut};
+use parkay::read::pruning::{Predicate, Value};
 
 use super::support::{
     CHUNK_OFFSET, CODEC_UNCOMPRESSED, ColumnSpec, LEVELS, TYPE_DOUBLE, TYPE_FLOAT, pack_lsb_u64,
@@ -222,7 +222,7 @@ fn read_alp(
 const fn alp_error(source: AlpError) -> ReadError {
     ReadError::Page {
         offset: CHUNK_OFFSET,
-        source: parkay::column::PageReadError::Alp(source),
+        source: parkay::read::column::PageReadError::Alp(source),
     }
 }
 
@@ -363,7 +363,7 @@ fn all_null_pages_accept_empty_and_zero_header_and_reject_trailing_bytes() {
             ),
             Err(ReadError::Page {
                 offset: CHUNK_OFFSET,
-                source: parkay::column::PageReadError::ValuesSize {
+                source: parkay::read::column::PageReadError::ValuesSize {
                     values: 6,
                     expected: 7,
                     found: 8,

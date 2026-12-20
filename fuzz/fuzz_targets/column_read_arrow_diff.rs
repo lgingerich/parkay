@@ -21,15 +21,16 @@ mod common;
 use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
 use parkay::Limits;
-use parkay::column::{
+use parkay::page::{PageKind, page_header_decode};
+use parkay::read::column::{
     AncestorOutput, AncestorState, Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader,
     OutputBuffer, OutputState, ReadError, ReadOptions, Stopped, ValuesLayout,
 };
-use parkay::metadata::{
-    ChunkFacts, ChunkSlot, Columns, Encoding, LogicalType, Node, Opened, PhysicalType, Repetition,
+use parkay::read::metadata::{
+    ChunkFacts, ChunkSlot, Columns, Encoding, LogicalType, Opened, PhysicalType, Repetition,
     Request, open,
 };
-use parkay::page::{PageKind, page_header_decode};
+use parkay::schema::Node;
 use parkay::thrift::{CompactReader, ElementType};
 use parquet::column::reader::{ColumnReader as ArrowColumnReader, get_typed_column_reader};
 use parquet::data_type::{

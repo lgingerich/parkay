@@ -21,8 +21,8 @@ use arrow_buffer::{IntervalDayTime, IntervalMonthDayNano, i256};
 use arrow_schema::{DataType, Field, IntervalUnit, Schema, TimeUnit};
 use bytes::Bytes;
 use parkay::Limits;
-use parkay::column::BinaryLayout;
-use parkay::metadata::{Opened, open};
+use parkay::read::column::BinaryLayout;
+use parkay::read::metadata::{Opened, open};
 use parkay_arrow::{
     ArrowSchemaOptions, ArrowSchemaPlan, FileChunkReader, ParquetRecordBatchReaderBuilder,
     Projection, RowGroupDecoder,
@@ -1143,7 +1143,7 @@ fn ergonomic_builders_projections_sources_and_validation() {
 
 #[test]
 fn ergonomic_projections_sources_and_filter_conversions() {
-    use parkay::pruning::Value;
+    use parkay::read::pruning::Value;
     use parkay_arrow::{ChunkDataSource, ColumnFilter, FilterValue, RowFilter, RowGroupDecoder};
 
     let batch = make_flat_batch(50);
@@ -1203,7 +1203,7 @@ fn ergonomic_projections_sources_and_filter_conversions() {
     let batch_from_arc = decoder2.next_batch(&arc_bytes, 16).unwrap().unwrap();
     assert_eq!(batch_from_bytes, batch_from_arc);
 
-    // 5. Integer `From` impls on `FilterValue` and `parkay::pruning::Value`, and `RowFilter` traits.
+    // 5. Integer `From` impls on `FilterValue` and `parkay::read::pruning::Value`, and `RowFilter` traits.
     assert_eq!(FilterValue::from(-5_i8), FilterValue::Int32(-5));
     assert_eq!(FilterValue::from(-500_i16), FilterValue::Int32(-500));
     assert_eq!(FilterValue::from(200_u8), FilterValue::Int32(200));

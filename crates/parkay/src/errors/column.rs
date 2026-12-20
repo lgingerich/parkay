@@ -128,7 +128,7 @@ pub enum PageReadError {
     #[error(transparent)]
     Alp(#[from] AlpError),
     /// A `BYTE_ARRAY` page contains invalid UTF-8 when
-    /// [`ReadOptions::validate_utf8`](crate::column::ReadOptions::validate_utf8) is enabled.
+    /// [`ReadOptions::validate_utf8`](crate::read::column::ReadOptions::validate_utf8) is enabled.
     #[error("contains invalid UTF-8")]
     InvalidUtf8,
     /// A `BYTE_ARRAY` decimal is longer than the integer its column's precision converts
@@ -177,7 +177,7 @@ pub enum ReadError {
         /// Values the chunk still owed.
         left: u64,
     },
-    /// The output would hold more rows than [`ColumnOutput::row_count`](crate::column::ColumnOutput::row_count),
+    /// The output would hold more rows than [`ColumnOutput::row_count`](crate::read::column::ColumnOutput::row_count),
     /// a `u32`, counts.
     #[error("the output would hold {rows} rows, past the {} it counts", u32::MAX)]
     RowsBeyondLimit {
@@ -193,8 +193,8 @@ pub enum ReadError {
         found: u64,
     },
     /// The column's values are variable-width
-    /// ([`ValuesLayout::Variable`](crate::column::ValuesLayout::Variable)) and no offsets
-    /// buffer was passed in [`ColumnOutput`](crate::column::ColumnOutput).
+    /// ([`ValuesLayout::Variable`](crate::read::column::ValuesLayout::Variable)) and no offsets
+    /// buffer was passed in [`ColumnOutput`](crate::read::column::ColumnOutput).
     #[error("a variable-width column requires an offsets buffer")]
     OffsetsMissing,
     /// The output already holds more value bytes than an Arrow offset (`i32`) reaches, so
@@ -222,7 +222,7 @@ pub enum ReadError {
         found: u64,
     },
     /// The column is nullable and no validity buffer was passed in
-    /// [`ColumnOutput`](crate::column::ColumnOutput).
+    /// [`ColumnOutput`](crate::read::column::ColumnOutput).
     #[error("a nullable column requires a validity buffer")]
     ValidityMissing,
     /// The output's validity buffer cannot hold the rows asked for.
@@ -234,7 +234,7 @@ pub enum ReadError {
         /// Bytes the validity buffer holds.
         found: u64,
     },
-    /// An [`AncestorOutput`](crate::column::AncestorOutput) buffer indexed by rows cannot
+    /// An [`AncestorOutput`](crate::read::column::AncestorOutput) buffer indexed by rows cannot
     /// hold the rows asked for.
     #[error("ancestor buffer {index} holds {found} bytes, and the rows asked for need {needed}")]
     AncestorTooSmall {
@@ -246,11 +246,11 @@ pub enum ReadError {
         /// Bytes the buffer holds.
         found: u64,
     },
-    /// An [`AncestorOutput`](crate::column::AncestorOutput)'s levels are outside the
+    /// An [`AncestorOutput`](crate::read::column::AncestorOutput)'s levels are outside the
     /// chunk's: its node's depth is above the chunk's
-    /// [`repetition_level_max`](crate::column::Chunk::repetition_level_max) (or, for
+    /// [`repetition_level_max`](crate::read::column::Chunk::repetition_level_max) (or, for
     /// offsets, is not that of a repeated field at all), or its threshold is `0` or above
-    /// the chunk's [`definition_level_max`](crate::column::Chunk::definition_level_max).
+    /// the chunk's [`definition_level_max`](crate::read::column::Chunk::definition_level_max).
     /// The node is not an ancestor of the column read.
     #[error(
         "ancestor buffer {index} (depth {depth}, threshold {threshold}) is outside the \
@@ -265,18 +265,18 @@ pub enum ReadError {
         /// The node's definition level.
         threshold: u8,
     },
-    /// [`ColumnReader::read_dictionary`](crate::column::ColumnReader::read_dictionary) was
+    /// [`ColumnReader::read_dictionary`](crate::read::column::ColumnReader::read_dictionary) was
     /// called on a chunk that is not being read as dictionary codes.
     #[error("dictionary codes are not active for this column chunk")]
     DictionaryCodesNotActive,
-    /// [`ColumnReader::read`](crate::column::ColumnReader::read) was called in
+    /// [`ColumnReader::read`](crate::read::column::ColumnReader::read) was called in
     /// dictionary-codes mode before
-    /// [`ColumnReader::read_dictionary`](crate::column::ColumnReader::read_dictionary)
+    /// [`ColumnReader::read_dictionary`](crate::read::column::ColumnReader::read_dictionary)
     /// finished reading the dictionary page.
     #[error("the chunk's dictionary must be read with read_dictionary before reading codes")]
     DictionaryNotRead,
-    /// A [`RowSelection`](crate::column::RowSelection) or
-    /// [`RowSelectionMut`](crate::column::RowSelectionMut) buffer cannot hold the row
+    /// A [`RowSelection`](crate::read::column::RowSelection) or
+    /// [`RowSelectionMut`](crate::read::column::RowSelectionMut) buffer cannot hold the row
     /// count asked for.
     #[error("the selection buffer holds {found} bytes, and the rows asked for need {needed}")]
     SelectionTooSmall {
@@ -286,7 +286,7 @@ pub enum ReadError {
         found: u64,
     },
     /// Two row selections combined with
-    /// [`RowSelectionMut::and_in_place`](crate::column::RowSelectionMut::and_in_place)
+    /// [`RowSelectionMut::and_in_place`](crate::read::column::RowSelectionMut::and_in_place)
     /// cover different numbers of rows.
     #[error("selection row counts do not match: left has {left}, right has {right}")]
     SelectionLengthMismatch {
@@ -295,7 +295,7 @@ pub enum ReadError {
         /// Rows in the other selection.
         right: u32,
     },
-    /// A [`Predicate`](crate::pruning::Predicate) literal does not match the column's
+    /// A [`Predicate`](crate::read::pruning::Predicate) literal does not match the column's
     /// physical type or `FIXED_LEN_BYTE_ARRAY` byte length.
     #[error("predicate literal of type {found:?} does not match column type {expected:?}")]
     PredicateTypeMismatch {
@@ -304,7 +304,7 @@ pub enum ReadError {
         /// The predicate literal's Parquet physical type.
         found: PhysicalType,
     },
-    /// An [`OffsetIndex`](crate::pruning::OffsetIndex) page location falls outside the
+    /// An [`OffsetIndex`](crate::index::OffsetIndex) page location falls outside the
     /// column chunk's byte range.
     #[error(
         "offset index page {page} at byte {offset} ({size} bytes) falls outside the column chunk"
@@ -317,7 +317,7 @@ pub enum ReadError {
         /// Serialized size of the page in bytes.
         size: u32,
     },
-    /// An [`OffsetIndex`](crate::pruning::OffsetIndex) disagrees with the column chunk or
+    /// An [`OffsetIndex`](crate::index::OffsetIndex) disagrees with the column chunk or
     /// a decoded page header's row count.
     #[error("offset index page {page} expects {expected_rows} rows, but found {found_rows}")]
     OffsetIndexMismatch {

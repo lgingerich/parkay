@@ -7,8 +7,10 @@
 //! handoff, and the decimals that are turned away or fail to read.
 
 use parkay::Limits;
-use parkay::column::{ChunkError, ColumnReader, ReadError, ReadOptions, Unsupported, ValuesLayout};
-use parkay::metadata::{LogicalType, PhysicalType};
+use parkay::read::column::{
+    ChunkError, ColumnReader, ReadError, ReadOptions, Unsupported, ValuesLayout,
+};
+use parkay::types::{LogicalType, PhysicalType};
 use parquet::basic::{Compression, Encoding};
 use parquet::data_type::{ByteArray, FixedLenByteArray};
 
@@ -244,7 +246,7 @@ fn is_too_wide<T>(result: &Result<T, ReadError>, value_size: u32, value_size_max
     matches!(
         result,
         Err(ReadError::Page {
-            source: parkay::column::PageReadError::DecimalTooWide {
+            source: parkay::read::column::PageReadError::DecimalTooWide {
                 value_size: found,
                 value_size_max: max,
             },

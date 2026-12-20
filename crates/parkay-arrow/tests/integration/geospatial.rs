@@ -9,7 +9,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::{Array, RecordBatch};
 use arrow_schema::DataType;
 use bytes::Bytes;
-use parkay::column::BinaryLayout;
+use parkay::read::column::BinaryLayout;
 use parkay_arrow::{ArrowSchemaOptions, ParquetRecordBatchReaderBuilder};
 
 use crate::support::{concat_batches, read_arrow_rs};

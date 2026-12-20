@@ -5,7 +5,7 @@
 //! (`simdutf8`), skipping, and incremental fetches.
 
 use parkay::Limits;
-use parkay::column::{
+use parkay::read::column::{
     ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadError, ReadOptions, Stopped,
 };
 use parquet::basic::{Compression, Encoding};
@@ -532,7 +532,7 @@ fn assert_utf8_validated(encoding: Encoding) {
             err,
             ReadError::Page {
                 offset: chunk.byte_range().start,
-                source: parkay::column::PageReadError::InvalidUtf8,
+                source: parkay::read::column::PageReadError::InvalidUtf8,
             },
             "{encoding:?} {label}"
         );

@@ -8,7 +8,7 @@
 //! `BYTE_STREAM_SPLIT`, `RLE` (`BOOLEAN`), `DELTA_BINARY_PACKED`,
 //! `DELTA_LENGTH_BYTE_ARRAY`, or `DELTA_BYTE_ARRAY`, V1 and V2 data pages, uncompressed
 //! or compressed with Snappy, Zstd, LZ4 raw, gzip, or Brotli, with or without per-page
-//! CRC-32 checksums, which is what `parkay::column` reads.
+//! CRC-32 checksums, which is what `parkay::read::column` reads.
 
 use std::ops::RangeInclusive;
 use std::sync::Arc;

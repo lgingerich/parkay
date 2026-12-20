@@ -6,17 +6,17 @@
 use std::sync::Arc;
 
 use parkay::Limits;
-use parkay::column::{
+use parkay::crypto::{AesKey, CryptoError, FileDecryptionProperties, KeyRetriever};
+use parkay::errors::{IndexError, PageError};
+use parkay::index::{BloomFilterHeader, ColumnIndex, OffsetIndex};
+use parkay::read::column::{
     Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, PageReadError, ReadError, ReadOptions,
     RowSelection, Stopped, ValuesLayout,
 };
-use parkay::crypto::{AesKey, CryptoError, FileDecryptionProperties, KeyRetriever};
-use parkay::errors::{IndexError, PageError};
-use parkay::metadata::{
+use parkay::read::metadata::{
     ChunkFacts, ChunkSlot, Columns, ExtractError, FooterError, OpenError, Opened, Request,
     open_encrypted,
 };
-use parkay::pruning::{BloomFilterHeader, ColumnIndex, OffsetIndex};
 
 fn aes128_props() -> FileDecryptionProperties {
     FileDecryptionProperties::new()

@@ -1,8 +1,8 @@
 //! `DELTA_BINARY_PACKED` pages, hand-built: reads and skips from any row, the stream's
 //! count and end held to the page, and the chunks that do not allow the encoding.
 
-use parkay::column::{Codecs, ColumnOutput, ReadError, ReadOptions};
 use parkay::errors::DeltaError;
+use parkay::read::column::{Codecs, ColumnOutput, ReadError, ReadOptions};
 
 use super::support::{
     CHUNK_OFFSET, ColumnSpec, DeltaStream, DeltaType, LEVELS, v2_values_page, wrap_raw_chunk,
@@ -70,7 +70,7 @@ fn read_delta(
 const fn delta_error(source: DeltaError) -> ReadError {
     ReadError::Page {
         offset: CHUNK_OFFSET,
-        source: parkay::column::PageReadError::Delta(source),
+        source: parkay::read::column::PageReadError::Delta(source),
     }
 }
 
@@ -175,7 +175,7 @@ fn a_delta_stream_ends_with_its_pages_values() {
     let found = u32::try_from(stream.len() + 1).unwrap();
     let size_error = Err(ReadError::Page {
         offset: CHUNK_OFFSET,
-        source: parkay::column::PageReadError::ValuesSize {
+        source: parkay::read::column::PageReadError::ValuesSize {
             values: 10,
             expected: size,
             found,

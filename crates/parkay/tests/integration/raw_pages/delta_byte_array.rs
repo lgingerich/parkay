@@ -4,8 +4,8 @@
 //! and the section's end held to the page, malformed sections, and the chunks that do
 //! not allow the encoding.
 
-use parkay::column::{Codecs, ColumnOutput, ReadError, ReadOptions, Stopped};
 use parkay::errors::{DeltaByteArrayError, DeltaError};
+use parkay::read::column::{Codecs, ColumnOutput, ReadError, ReadOptions, Stopped};
 
 use super::support::{
     ByteArrayRead, CHUNK_OFFSET, ColumnSpec, LEVELS, encode_delta_byte_array,
@@ -178,7 +178,7 @@ fn a_full_buffer_asks_for_the_rebuilt_bytes_left_in_the_page() {
     assert_eq!(
         progress.stopped(),
         Stopped::OutputFull {
-            buffer: parkay::column::OutputBuffer::Values,
+            buffer: parkay::read::column::OutputBuffer::Values,
             needed: 4800,
         }
     );
@@ -290,7 +290,7 @@ fn a_decimal_after_a_skipped_one_too_wide_decodes_and_one_read_is_an_error() {
         wide_reader.read(bytes, &mut codecs, &mut wide_output, 2),
         Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            source: parkay::column::PageReadError::DecimalTooWide {
+            source: parkay::read::column::PageReadError::DecimalTooWide {
                 value_size: 20,
                 value_size_max: 16,
             },
@@ -307,7 +307,9 @@ fn a_decimal_after_a_skipped_one_too_wide_decodes_and_one_read_is_an_error() {
         truncated_reader.read(truncated_raw.bytes(), &mut codecs, &mut truncated_output, 2),
         Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            source: parkay::column::PageReadError::DeltaByteArray(DeltaByteArrayError::Truncated),
+            source: parkay::read::column::PageReadError::DeltaByteArray(
+                DeltaByteArrayError::Truncated
+            ),
         })
     );
 }
@@ -320,7 +322,8 @@ fn malformed_sections_and_invalid_utf8_are_errors() {
             source,
         })
     };
-    let values_error = |source| page_err(parkay::column::PageReadError::DeltaByteArray(source));
+    let values_error =
+        |source| page_err(parkay::read::column::PageReadError::DeltaByteArray(source));
     let cases = [
         (
             encode_delta_byte_array_lengths(&[0, 5], &[2, 1], b"abc"),
@@ -378,7 +381,7 @@ fn malformed_sections_and_invalid_utf8_are_errors() {
     trailing.push(b'X');
     assert_eq!(
         read_byte_arrays(&dba_page(2, 0, &[], &trailing), 2, read(false, 0, 2, 64)),
-        page_err(parkay::column::PageReadError::ValuesSize {
+        page_err(parkay::read::column::PageReadError::ValuesSize {
             values: 2,
             expected: size_read,
             found: u32::try_from(trailing.len()).unwrap(),
@@ -389,7 +392,7 @@ fn malformed_sections_and_invalid_utf8_are_errors() {
     let short = dba_page(3, 0, &[], &encode_delta_byte_array(&[b"ab", b"abc"]));
     assert_eq!(
         read_byte_arrays(&short, 3, read(false, 0, 3, 64)),
-        page_err(parkay::column::PageReadError::Delta(
+        page_err(parkay::read::column::PageReadError::Delta(
             DeltaError::ValueCount {
                 value_count: 2,
                 read: 3,
@@ -401,7 +404,7 @@ fn malformed_sections_and_invalid_utf8_are_errors() {
     let bad_utf8 = dba_page(2, 0, &[], &encode_delta_byte_array(&[b"ok", &[0xFF, 0xFE]]));
     assert_eq!(
         read_byte_arrays(&bad_utf8, 2, read(false, 0, 2, 64)),
-        page_err(parkay::column::PageReadError::InvalidUtf8)
+        page_err(parkay::read::column::PageReadError::InvalidUtf8)
     );
     let unvalidated = ByteArrayRead {
         validate_utf8: false,

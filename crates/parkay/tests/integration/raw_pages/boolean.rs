@@ -2,9 +2,9 @@
 //! bit-size bounds, rejected dictionaries, RLE length prefix and stream-end checks,
 //! malformed streams, and levels offset validation.
 
-use parkay::column::{Codecs, ColumnOutput, ReadError, ReadOptions, Stopped};
 use parkay::errors::RleError;
-use parkay::metadata::Encoding;
+use parkay::read::column::{Codecs, ColumnOutput, ReadError, ReadOptions, Stopped};
+use parkay::types::Encoding;
 
 use super::support::{
     CHUNK_OFFSET, ColumnSpec, LEVELS, V2HeaderSpec, dict_page_header, v2_encoded_page_header,
@@ -58,7 +58,7 @@ fn a_required_boolean_page_holds_exactly_its_bytes_of_bits() {
             read_boolean_page(&boolean_v2_page(20, body), 20, false),
             Err(ReadError::Page {
                 offset: CHUNK_OFFSET,
-                source: parkay::column::PageReadError::ValuesSize {
+                source: parkay::read::column::PageReadError::ValuesSize {
                     values: 20,
                     expected: 3,
                     found,
@@ -86,7 +86,7 @@ fn a_nullable_boolean_page_holds_no_more_than_its_values_bits() {
     let size_error = |expected, found| {
         Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            source: parkay::column::PageReadError::ValuesSize {
+            source: parkay::read::column::PageReadError::ValuesSize {
                 values: 10,
                 expected,
                 found,
@@ -114,7 +114,7 @@ fn a_nullable_boolean_page_holds_no_more_than_its_values_bits() {
         read_boolean_page(&all_null, 10, true),
         Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            source: parkay::column::PageReadError::ValuesSize {
+            source: parkay::read::column::PageReadError::ValuesSize {
                 values: 0,
                 expected: 0,
                 found: 1,
@@ -130,7 +130,7 @@ fn a_dictionary_in_a_boolean_chunk_is_an_error() {
     dictionary.extend_from_slice(&boolean_v2_page(8, &[0xFF]));
     let unexpected = ReadError::Page {
         offset: CHUNK_OFFSET,
-        source: parkay::column::PageReadError::UnexpectedDictionary,
+        source: parkay::read::column::PageReadError::UnexpectedDictionary,
     };
     assert_eq!(read_boolean_page(&dictionary, 8, false), Err(unexpected));
     let raw = wrap_raw_chunk(&dictionary, 8, ColumnSpec::boolean());
@@ -156,7 +156,7 @@ fn a_dictionary_in_a_boolean_chunk_is_an_error() {
         read_boolean_page(&encoded, 8, false),
         Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            source: parkay::column::PageReadError::EncodingNotAllowed {
+            source: parkay::read::column::PageReadError::EncodingNotAllowed {
                 encoding: Encoding::RleDictionary,
             },
         })
@@ -258,7 +258,7 @@ fn read_rle(
 const fn rle_error(source: RleError) -> ReadError {
     ReadError::Page {
         offset: CHUNK_OFFSET,
-        source: parkay::column::PageReadError::Rle(source),
+        source: parkay::read::column::PageReadError::Rle(source),
     }
 }
 
@@ -299,7 +299,7 @@ fn rle_pages_read_and_skip_from_any_row() {
                 } else {
                     Err(ReadError::Page {
                         offset: CHUNK_OFFSET,
-                        source: parkay::column::PageReadError::LevelsInvalid,
+                        source: parkay::read::column::PageReadError::LevelsInvalid,
                     })
                 };
                 assert_eq!(
@@ -338,7 +338,7 @@ fn a_page_of_nulls_stores_no_stream_or_an_empty_one() {
         read_rle(&no_stream, 10, true, 0, 4),
         Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            source: parkay::column::PageReadError::ValuesSize {
+            source: parkay::read::column::PageReadError::ValuesSize {
                 values: 10,
                 expected: 4,
                 found: 0,
@@ -348,7 +348,7 @@ fn a_page_of_nulls_stores_no_stream_or_an_empty_one() {
     // A stream that holds anything, or a section that is not an empty stream's length.
     let size_error = |expected, found| ReadError::Page {
         offset: CHUNK_OFFSET,
-        source: parkay::column::PageReadError::ValuesSize {
+        source: parkay::read::column::PageReadError::ValuesSize {
             values: 10,
             expected,
             found,
@@ -367,7 +367,7 @@ fn a_page_of_nulls_stores_no_stream_or_an_empty_one() {
         read_rle(&page, 10, true, 0, 10),
         Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            source: parkay::column::PageReadError::ValuesSize {
+            source: parkay::read::column::PageReadError::ValuesSize {
                 values: 10,
                 expected: 5,
                 found: 4,
@@ -380,7 +380,7 @@ fn a_page_of_nulls_stores_no_stream_or_an_empty_one() {
 fn the_length_prefix_is_the_rest_of_the_section() {
     let size_error = |expected, found| ReadError::Page {
         offset: CHUNK_OFFSET,
-        source: parkay::column::PageReadError::ValuesSize {
+        source: parkay::read::column::PageReadError::ValuesSize {
             values: 10,
             expected,
             found,
@@ -429,7 +429,7 @@ fn the_run_of_the_last_value_ends_the_stream() {
         let section = u32::try_from(stream.len() + 4).unwrap();
         let error = ReadError::Page {
             offset: CHUNK_OFFSET,
-            source: parkay::column::PageReadError::ValuesSize {
+            source: parkay::read::column::PageReadError::ValuesSize {
                 values: 10,
                 expected: 8,
                 found: section,
@@ -448,7 +448,7 @@ fn the_run_of_the_last_value_ends_the_stream() {
         read_rle(&eight_values, 8, false, 0, 8),
         Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            source: parkay::column::PageReadError::ValuesSize {
+            source: parkay::read::column::PageReadError::ValuesSize {
                 values: 8,
                 expected: 7,
                 found: 6,
@@ -494,7 +494,7 @@ fn malformed_streams_are_rle_errors() {
 fn repetition_level_bytes_must_fit_the_page() {
     let levels_invalid = ReadError::Page {
         offset: CHUNK_OFFSET,
-        source: parkay::column::PageReadError::LevelsInvalid,
+        source: parkay::read::column::PageReadError::LevelsInvalid,
     };
     let values = with_length(&TEN_VALUES);
     let size = i32::try_from(values.len()).unwrap();
@@ -521,7 +521,7 @@ fn repetition_level_bytes_must_fit_the_page() {
             let label = format!("nullable {nullable}, sizes {rep_levels_size}, {def_levels_size}");
             let expected = ReadError::Page {
                 offset: CHUNK_OFFSET,
-                source: parkay::column::PageReadError::Framing(
+                source: parkay::read::column::PageReadError::Framing(
                     parkay::errors::PageError::LevelsTruncated {
                         needed: u64::try_from(rep_levels_size).unwrap()
                             + u64::try_from(def_levels_size).unwrap(),

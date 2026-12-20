@@ -19,15 +19,14 @@ use std::sync::Arc;
 use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use parkay::Limits;
-use parkay::column::{
+use parkay::index::{BloomFilter, ColumnIndex, OffsetIndex};
+use parkay::read::column::{
     AncestorOutput, Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadOptions,
     RowSelection, RowSelectionMut, ValuesLayout,
 };
-use parkay::metadata::{ChunkFacts, ChunkSlot, Columns, Opened, Request, Schema, open};
-use parkay::pruning::{
-    BloomFilter, ColumnIndex, ColumnPruner, OffsetIndex, PageSelection, Predicate, PruneResult,
-    Value,
-};
+use parkay::read::metadata::{ChunkFacts, ChunkSlot, Columns, Opened, Request, open};
+use parkay::read::pruning::{ColumnPruner, PageSelection, Predicate, PruneResult, Value};
+use parkay::schema::Schema;
 use parquet::basic::{Compression, Encoding, Type as ArrowType};
 use parquet::bloom_filter::Sbbf;
 use parquet::column::reader::get_typed_column_reader;
@@ -252,7 +251,7 @@ fn build_bloom_fixture() -> BloomFixture {
     let start = loc.offset() as usize;
     let end = start + loc.size().unwrap() as usize;
     let full_bytes = buf[start..end].to_vec();
-    let header = parkay::pruning::BloomFilterHeader::decode(&full_bytes, &limits).unwrap();
+    let header = parkay::index::BloomFilterHeader::decode(&full_bytes, &limits).unwrap();
     let bitset_bytes = full_bytes[header.header_size() as usize..].to_vec();
 
     let mut rng = Rng::new(0xB100_1234);

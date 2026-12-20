@@ -194,7 +194,9 @@ On disk, Parquet requires `[DictPage][DataPage 0][DataPage 1]...` (`dictionary_p
     - `Lz4Raw`: `lzzzz::lz4::compress` into `compress_scratch`, guarding `src.len() <= LZ4_MAX_INPUT_SIZE` (`0x7E00_0000`) against `c_int` truncation; empty payload emits canonical 1-byte `[0x00]`.
     - `Lz4` (Hadoop framing, legacy compat): single-chunk framing per page when `len <= LZ4_MAX_INPUT_SIZE` (`[uncompressed_len BE][compressed_len BE][lz4 block]`), `[0, 0, 0, 0]` for empty payload.
     - `Gzip`: small cache (up to 4 `(CompressionLvl, libdeflater::Compressor)` slots) so mixed-level columns on one thread don't thrash C-heap allocations; default level `6` (`1..=12`).
-    - `Brotli` / `Lzo`: see **Sign-Off Items** below.
+    - `Brotli`: pure-Rust `brotli` crate (re-exporting `brotli-decompressor`) behind the `brotli` feature, configurable `BrotliLevel` (`0..=11`, default `1`).
+    - `Lzo`: pure-Rust `lzokay` with `features = ["decompress", "compress", "alloc"]` behind the `lzo` feature (Hadoop block framing matching `page/codec/lzo.rs`).
+- **All 8 Parquet codecs supported symmetrically** on both read and write (`Uncompressed`, `Snappy`, `Gzip`, `Lzo`, `Brotli`, `Lz4`, `Zstd`, `Lz4Raw`).
 
 #### Page framing & wire accounting (`src/page/wire.rs`, `src/page/body.rs`)
 
@@ -458,11 +460,11 @@ Guarantees 100% compliance with `format/parquet.thrift` and [`docs/subsystems/pr
 
 | Profile | Page Version | Dict Encoding (dict / data) | Default Codec | Allowed Encodings |
 |---|---|---|---|---|
-| `CompatibilityProfile::Portable` | `DataPageV1` | `PLAIN_DICTIONARY` / `PLAIN_DICTIONARY` | `Snappy` | `PLAIN`, `PLAIN_DICTIONARY`, `RLE` (levels) |
-| `CompatibilityProfile::Modern` *(recommended default)* | `DataPageV2` | `PLAIN` / `RLE_DICTIONARY` | `Zstd(3)` | `PLAIN`, `RLE_DICTIONARY`, `RLE` (booleans & levels), `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, `BYTE_STREAM_SPLIT` |
+| `CompatibilityProfile::Portable` *(default — mirrors `arrow-rs`)* | `DataPageV1` | `PLAIN_DICTIONARY` / `PLAIN_DICTIONARY` | `Uncompressed` | `PLAIN`, `PLAIN_DICTIONARY`, `RLE` (levels) |
+| `CompatibilityProfile::Modern` | `DataPageV2` | `PLAIN` / `RLE_DICTIONARY` | `Zstd(3)` | `PLAIN`, `RLE_DICTIONARY`, `RLE` (booleans & levels), `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, `BYTE_STREAM_SPLIT` |
 | `CompatibilityProfile::Compact` | `DataPageV2` | `PLAIN` / `RLE_DICTIONARY` | `Zstd(3)` | Everything in `Modern` + `ALP` (`FLOAT`/`DOUBLE`) |
 
-*(All three profiles emit `FileMetaData.version = 1` per `parquet.thrift:1410-1413`.)*
+*(All three profiles emit `FileMetaData.version = 1` per `parquet.thrift:1410-1413`. `WriterOptions::new()` defaults to `CompatibilityProfile::Portable` to mirror `arrow-rs` `WriterProperties::default()`, while `parkay-datafusion` inherits DataFusion 56's `TableParquetOptions` default of `Zstd(3)`.)*
 
 #### Nested writer & Dremel validation (`src/write/levels.rs`, Step 11d)
 - **Full Dremel validation:** Validates `def_levels.len() == rep_levels.len()`, `def <= def_max`, `rep <= rep_max`, `count(rep == 0) == input.row_count`, `rep[0] == 0` at chunk start (and row-aligned batches, or documented mid-record continuation), and `LevelValidator`-equivalent legal transitions (`rep >= r` requires `def >= D_r` and previous entry had `def >= D_r`).
@@ -583,17 +585,13 @@ Stacked on branch `feat/writer` in verified, benchmarked increments (`AGENTS.md`
 | **11c** | **Remaining encodings & byte-budgeted selection** | `BYTE_STREAM_SPLIT`, native-width wrapping `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, `RLE` `BOOLEAN` (4B length prefix V1+V2), `ALP` (2-level sampling + page fallback + exact Parquet 2.14 wire layout), V2 skip-unshrunk + incompressible circuit breaker, `write/selector.rs` dual-bounded output-domain selector & `CompatibilityProfile` presets, throughput & size benchmarks vs `arrow-rs` |
 | **11d** | **Nested writer** | `write/levels.rs` Dremel validator & streaming, record-aligned V2 & V1 pages (oversized single records up to `page_size_max`; auto-suppress page index on V1 mid-row split), repeated `OffsetIndex` row accounting, `SizeStatistics` level histograms, nested oracle + `writer_malformed_input` fuzz target |
 | **11e** | **Arrow & DataFusion writers** | `parkay-arrow::write` (complete Arrow 60.2 type mapping, `"PARQUET:field_id"`, `ARROW:schema`, sliced/masked array handling, `ArrowPushEncoder`, `ArrowWriter`, runtime-agnostic `AsyncFileWriter` + `AsyncArrowWriter`, zero-copy `ByteView`/`Dictionary`, optional parallel column encoding) + `parkay-datafusion::write` (`create_writer_physical_plan`, `ParkaySink: FileSink`, `ObjectStoreWriter`, full DF56 `TableParquetOptions` write parity + `sorting_columns`), `benches/arrow_write.rs` |
-| **11f** | **Modular Encryption writer** *(optional follow-up)* | `crypto/` `FileEncryptionProperties` & `ColumnEncryptor` (`AES_GCM_V1`, `AES_GCM_CTR_V1`, signed `PAR1` & encrypted `PARE` footers) behind `encryption` feature |
+| **11f** | **Modular Encryption writer** | `crypto/` `FileEncryptionProperties` & `ColumnEncryptor` (`AES_GCM_V1`, `AES_GCM_CTR_V1`, signed `PAR1` & encrypted `PARE` footers) behind `encryption` feature across `parkay`, `parkay-arrow`, and `parkay-datafusion` |
 
 ---
 
-## Open decisions & sign-off items (before Step 11.0 / 11a coding)
+## Settled decisions (approved 2026-12-20)
 
-Per `AGENTS.md`, the following dependency and default-behavior decisions need user sign-off before implementation begins:
-
-1. **Dependencies (`crates/parkay/Cargo.toml`):**
-   - **Dictionary hashing (`hashbrown` + `foldhash`):** Already evaluated in [`docs/perf/dependencies.md`](../perf/dependencies.md). Approve adding `hashbrown` (`default-features = false`) and `foldhash`?
-   - **Brotli write support:** Keep `brotli-decompressor` and return `WriteError::UnsupportedCodec(Brotli)` *(recommended)*, or replace with the `brotli` crate behind the `brotli` feature?
-   - **LZO write support:** Keep LZO read-only (`WriteError::UnsupportedCodec(Lzo)`) *(recommended)*, or enable `"compress"` on `lzokay`?
-2. **Default `CompatibilityProfile`:** Confirm **`CompatibilityProfile::Modern`** (`DataPageV2`, `Zstd(3)`, `RLE_DICTIONARY` + `DELTA_*` + `BYTE_STREAM_SPLIT`, CRC-32 + page index on, `FileMetaData.version = 1`) as default, or prefer `Portable` (`DataPageV1`, `Snappy`)?
-3. **Branch scope:** Target Steps **11.0 → 11e** on `feat/writer` and leave **11f** (Encryption writer) as a follow-up, or include 11f on the same branch?
+1. **Architecture:** Option B (`common` / `read/` / `write/`) across `parkay`, `parkay-arrow`, and `parkay-datafusion`, enforced by `xtask/src/layers.rs` (Step 11.0).
+2. **Dependencies (`crates/parkay/Cargo.toml`):** Add `hashbrown` (`default-features = false`) and `foldhash` for dictionary hashing; swap `brotli-decompressor` for `brotli` behind `brotli`; enable `"compress"` + `"alloc"` on `lzokay` behind `lzo` so every Parquet codec is supported symmetrically on read and write.
+3. **Default `CompatibilityProfile`:** `CompatibilityProfile::Portable` (`DataPageV1`, `Uncompressed`, `PLAIN_DICTIONARY` + `PLAIN`, `1 MiB` / `20,000` rows, `1M` rows RG, `Page` stats, 64B truncate, `FileMetaData.version = 1`), mirroring `arrow-rs`'s `WriterProperties::default()`. `Modern` and `Compact` are opt-in via `WriterOptions::from_profile(...)`; `parkay-datafusion` honors DataFusion 56's `TableParquetOptions` defaults (`Zstd(3)`).
+4. **Branch scope:** `feat/writer` covers Steps **11.0 → 11f** (including Modular Encryption writer).

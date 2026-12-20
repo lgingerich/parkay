@@ -2,7 +2,7 @@
 //! page of any kind of column.
 
 use parkay::Limits;
-use parkay::column::{ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadOptions, Stopped};
+use parkay::read::column::{ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadOptions, Stopped};
 use parquet::basic::{BrotliLevel, Compression, GzipLevel, ZstdLevel};
 use parquet::file::properties::WriterVersion;
 

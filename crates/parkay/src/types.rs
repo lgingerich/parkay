@@ -165,14 +165,14 @@ pub enum LogicalType {
     /// Planar geospatial features in Well-Known Binary (WKB) format.
     ///
     /// An optional custom CRS string is stored on the schema
-    /// [`Node::crs`](crate::metadata::Node::crs); when absent, the CRS defaults to
+    /// [`Node::crs`](crate::schema::Node::crs); when absent, the CRS defaults to
     /// `"OGC:CRS84"`.
     Geometry,
     /// Geographic geospatial features in Well-Known Binary (WKB) format with explicit
     /// edge interpolation.
     ///
     /// An optional custom CRS string is stored on the schema
-    /// [`Node::crs`](crate::metadata::Node::crs); when absent, the CRS defaults to
+    /// [`Node::crs`](crate::schema::Node::crs); when absent, the CRS defaults to
     /// `"OGC:CRS84"`.
     Geography {
         /// Edge interpolation algorithm (defaults to

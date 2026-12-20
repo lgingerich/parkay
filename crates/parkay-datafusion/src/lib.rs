@@ -57,38 +57,23 @@
     clippy::print_stdout
 )]
 
-mod access_plan;
-mod coercion;
-mod filter;
 mod format;
-mod metrics;
-mod morsel;
 mod options;
-mod projection;
-mod pruning;
-mod reader;
-mod source;
-mod stats;
+pub mod read;
 mod table;
-mod virtual_column;
 
-pub use access_plan::{ParkayAccessPlan, RowGroupAccess};
 pub use format::{ParkayFormat, ParkayFormatFactory};
-pub use metrics::ParkayFileMetrics;
 pub use options::ParkayOptions;
 #[cfg(feature = "encryption")]
 pub use parkay_arrow::{AesKey, CryptoError, FileDecryptionProperties, KeyRetriever};
 #[cfg(feature = "encryption")]
-pub use reader::ParkayEncryptionFactory;
-pub use reader::{
-    DefaultParkayFileReaderFactory, ObjectStoreReader, ParkayFileReaderFactory,
-    ParkayFileSchemaProvider,
+pub use read::ParkayEncryptionFactory;
+pub use read::{
+    DefaultParkayFileReaderFactory, ObjectStoreReader, ParkayAccessPlan, ParkayFileMetrics,
+    ParkayFileReaderFactory, ParkayFileSchemaProvider, ParkaySource, ParkayVirtualColumn,
+    ROW_GROUP_INDEX_EXTENSION_NAME, ROW_NUMBER_EXTENSION_NAME, RowGroupAccess,
 };
-pub use source::ParkaySource;
 pub use table::ParkayTable;
-pub use virtual_column::{
-    ParkayVirtualColumn, ROW_GROUP_INDEX_EXTENSION_NAME, ROW_NUMBER_EXTENSION_NAME,
-};
 
 // Keep public types Send + Sync so DataFusion can share them across execution partitions.
 const _: () = {

@@ -47,7 +47,8 @@ use bench_support::fixtures::Fixture;
 use bench_support::{CONTROL_WORKLOAD, footer_tail, load_footer_fixtures, run_control};
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use parkay::Limits;
-use parkay::metadata::{ChunkFacts, Columns, Metadata, Opened, Request, Schema, open};
+use parkay::read::metadata::{ChunkFacts, Columns, Metadata, Opened, Request, open};
+use parkay::schema::Schema;
 use parquet::file::metadata::{
     ParquetMetaDataOptions, ParquetMetaDataReader, ParquetStatisticsPolicy,
 };

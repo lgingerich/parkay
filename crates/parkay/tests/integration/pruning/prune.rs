@@ -5,15 +5,14 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use parkay::Limits;
-use parkay::column::{
+use parkay::errors::IndexError;
+use parkay::index::{BloomFilter, ColumnIndex, OffsetIndex};
+use parkay::read::column::{
     Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadOptions, Stopped, ValuesLayout,
 };
-use parkay::errors::IndexError;
-use parkay::metadata::{ChunkFacts, ChunkSlot, Columns, Metadata, Node, Request, Schema};
-use parkay::pruning::{
-    BloomFilter, ColumnIndex, ColumnPruner, OffsetIndex, PageSelection, Predicate, PruneResult,
-    Value,
-};
+use parkay::read::metadata::{ChunkFacts, ChunkSlot, Columns, Metadata, Request};
+use parkay::read::pruning::{ColumnPruner, PageSelection, Predicate, PruneResult, Value};
+use parkay::schema::{Node, Schema};
 use parkay::types::{ColumnOrder, LogicalType, PhysicalType};
 use parquet::column::writer::ColumnWriter;
 use parquet::data_type::{ByteArray, FixedLenByteArray};

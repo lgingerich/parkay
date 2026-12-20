@@ -16,7 +16,7 @@ mod common;
 use common::synth::{ByteCursor, ThriftWriter};
 use libfuzzer_sys::fuzz_target;
 use parkay::Limits;
-use parkay::metadata::{ChunkFacts, ChunkSlot, Columns, Opened, Request, open};
+use parkay::read::metadata::{ChunkFacts, ChunkSlot, Columns, Opened, Request, open};
 use parkay::thrift::{CompactReader, ElementType};
 use parquet::file::metadata::ParquetMetaDataReader;
 

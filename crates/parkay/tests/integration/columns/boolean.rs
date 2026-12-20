@@ -5,11 +5,11 @@
 //! `RLE` file; and the encodings turned away.
 
 use parkay::Limits;
-use parkay::column::{
+use parkay::read::column::{
     Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadError, ReadOptions, Stopped,
     ValuesLayout,
 };
-use parkay::metadata::PhysicalType;
+use parkay::types::PhysicalType;
 use parquet::basic::{Compression, Encoding};
 use parquet::data_type::{BoolType, ByteArray};
 use parquet::file::properties::{WriterProperties, WriterPropertiesBuilder, WriterVersion};
@@ -469,8 +469,8 @@ fn an_rle_page_in_a_column_whose_type_does_not_allow_it_is_an_error() {
         let file = with_first_page_claimed(&written, &chunk, 100, 3);
         let expected = ReadError::Page {
             offset: chunk.byte_range().start,
-            source: parkay::column::PageReadError::EncodingNotAllowed {
-                encoding: parkay::metadata::Encoding::Rle,
+            source: parkay::read::column::PageReadError::EncodingNotAllowed {
+                encoding: parkay::types::Encoding::Rle,
             },
         };
         let result = read_rows(&file, &chunk, 10, 1 << 16, ReadOptions::new());

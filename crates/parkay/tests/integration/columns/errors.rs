@@ -3,11 +3,11 @@
 use std::sync::LazyLock;
 
 use parkay::Limits;
-use parkay::column::{
+use parkay::read::column::{
     AncestorOutput, ChunkBytes, Codecs, ColumnOutput, ColumnReader, PageError, ReadError,
     ReadOptions, Stopped, Unsupported,
 };
-use parkay::metadata::CompressionCodec;
+use parkay::types::CompressionCodec;
 use parquet::basic::{BrotliLevel, Compression, GzipLevel, ZstdLevel};
 use parquet::file::properties::WriterVersion;
 use proptest::prelude::*;
@@ -366,8 +366,8 @@ fn what_is_not_read_yet_is_reported_as_unsupported() {
         read_chunk(&bit_packed, &chunk, 10),
         Err(ReadError::Page {
             offset: chunk.byte_range().start,
-            source: parkay::column::PageReadError::Unsupported(Unsupported::Encoding(
-                parkay::metadata::Encoding::BitPacked,
+            source: parkay::read::column::PageReadError::Unsupported(Unsupported::Encoding(
+                parkay::types::Encoding::BitPacked,
             )),
         })
     );
@@ -408,9 +408,9 @@ fn a_page_that_does_not_decompress_is_an_error() {
                 read_chunk(&file, &chunk, batch_row_count),
                 Err(ReadError::Page {
                     offset: range.start,
-                    source: parkay::column::PageReadError::Framing(PageError::Decompression {
-                        codec,
-                    }),
+                    source: parkay::read::column::PageReadError::Framing(
+                        PageError::Decompression { codec }
+                    ),
                 }),
                 "{codec:?} in batches of {batch_row_count}"
             );
@@ -441,7 +441,7 @@ fn a_page_whose_decompressed_size_disagrees_with_its_header_is_an_error() {
             read_chunk(&file, &chunk, batch_row_count),
             Err(ReadError::Page {
                 offset: range.start,
-                source: parkay::column::PageReadError::Framing(PageError::DecompressedSize {
+                source: parkay::read::column::PageReadError::Framing(PageError::DecompressedSize {
                     expected: 1280,
                     found: 1281,
                 }),

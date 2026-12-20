@@ -15,7 +15,7 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use parkay::Limits;
-use parkay::column::BinaryLayout;
+use parkay::read::column::BinaryLayout;
 use parkay_arrow::{ArrowSchemaOptions, DictionaryPolicy, ParquetRecordBatchReaderBuilder};
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::{WriterProperties, WriterVersion};

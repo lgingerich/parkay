@@ -35,9 +35,9 @@ struct ColumnCiphers {
 
 /// Decryption context for one encrypted column chunk in a Parquet file.
 ///
-/// Obtained from [`Metadata::column_decryptor`](crate::metadata::Metadata::column_decryptor)
-/// and passed to [`ColumnReader::begin_encrypted`](crate::column::ColumnReader::begin_encrypted)
-/// and the encrypted decoders in [`crate::pruning`].
+/// Obtained from [`Metadata::column_decryptor`](crate::read::metadata::Metadata::column_decryptor)
+/// and passed to [`ColumnReader::begin_encrypted`](crate::read::column::ColumnReader::begin_encrypted)
+/// and the encrypted decoders in [`crate::index`].
 #[derive(Debug, Clone)]
 pub struct ColumnDecryptor {
     ciphers: Arc<ColumnCiphers>,

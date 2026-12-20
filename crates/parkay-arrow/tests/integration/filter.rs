@@ -1476,10 +1476,10 @@ fn dynamic_row_filter_prunes_later_row_groups_and_merges_static_filter() {
 
 fn decode_rg0_offset_index(
     file_bytes: &Bytes,
-    metadata: &parkay::metadata::Metadata,
+    metadata: &parkay::read::metadata::Metadata,
     col_idx: u32,
-) -> Option<parkay::pruning::OffsetIndex> {
-    use parkay::metadata::{ChunkFacts, ChunkSlot, Columns, PageIndexLocations, Request};
+) -> Option<parkay::index::OffsetIndex> {
+    use parkay::read::metadata::{ChunkFacts, ChunkSlot, Columns, PageIndexLocations, Request};
     let mut facts = ChunkFacts::new();
     let cols = [col_idx];
     let req = Request::new(Columns::Indices(&cols), 0..1).with_page_index_locations();
@@ -1491,7 +1491,7 @@ fn decode_rg0_offset_index(
         })
         .and_then(PageIndexLocations::offset_index)?;
     let raw = file_bytes.get_bytes(oi_loc.offset()..oi_loc.end()).unwrap();
-    let mut oi = parkay::pruning::OffsetIndex::new();
+    let mut oi = parkay::index::OffsetIndex::new();
     oi.decode(
         &raw,
         metadata.row_group_row_count(0).unwrap(),

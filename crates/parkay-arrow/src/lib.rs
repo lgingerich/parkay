@@ -41,40 +41,26 @@
     clippy::print_stdout
 )]
 
-mod array;
-#[cfg(feature = "async")]
-mod async_reader;
-mod decoder;
 mod error;
-mod filter;
-mod metrics;
-mod reader;
+pub mod read;
 mod schema;
-mod selection;
-pub(crate) mod unchecked;
 mod variant;
 
+pub use error::ArrowError;
+#[cfg(feature = "encryption")]
+pub use parkay::crypto::{AesKey, CryptoError, FileDecryptionProperties, KeyRetriever};
+pub use read::{
+    ArrowReaderMetrics, ArrowReaderOptions, ArrowSchemaOptions, ArrowSchemaPlan, BatchPredicate,
+    ChunkDataSource, ChunkReader, ColumnFilter, DictionaryPolicy, DynamicRowFilter,
+    FileChunkReader, FilterPredicate, FilterValue, FloatOrder, ParquetFile, ParquetPushDecoder,
+    ParquetPushDecoderBuilder, ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder,
+    Projection, ReadStep, RowFilter, RowGroupDecoder, RowGroupMorsel, plan_row_group_morsels,
+};
 #[cfg(feature = "async")]
-pub use async_reader::{
+pub use read::{
     AsyncFileReader, BoxFuture, CoalesceConfig, ParquetRecordBatchStream,
     ParquetRecordBatchStreamBuilder,
 };
-pub use decoder::{ChunkDataSource, RowGroupDecoder};
-pub use error::ArrowError;
-pub use filter::{
-    BatchPredicate, ColumnFilter, DynamicRowFilter, FilterPredicate, FilterValue, FloatOrder,
-    RowFilter,
-};
-pub use metrics::ArrowReaderMetrics;
-#[cfg(feature = "encryption")]
-pub use parkay::crypto::{AesKey, CryptoError, FileDecryptionProperties, KeyRetriever};
-pub use reader::{
-    ArrowReaderOptions, ChunkReader, FileChunkReader, ParquetFile, ParquetPushDecoder,
-    ParquetPushDecoderBuilder, ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder, ReadStep,
-    plan_row_group_morsels,
-};
-pub use schema::{ArrowSchemaOptions, ArrowSchemaPlan, DictionaryPolicy, Projection};
-pub use selection::RowGroupMorsel;
 pub use variant::unshred_variant_array;
 
 // Keep public types Send + Sync so callers can move readers/errors freely across threads.

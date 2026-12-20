@@ -9,12 +9,12 @@ use std::sync::Arc;
 use arrow_array::{Array, StringViewArray};
 use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, ScalarBuffer};
 use parkay::Limits;
-use parkay::column::{
+use parkay::read::column::{
     AncestorOutput, BinaryLayout, Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader,
     OutputBuffer, PageReadError, ReadError, ReadOptions, RowSelection, RowSelectionMut, Stopped,
     ViewBuffer,
 };
-use parkay::pruning::{Predicate, Value};
+use parkay::read::pruning::{Predicate, Value};
 use parquet::basic::{Compression, Encoding};
 use parquet::column::writer::ColumnWriter;
 use parquet::data_type::ByteArray;
@@ -300,7 +300,7 @@ fn byte_view_multi_buffer_zero_copy_streaming() {
     let mut validity = vec![0_u8; rows.len().div_ceil(8)];
     let mut finished_buffers: Vec<Vec<u8>> = Vec::new();
     let mut current_buf = vec![0_u8; 128]; // Tiny 128 B data buffer forces multiple buffers.
-    let mut state = parkay::column::OutputState::default();
+    let mut state = parkay::read::column::OutputState::default();
 
     loop {
         let buf_idx = u32::try_from(finished_buffers.len()).unwrap();

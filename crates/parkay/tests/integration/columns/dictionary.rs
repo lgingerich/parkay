@@ -13,11 +13,11 @@ use arrow_array::{
 };
 use arrow_buffer::{Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use parkay::Limits;
-use parkay::column::{
+use parkay::read::column::{
     Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, OutputBuffer, ReadError, ReadOptions,
     Stopped, Unsupported, ValuesLayout,
 };
-use parkay::metadata::{LogicalType, PhysicalType};
+use parkay::types::{LogicalType, PhysicalType};
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::data_type::{
     BoolType, ByteArray, ByteArrayType, DoubleType, FixedLenByteArrayType, FloatType, Int32Type,
@@ -453,7 +453,7 @@ fn dictionary_byte_array_invalid_utf8_rejected_on_load() {
             ReadOptions::new().with_validate_utf8(true),
         ),
         Err(ReadError::Page {
-            source: parkay::column::PageReadError::InvalidUtf8,
+            source: parkay::read::column::PageReadError::InvalidUtf8,
             ..
         })
     ));
@@ -466,7 +466,7 @@ fn dictionary_byte_array_invalid_utf8_rejected_on_load() {
             ReadOptions::new().with_validate_utf8(true),
         ),
         Err(ReadError::Page {
-            source: parkay::column::PageReadError::InvalidUtf8,
+            source: parkay::read::column::PageReadError::InvalidUtf8,
             ..
         })
     ));
@@ -542,7 +542,7 @@ fn assert_zero_copy_string_dict(distinct: usize, expected_width: u32, codecs: &m
     assert_eq!(
         reader
             .dictionary_code_width()
-            .map(parkay::column::DictionaryCodeWidth::bytes),
+            .map(parkay::read::column::DictionaryCodeWidth::bytes),
         Some(expected_width)
     );
     let dict_bytes = usize::try_from(dict_out.values_size()).unwrap();
@@ -639,7 +639,7 @@ fn dictionary_codes_u32_and_zero_copy_arrow_dictionary_array() {
     );
     assert_eq!(
         reader.dictionary_code_width(),
-        Some(parkay::column::DictionaryCodeWidth::U32)
+        Some(parkay::read::column::DictionaryCodeWidth::U32)
     );
 
     let row_count = usize::try_from(chunk.value_count()).unwrap();
@@ -884,7 +884,7 @@ fn booleans_match_arrow_rs(
             true
         }
         Err(ReadError::Page {
-            source: parkay::column::PageReadError::Unsupported(Unsupported::Encoding(_)),
+            source: parkay::read::column::PageReadError::Unsupported(Unsupported::Encoding(_)),
             ..
         }) => false,
         Err(other) => panic!("{label}: unexpected {other:?}"),
@@ -943,7 +943,8 @@ fn parquet_testing_all_supported_columns_match_arrow_rs() {
                 let got = match read_rows(&file, &chunk, 37, 64, ReadOptions::new()) {
                     Ok((got, _)) => got,
                     Err(ReadError::Page {
-                        source: parkay::column::PageReadError::Unsupported(Unsupported::Encoding(_)),
+                        source:
+                            parkay::read::column::PageReadError::Unsupported(Unsupported::Encoding(_)),
                         ..
                     }) => continue,
                     Err(other) => panic!("{name}: rg {rg} col {col} unexpected {other:?}"),
@@ -1269,12 +1270,12 @@ fn check_min_code_width_case(
     dict_entries: usize,
     expected_rows: &[Option<i32>],
     width_matrix: &[(
-        parkay::column::DictionaryCodeWidth,
-        parkay::column::DictionaryCodeWidth,
+        parkay::read::column::DictionaryCodeWidth,
+        parkay::read::column::DictionaryCodeWidth,
     )],
     codecs: &mut Codecs,
 ) {
-    use parkay::column::DictionaryCodeWidth;
+    use parkay::read::column::DictionaryCodeWidth;
 
     let chunk = chunk_of(&open_file(file), 0).unwrap();
     assert!(chunk.is_dictionary_encoded(), "{label}");
@@ -1354,7 +1355,7 @@ fn check_min_code_width_case(
 
 #[test]
 fn min_dictionary_code_width_widens_without_truncating() {
-    use parkay::column::DictionaryCodeWidth;
+    use parkay::read::column::DictionaryCodeWidth;
 
     let small: Vec<i32> = (0..600_i32).map(|i| i % 40).collect();
     let medium: Vec<i32> = (0..1_200_i32).map(|i| i % 400).collect();

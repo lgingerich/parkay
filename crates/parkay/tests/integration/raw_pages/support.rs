@@ -2,10 +2,11 @@
 //! and raw stream encoders for hand-built raw-page integration tests.
 
 use parkay::Limits;
-use parkay::column::{
+use parkay::read::column::{
     Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadError, ReadOptions, Stopped,
 };
-use parkay::metadata::{ChunkFacts, ChunkSlot, Columns, Node, Opened, Request, Schema, open};
+use parkay::read::metadata::{ChunkFacts, ChunkSlot, Columns, Opened, Request, open};
+use parkay::schema::{Node, Schema};
 
 /// Byte offset in a synthetic Parquet file where the single column chunk begins (right
 /// after the 4-byte `PAR1` magic header).

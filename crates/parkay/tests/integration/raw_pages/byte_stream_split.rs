@@ -1,7 +1,7 @@
 //! `BYTE_STREAM_SPLIT` pages, hand-built: reads and skips from any row, the streams held
 //! to the page's values, the chunks that do not allow the encoding, and split decimals.
 
-use parkay::column::{Codecs, ColumnOutput, ReadError, ReadOptions};
+use parkay::read::column::{Codecs, ColumnOutput, ReadError, ReadOptions};
 
 use super::support::{CHUNK_OFFSET, ColumnSpec, LEVELS, v2_values_page, wrap_raw_chunk};
 
@@ -92,7 +92,7 @@ fn a_split_page_holds_exactly_its_values_streams() {
     let size_error = |values, expected, found| {
         Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            source: parkay::column::PageReadError::ValuesSize {
+            source: parkay::read::column::PageReadError::ValuesSize {
                 values,
                 expected,
                 found,

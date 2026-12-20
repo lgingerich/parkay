@@ -4,8 +4,8 @@
 //! Decimals, which are converted, live in `decimal.rs`.
 
 use parkay::Limits;
-use parkay::column::{ColumnReader, ReadOptions, ValuesLayout};
-use parkay::metadata::{FooterError, OpenError, PhysicalType, SchemaProblem, open};
+use parkay::read::column::{ColumnReader, ReadOptions, ValuesLayout};
+use parkay::read::metadata::{FooterError, OpenError, PhysicalType, SchemaProblem, open};
 use parquet::basic::Compression;
 use parquet::data_type::{ByteArray, FixedLenByteArray, Int96};
 use parquet::file::properties::WriterVersion;
