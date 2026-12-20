@@ -238,6 +238,25 @@ impl PlainCursor {
     ) -> Result<(), PageReadError> {
         let count = selection.row_count();
         let values_size = u32::try_from(values.len()).unwrap_or(u32::MAX);
+        if let Some(needle) = predicate.as_contains_needle()
+            && needle.len() >= 2
+        {
+            use fearless_simd::{Level, dispatch, prelude::*, u8x16};
+
+            use crate::primitives::bytes::{choose_second_probe_pos, find_subslice_simd};
+
+            let pos2 = choose_second_probe_pos(needle);
+            let first = needle[0];
+            let b2 = needle[pos2];
+            return dispatch!(Level::new(), simd => {
+                let v1 = u8x16::splat(simd, first);
+                let v2 = u8x16::splat(simd, b2);
+                eval_plain_byte_arrays(&mut self.cursor, values, selection.bits_mut(), count, |s| {
+                    find_subslice_simd(simd, s, needle, pos2, v1, v2).is_some()
+                })
+            })
+            .map_err(|ByteArrayTruncated| truncated_byte_arrays(page_entry_count, values_size));
+        }
         eval_plain_byte_arrays(&mut self.cursor, values, selection.bits_mut(), count, |s| {
             predicate.eval(s, in_scratch)
         })

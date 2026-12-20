@@ -291,11 +291,23 @@ const fn to_scalar_compare_op<T: Copy>(op: CompareOp<T>) -> Option<ScalarCompare
 #[derive(Debug, Clone, Copy)]
 pub(in crate::column) struct BytesPredicate<'a>(BytesCompare<'a>);
 
-impl BytesPredicate<'_> {
+impl<'a> BytesPredicate<'a> {
     /// Evaluates this byte-slice predicate against `value`.
     #[inline]
     pub(in crate::column) fn eval(self, value: &[u8], in_scratch: &InScratch) -> bool {
         eval_bytes_op(self.0, value, &in_scratch.byte_indices)
+    }
+
+    /// Returns the needle when this predicate is a case-sensitive `Contains`.
+    #[inline]
+    pub(in crate::column) const fn as_contains_needle(self) -> Option<&'a [u8]> {
+        match self.0 {
+            BytesCompare::Contains {
+                needle,
+                ignore_ascii_case: false,
+            } => Some(needle),
+            _ => None,
+        }
     }
 }
 
