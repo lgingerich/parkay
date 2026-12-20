@@ -66,8 +66,9 @@ pub use filter::{
 #[cfg(feature = "encryption")]
 pub use parkay::crypto::{AesKey, CryptoError, FileDecryptionProperties, KeyRetriever};
 pub use reader::{
-    ArrowReaderOptions, ChunkReader, FileChunkReader, ParquetFile, ParquetRecordBatchReader,
-    ParquetRecordBatchReaderBuilder, RowGroupMorsel, plan_row_group_morsels,
+    ArrowReaderMetrics, ArrowReaderOptions, ChunkReader, FileChunkReader, ParquetFile,
+    ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder, RowGroupMorsel,
+    plan_row_group_morsels,
 };
 pub use schema::{ArrowSchemaOptions, ArrowSchemaPlan, DictionaryPolicy, Projection};
 pub use variant::unshred_variant_array;
@@ -76,6 +77,7 @@ pub use variant::unshred_variant_array;
 const _: () = {
     const fn movable_and_shareable<T: Send + Sync>() {}
     movable_and_shareable::<ArrowError>();
+    movable_and_shareable::<ArrowReaderMetrics>();
     movable_and_shareable::<ArrowReaderOptions>();
     movable_and_shareable::<ArrowSchemaOptions>();
     movable_and_shareable::<ArrowSchemaPlan>();

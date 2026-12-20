@@ -30,7 +30,10 @@ use crate::ArrowError;
 use crate::decoder::{ChunkDataSource, DecoderReuse, DeferredSpan, RowGroupDecoder};
 use crate::filter::pipeline::{FilterStep, RowGroupFilterPlan};
 use crate::filter::{BatchPredicate, DynamicRowFilter, RowFilter};
-use crate::reader::{ArrowReaderOptions, ChunkReader, ParquetFile, RowGroupMorsel, common, morsel};
+use crate::reader::{
+    ArrowReaderMetrics, ArrowReaderOptions, ChunkReader, ParquetFile, RowGroupMorsel, common,
+    morsel,
+};
 use crate::schema::{ArrowSchemaPlan, Projection};
 
 /// Heap-allocated, `Send` future returned by [`AsyncFileReader`] methods.
@@ -412,6 +415,39 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
     pub const fn with_prefetch_row_groups(mut self, prefetch: bool) -> Self {
         self.prefetch_row_groups = prefetch;
         self
+    }
+
+    /// Attaches a shared [`ArrowReaderMetrics`] collector to record row-group/page pruning,
+    /// pushdown row counts, and bytes scanned.
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: Arc<ArrowReaderMetrics>) -> Self {
+        self.state.set_metrics(metrics);
+        self
+    }
+
+    /// Appends a virtual non-null `Int64` column reporting each surviving row's 0-based
+    /// file-wide row index (`0..file_rows`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArrowError::InvalidProjection`] if `name` collides with an existing field.
+    pub fn with_row_index_column(mut self, name: impl Into<String>) -> Result<Self, ArrowError> {
+        self.state.apply_row_index_column(name)?;
+        Ok(self)
+    }
+
+    /// Appends a virtual non-null `Int32` column reporting each surviving row's 0-based
+    /// Parquet row group index (`0..row_group_count`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArrowError::InvalidProjection`] if `name` collides with an existing field.
+    pub fn with_row_group_index_column(
+        mut self,
+        name: impl Into<String>,
+    ) -> Result<Self, ArrowError> {
+        self.state.apply_row_group_index_column(name)?;
+        Ok(self)
     }
 
     /// The resolved Arrow [`SchemaRef`] (reflecting any projection already applied).
@@ -839,6 +875,15 @@ async fn fetch_coalesced<R: AsyncFileReader>(
     ranges: &[Range<u64>],
     config: CoalesceConfig,
 ) -> Result<Vec<Bytes>, ArrowError> {
+    fetch_coalesced_metered(reader, ranges, config, None).await
+}
+
+async fn fetch_coalesced_metered<R: AsyncFileReader>(
+    reader: &mut R,
+    ranges: &[Range<u64>],
+    config: CoalesceConfig,
+    metrics: Option<&ArrowReaderMetrics>,
+) -> Result<Vec<Bytes>, ArrowError> {
     if ranges.is_empty() {
         return Ok(Vec::new());
     }
@@ -850,6 +895,10 @@ async fn fetch_coalesced<R: AsyncFileReader>(
             "coalesced fetch ranges must be non-empty"
         );
         let fetched = reader.get_byte_ranges(fetch_ranges).await?;
+        if let Some(metrics) = metrics {
+            let total: u64 = fetched.iter().map(|b| b.len() as u64).sum();
+            metrics.record_bytes_scanned(total);
+        }
         return coalesced.scatter(&fetched);
     }
 
@@ -889,6 +938,10 @@ async fn fetch_coalesced<R: AsyncFileReader>(
         "coalesced fetch ranges must be non-empty"
     );
     let fetched = reader.get_byte_ranges(fetch_ranges).await?;
+    if let Some(metrics) = metrics {
+        let total: u64 = fetched.iter().map(|b| b.len() as u64).sum();
+        metrics.record_bytes_scanned(total);
+    }
     let scattered = coalesced.scatter(&fetched)?;
     for (orig_idx, bytes) in non_empty_indices.into_iter().zip(scattered) {
         out[orig_idx] = bytes;
@@ -910,7 +963,7 @@ async fn fetch_next_row_group<R: AsyncFileReader>(
             // chunks; skip them before running filters or issuing any I/O.
             continue 'rg;
         }
-        if morsel.sub_range.as_ref().is_some_and(Range::is_empty) {
+        if morsel.sub_selection.is_empty() {
             continue 'rg;
         }
 
@@ -919,7 +972,7 @@ async fn fetch_next_row_group<R: AsyncFileReader>(
             prefetched_chunks,
             mut offset_indexes,
             deferred_filters,
-        }) = run_filter_machine(&mut fetcher, rg_idx, morsel.sub_range).await?
+        }) = run_filter_machine(&mut fetcher, rg_idx, &morsel.sub_selection).await?
         else {
             continue 'rg;
         };
@@ -1127,11 +1180,12 @@ async fn continue_deferred_row_group<R: AsyncFileReader>(
 async fn run_filter_machine<R: AsyncFileReader>(
     fetcher: &mut RgFetcher<R>,
     rg_idx: u32,
-    sub_range: Option<Range<u32>>,
+    sub_selection: &common::MorselSelection,
 ) -> Result<Option<RowGroupFilterPlan>, ArrowError> {
     let file_len = fetcher.reader.len();
+    let metrics = fetcher.scan.metrics.clone();
     let (parquet_schema, limits, codecs, mut step) =
-        match fetcher.scan.start_filter(rg_idx, sub_range, file_len)? {
+        match fetcher.scan.start_filter(rg_idx, sub_selection, file_len)? {
             common::FilterStart::Unfiltered(plan) => return Ok(Some(plan)),
             common::FilterStart::Active {
                 parquet_schema,
@@ -1143,9 +1197,13 @@ async fn run_filter_machine<R: AsyncFileReader>(
     loop {
         match step {
             FilterStep::NeedBytes(pending) => {
-                let buffers =
-                    fetch_coalesced(&mut fetcher.reader, pending.ranges(), fetcher.coalesce)
-                        .await?;
+                let buffers = fetch_coalesced_metered(
+                    &mut fetcher.reader,
+                    pending.ranges(),
+                    fetcher.coalesce,
+                    metrics.as_deref(),
+                )
+                .await?;
                 step = pending.feed(buffers, parquet_schema, limits, codecs)?;
             }
             FilterStep::Skip => return Ok(None),
@@ -1172,7 +1230,13 @@ async fn load_offset_indexes_async<R: AsyncFileReader>(
         return Ok(());
     }
     let (fetch_cols, fetch_ranges): (Vec<u32>, Vec<Range<u64>>) = to_fetch.into_iter().unzip();
-    let buffers = fetch_coalesced(&mut fetcher.reader, &fetch_ranges, fetcher.coalesce).await?;
+    let buffers = fetch_coalesced_metered(
+        &mut fetcher.reader,
+        &fetch_ranges,
+        fetcher.coalesce,
+        fetcher.scan.metrics.as_deref(),
+    )
+    .await?;
     common::decode_projected_offset_indexes(
         &fetch_cols,
         buffers,
@@ -1207,7 +1271,13 @@ async fn fetch_ranges_with_cache_async<R: AsyncFileReader>(
     if !to_fetch.is_empty() {
         let fetch_ranges: Vec<Range<u64>> =
             to_fetch.iter().map(|(_, range)| range.clone()).collect();
-        let buffers = fetch_coalesced(&mut fetcher.reader, &fetch_ranges, fetcher.coalesce).await?;
+        let buffers = fetch_coalesced_metered(
+            &mut fetcher.reader,
+            &fetch_ranges,
+            fetcher.coalesce,
+            fetcher.scan.metrics.as_deref(),
+        )
+        .await?;
         for ((col, range), bytes) in to_fetch.into_iter().zip(buffers) {
             chunks.entry(col).or_default().push((range.start, bytes));
         }

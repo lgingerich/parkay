@@ -33,8 +33,9 @@ use super::{CompiledFilter, DeferredPredicate, DynamicRowFilter, FilterPredicate
 use crate::ArrowError;
 use crate::array::eval::supports_arrow_eval;
 use crate::decoder::collect_chunk_page_ranges;
+use crate::reader::ArrowReaderMetrics;
 use crate::reader::common::{
-    build_range_bitmask, find_covering_slice, insert_sorted_slices, slice_at, slice_first,
+    MorselSelection, find_covering_slice, insert_sorted_slices, slice_at, slice_first,
 };
 use crate::schema::ArrowSchemaPlan;
 
@@ -207,6 +208,8 @@ struct ActiveRg {
     selection_bytes: Vec<u8>,
     offset_indexes: HashMap<u32, OffsetIndex>,
     prefetched_chunks: HashMap<u32, Vec<(u64, Bytes)>>,
+    bloom_probed: bool,
+    stage4a_ran: bool,
     #[cfg(feature = "encryption")]
     decryptors: Vec<Option<ColumnDecryptor>>,
 }
@@ -219,6 +222,7 @@ pub(crate) struct RowGroupFilterMachine {
     deferred: Vec<bool>,
     scratch: FilterScratch,
     read_options: ReadOptions,
+    metrics: Option<Arc<ArrowReaderMetrics>>,
 }
 
 fn compute_deferred_flags(
@@ -255,6 +259,7 @@ pub(crate) enum RowGroupFilterController {
         dynamic_filter: Arc<dyn DynamicRowFilter>,
         last_generation: Option<u64>,
         read_options: ReadOptions,
+        metrics: Option<Arc<ArrowReaderMetrics>>,
     },
 }
 
@@ -265,6 +270,7 @@ impl RowGroupFilterController {
         plan: &ArrowSchemaPlan,
         parquet_schema: &ParquetSchema,
         read_options: ReadOptions,
+        metrics: Option<Arc<ArrowReaderMetrics>>,
     ) -> Self {
         let (static_rf, machine) = match static_filter {
             Some((rf, compiled)) => (
@@ -274,6 +280,7 @@ impl RowGroupFilterController {
                     plan,
                     parquet_schema,
                     read_options,
+                    metrics.clone(),
                 )),
             ),
             None => (None, None),
@@ -286,6 +293,7 @@ impl RowGroupFilterController {
                 dynamic_filter,
                 last_generation: None,
                 read_options,
+                metrics,
             },
         }
     }
@@ -298,22 +306,25 @@ impl RowGroupFilterController {
         parquet_schema: &ParquetSchema,
         plan: &ArrowSchemaPlan,
     ) -> Result<Option<&mut RowGroupFilterMachine>, ArrowError> {
-        let (machine, static_filter, dynamic_filter, last_generation, read_options) = match self {
-            Self::Static(machine) => return Ok(machine.as_mut()),
-            Self::Dynamic {
-                machine,
-                static_filter,
-                dynamic_filter,
-                last_generation,
-                read_options,
-            } => (
-                machine,
-                static_filter,
-                dynamic_filter,
-                last_generation,
-                read_options,
-            ),
-        };
+        let (machine, static_filter, dynamic_filter, last_generation, read_options, metrics) =
+            match self {
+                Self::Static(machine) => return Ok(machine.as_mut()),
+                Self::Dynamic {
+                    machine,
+                    static_filter,
+                    dynamic_filter,
+                    last_generation,
+                    read_options,
+                    metrics,
+                } => (
+                    machine,
+                    static_filter,
+                    dynamic_filter,
+                    last_generation,
+                    read_options,
+                    metrics,
+                ),
+            };
 
         let generation = dynamic_filter.generation();
         if *last_generation == Some(generation) {
@@ -340,6 +351,7 @@ impl RowGroupFilterController {
                         plan,
                         parquet_schema,
                         *read_options,
+                        metrics.clone(),
                     ));
                 }
             }
@@ -376,6 +388,7 @@ impl RowGroupFilterMachine {
         plan: &ArrowSchemaPlan,
         parquet_schema: &ParquetSchema,
         read_options: ReadOptions,
+        metrics: Option<Arc<ArrowReaderMetrics>>,
     ) -> Self {
         let deferred = compute_deferred_flags(&compiled, plan, parquet_schema);
         Self {
@@ -383,6 +396,7 @@ impl RowGroupFilterMachine {
             deferred,
             scratch: FilterScratch::new(),
             read_options,
+            metrics,
         }
     }
 
@@ -410,7 +424,7 @@ impl RowGroupFilterMachine {
         metadata: &Metadata,
         parquet_schema: &ParquetSchema,
         row_group_index: u32,
-        row_range: Option<Range<u32>>,
+        sub_selection: &MorselSelection,
         file_len: u64,
         limits: &Limits,
         codecs: &mut Codecs,
@@ -421,7 +435,7 @@ impl RowGroupFilterMachine {
                 row_group_count: metadata.row_group_count(),
             });
         };
-        if rg_rows == 0 || row_range.as_ref().is_some_and(Range::is_empty) {
+        if rg_rows == 0 || sub_selection.is_empty() {
             return Ok(FilterStep::Skip);
         }
         let Ok(rg_rows_u32) = u32::try_from(rg_rows) else {
@@ -444,15 +458,20 @@ impl RowGroupFilterMachine {
         let Some(states) =
             stage_row_group_stats(&self.compiled, metadata, rg_rows, &self.scratch.facts)
         else {
+            if let Some(ref metrics) = self.metrics {
+                metrics.record_row_group_pruned_statistics();
+            }
             return Ok(FilterStep::Skip);
         };
+        if let Some(ref metrics) = self.metrics {
+            metrics.record_row_group_matched_statistics();
+        }
         if states.iter().all(|s| !s.needs_eval()) {
-            let selection = match row_range {
-                Some(range) => {
-                    let _ = check_filter_bitmask_limit(row_group_index, rg_rows_u32, limits)?;
-                    Some(build_range_bitmask(rg_rows_u32, range)?)
-                }
-                None => None,
+            let selection = if matches!(sub_selection, MorselSelection::All) {
+                None
+            } else {
+                let cap = check_filter_bitmask_limit(row_group_index, rg_rows_u32, limits)?;
+                sub_selection.build_bitmask(rg_rows_u32, cap)?
             };
             return Ok(FilterStep::Done(RowGroupFilterPlan {
                 selection,
@@ -461,16 +480,17 @@ impl RowGroupFilterMachine {
         }
 
         let byte_len = check_filter_bitmask_limit(row_group_index, rg_rows_u32, limits)?;
-        let selection_bytes = if let Some(range) = row_range {
-            build_range_bitmask(rg_rows_u32, range)?
-        } else {
-            let mut bytes = vec![0_u8; byte_len];
-            {
-                let mut sel = RowSelectionMut::new(&mut bytes, rg_rows_u32)?;
-                sel.fill(true);
-            }
-            bytes
-        };
+        let selection_bytes =
+            if let Some(bits) = sub_selection.build_bitmask(rg_rows_u32, byte_len)? {
+                bits
+            } else {
+                let mut bytes = vec![0_u8; byte_len];
+                {
+                    let mut sel = RowSelectionMut::new(&mut bytes, rg_rows_u32)?;
+                    sel.fill(true);
+                }
+                bytes
+            };
 
         #[cfg(feature = "encryption")]
         let decryptors = self
@@ -488,6 +508,8 @@ impl RowGroupFilterMachine {
             selection_bytes,
             offset_indexes: HashMap::new(),
             prefetched_chunks: HashMap::new(),
+            bloom_probed: false,
+            stage4a_ran: false,
             #[cfg(feature = "encryption")]
             decryptors,
         };
@@ -652,6 +674,7 @@ impl RowGroupFilterMachine {
         }
 
         // Probe every ready Bloom filter immediately so we can short-circuit before follow-ups.
+        let mut rg = rg;
         #[cfg(feature = "encryption")]
         let mut decrypted_bitset = Vec::new();
         for (col_pos, header, bytes) in ready {
@@ -664,7 +687,11 @@ impl RowGroupFilterMachine {
                 #[cfg(feature = "encryption")]
                 &mut decrypted_bitset,
             )?;
+            rg.bloom_probed = true;
             if !probe_bloom_for_column(&self.compiled, &rg.states, col_pos, &bloom) {
+                if let Some(ref metrics) = self.metrics {
+                    metrics.record_row_group_pruned_bloom_filter();
+                }
                 return Ok(FilterStep::Skip);
             }
         }
@@ -678,6 +705,11 @@ impl RowGroupFilterMachine {
             }));
         }
 
+        if rg.bloom_probed
+            && let Some(ref metrics) = self.metrics
+        {
+            metrics.record_row_group_matched_bloom_filter();
+        }
         self.begin_page_index_stage(rg, parquet_schema, limits, codecs)
     }
 
@@ -748,6 +780,11 @@ impl RowGroupFilterMachine {
         }
         let rg_rows = u64::from(rg.rg_rows_u32);
         let byte_len = rg.selection_bytes.len();
+        let rows_before_pages = selected_count_for_metrics(
+            self.metrics.as_deref(),
+            &rg.selection_bytes,
+            rg.rg_rows_u32,
+        )?;
         let mut iter = fetched.into_iter();
         for col_pos in cols {
             let (Some(oi_raw), Some(ci_raw)) = (iter.next(), iter.next()) else {
@@ -755,21 +792,16 @@ impl RowGroupFilterMachine {
             };
             let col_idx = self.compiled.columns[col_pos].column_index;
             let mut oi = OffsetIndex::new();
-            #[cfg(feature = "encryption")]
-            if let Some(dec) = rg.decryptors[col_pos].as_ref() {
-                oi.decode_encrypted(&oi_raw, rg_rows, limits, dec)?;
-                self.scratch
-                    .column_index
-                    .decode_encrypted(&ci_raw, limits, dec)?;
-            } else {
-                oi.decode(&oi_raw, rg_rows, limits)?;
-                self.scratch.column_index.decode(&ci_raw, limits)?;
-            }
-            #[cfg(not(feature = "encryption"))]
-            {
-                oi.decode(&oi_raw, rg_rows, limits)?;
-                self.scratch.column_index.decode(&ci_raw, limits)?;
-            }
+            decode_page_indexes(
+                &mut oi,
+                &mut self.scratch.column_index,
+                &oi_raw,
+                &ci_raw,
+                rg_rows,
+                limits,
+                #[cfg(feature = "encryption")]
+                rg.decryptors[col_pos].as_ref(),
+            )?;
             let base_pruner = self.compiled.columns[col_pos].pruner;
 
             for (compiled, state) in self.compiled.predicates.iter().zip(rg.states.iter_mut()) {
@@ -786,7 +818,14 @@ impl RowGroupFilterMachine {
                         &mut self.scratch.page_selection,
                     )
                 })?;
+                record_page_prune_metrics(
+                    self.metrics.as_deref(),
+                    self.scratch.page_selection.results(),
+                );
                 if self.scratch.page_selection.all_excluded() {
+                    if let Some(ref metrics) = self.metrics {
+                        metrics.record_rows_statistics(0, rows_before_pages);
+                    }
                     return Ok(FilterStep::Skip);
                 }
                 if self.scratch.page_selection.all_match() {
@@ -802,6 +841,9 @@ impl RowGroupFilterMachine {
                     &mut rg.selection_bytes,
                 )?;
                 if !any_left {
+                    if let Some(ref metrics) = self.metrics {
+                        metrics.record_rows_statistics(0, rows_before_pages);
+                    }
                     return Ok(FilterStep::Skip);
                 }
 
@@ -819,6 +861,15 @@ impl RowGroupFilterMachine {
                 }
             }
             rg.offset_indexes.insert(col_idx, oi);
+        }
+
+        if let Some(ref metrics) = self.metrics {
+            let rows_after_pages =
+                selected_count_for_metrics(Some(metrics), &rg.selection_bytes, rg.rg_rows_u32)?;
+            metrics.record_rows_statistics(
+                rows_after_pages,
+                rows_before_pages.saturating_sub(rows_after_pages),
+            );
         }
 
         self.begin_row_level(rg, parquet_schema, limits, codecs)
@@ -944,6 +995,12 @@ impl RowGroupFilterMachine {
             );
             #[cfg(not(feature = "encryption"))]
             self.scratch.reader.begin(&chunk, limits, read_options);
+            let rows_before_eval = selected_count_for_metrics(
+                self.metrics.as_deref(),
+                &rg.selection_bytes,
+                rg.rg_rows_u32,
+            )?;
+            rg.stage4a_ran = true;
             eval_one_row_level_predicate(
                 &mut self.scratch,
                 codecs,
@@ -955,14 +1012,28 @@ impl RowGroupFilterMachine {
             )?;
 
             let sel_check = RowSelectionMut::new(&mut rg.selection_bytes, rg.rg_rows_u32)?;
+            if let Some(ref metrics) = self.metrics {
+                let remaining_after = u64::from(sel_check.selected_count());
+                metrics.record_rows_pushdown(0, rows_before_eval.saturating_sub(remaining_after));
+            }
             if !sel_check.any_selected() {
                 return Ok(FilterStep::Skip);
             }
             order_pos += 1;
         }
 
+        self.finish_row_level_plan(rg)
+    }
+
+    fn finish_row_level_plan(&self, mut rg: ActiveRg) -> Result<FilterStep<'_>, ArrowError> {
         let deferred_filters = collect_deferred_filters(&self.compiled, &self.deferred, &rg.states);
         let final_sel = RowSelectionMut::new(&mut rg.selection_bytes, rg.rg_rows_u32)?;
+        if rg.stage4a_ran
+            && deferred_filters.is_empty()
+            && let Some(ref metrics) = self.metrics
+        {
+            metrics.record_rows_pushdown(u64::from(final_sel.selected_count()), 0);
+        }
         let selection = if final_sel.all_selected() {
             None
         } else {
@@ -975,6 +1046,54 @@ impl RowGroupFilterMachine {
             deferred_filters,
         }))
     }
+}
+
+fn selected_count_for_metrics(
+    metrics: Option<&ArrowReaderMetrics>,
+    selection_bytes: &[u8],
+    rg_rows_u32: u32,
+) -> Result<u64, ArrowError> {
+    if metrics.is_none() {
+        return Ok(0);
+    }
+    Ok(u64::from(
+        RowSelection::new(selection_bytes, rg_rows_u32)?.selected_count(),
+    ))
+}
+
+fn record_page_prune_metrics(metrics: Option<&ArrowReaderMetrics>, results: &[PruneResult]) {
+    let Some(metrics) = metrics else {
+        return;
+    };
+    let (mut matched_pages, mut pruned_pages) = (0_u64, 0_u64);
+    for res in results {
+        if *res == PruneResult::Exclude {
+            pruned_pages += 1;
+        } else {
+            matched_pages += 1;
+        }
+    }
+    metrics.record_pages_statistics(matched_pages, pruned_pages);
+}
+
+fn decode_page_indexes(
+    oi: &mut OffsetIndex,
+    ci: &mut ColumnIndex,
+    oi_raw: &[u8],
+    ci_raw: &[u8],
+    rg_rows: u64,
+    limits: &Limits,
+    #[cfg(feature = "encryption")] decryptor: Option<&ColumnDecryptor>,
+) -> Result<(), ArrowError> {
+    #[cfg(feature = "encryption")]
+    if let Some(dec) = decryptor {
+        oi.decode_encrypted(oi_raw, rg_rows, limits, dec)?;
+        ci.decode_encrypted(ci_raw, limits, dec)?;
+        return Ok(());
+    }
+    oi.decode(oi_raw, rg_rows, limits)?;
+    ci.decode(ci_raw, limits)?;
+    Ok(())
 }
 
 enum RowLevelMask {

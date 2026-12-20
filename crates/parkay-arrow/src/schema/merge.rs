@@ -1013,5 +1013,6 @@ fn first_leaf_in_plan(plan: &FieldPlan) -> Option<usize> {
         FieldPlan::Map { key, value, .. } => {
             first_leaf_in_plan(key).or_else(|| first_leaf_in_plan(value))
         }
+        FieldPlan::FileRowIndex { .. } | FieldPlan::RowGroupIndex { .. } => None,
     }
 }

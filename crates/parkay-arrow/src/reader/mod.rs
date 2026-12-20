@@ -3,10 +3,12 @@
 
 pub(crate) mod common;
 mod file;
+mod metrics;
 pub(crate) mod morsel;
 mod options;
 
 pub use self::file::ParquetFile;
+pub use self::metrics::ArrowReaderMetrics;
 pub use self::morsel::{RowGroupMorsel, plan_row_group_morsels};
 pub use self::options::ArrowReaderOptions;
 
@@ -508,6 +510,39 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
         self
     }
 
+    /// Attaches a shared [`ArrowReaderMetrics`] collector to record row-group/page pruning,
+    /// pushdown row counts, and bytes scanned.
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: Arc<ArrowReaderMetrics>) -> Self {
+        self.state.set_metrics(metrics);
+        self
+    }
+
+    /// Appends a virtual non-null `Int64` column reporting each surviving row's 0-based
+    /// file-wide row index (`0..file_rows`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArrowError::InvalidProjection`] if `name` collides with an existing field.
+    pub fn with_row_index_column(mut self, name: impl Into<String>) -> Result<Self, ArrowError> {
+        self.state.apply_row_index_column(name)?;
+        Ok(self)
+    }
+
+    /// Appends a virtual non-null `Int32` column reporting each surviving row's 0-based
+    /// Parquet row group index (`0..row_group_count`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArrowError::InvalidProjection`] if `name` collides with an existing field.
+    pub fn with_row_group_index_column(
+        mut self,
+        name: impl Into<String>,
+    ) -> Result<Self, ArrowError> {
+        self.state.apply_row_group_index_column(name)?;
+        Ok(self)
+    }
+
     /// The resolved Arrow [`SchemaRef`] (reflecting any projection already applied).
     #[must_use]
     pub fn arrow_schema(&self) -> &SchemaRef {
@@ -622,11 +657,12 @@ impl LazyColumn {
         &self,
         reader: &R,
         error_slot: &Cell<Option<ArrowError>>,
+        metrics: Option<&ArrowReaderMetrics>,
     ) -> Option<&[(u64, Bytes)]> {
         if let Some(slices) = self.loaded.get() {
             return Some(slices.as_slice());
         }
-        self.load_slow(reader, error_slot)
+        self.load_slow(reader, error_slot, metrics)
     }
 
     #[cold]
@@ -635,18 +671,26 @@ impl LazyColumn {
         &self,
         reader: &R,
         error_slot: &Cell<Option<ArrowError>>,
+        metrics: Option<&ArrowReaderMetrics>,
     ) -> Option<&[(u64, Bytes)]> {
         let mut slices = Vec::with_capacity(self.prefetched.len() + self.ranges.len());
         slices.extend(self.prefetched.iter().cloned());
+        let mut fetched_bytes = 0_u64;
         for range in &self.ranges {
             match reader.get_bytes(range.clone()) {
-                Ok(bytes) => slices.push((range.start, bytes)),
+                Ok(bytes) => {
+                    fetched_bytes = fetched_bytes.saturating_add(bytes.len() as u64);
+                    slices.push((range.start, bytes));
+                }
                 Err(err) => {
                     let prev = error_slot.take();
                     error_slot.set(prev.or(Some(err)));
                     return None;
                 }
             }
+        }
+        if let Some(metrics) = metrics {
+            metrics.record_bytes_scanned(fetched_bytes);
         }
         if !self.prefetched.is_empty() {
             slices.sort_by_key(|(start, _)| *start);
@@ -705,25 +749,33 @@ struct LazyRowGroupSource<'a, R> {
     reader: &'a R,
     columns: &'a HashMap<u32, LazyColumn>,
     error: Cell<Option<ArrowError>>,
+    metrics: Option<&'a ArrowReaderMetrics>,
 }
 
 impl<R: ChunkReader> ChunkDataSource for LazyRowGroupSource<'_, R> {
     #[inline]
     fn chunk_bytes(&self, column: u32) -> Option<ChunkBytes<'_>> {
         let col = self.columns.get(&column)?;
-        common::slice_first(col.get_or_load(self.reader, &self.error)?)
+        common::slice_first(col.get_or_load(self.reader, &self.error, self.metrics)?)
     }
 
     #[inline]
     fn chunk_bytes_at(&self, column: u32, offset: u64) -> Option<ChunkBytes<'_>> {
         let col = self.columns.get(&column)?;
-        common::slice_at(col.get_or_load(self.reader, &self.error)?, offset)
+        common::slice_at(
+            col.get_or_load(self.reader, &self.error, self.metrics)?,
+            offset,
+        )
     }
 
     #[inline]
     fn chunk_bytes_owned_at(&self, column: u32, offset: u64, len: usize) -> Option<Bytes> {
         let col = self.columns.get(&column)?;
-        common::slice_owned_at(col.get_or_load(self.reader, &self.error)?, offset, len)
+        common::slice_owned_at(
+            col.get_or_load(self.reader, &self.error, self.metrics)?,
+            offset,
+            len,
+        )
     }
 }
 
@@ -755,12 +807,13 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
     fn run_filter_machine(
         &mut self,
         rg_idx: u32,
-        sub_range: Option<Range<u32>>,
+        sub_selection: &common::MorselSelection,
     ) -> Result<Option<RowGroupFilterPlan>, ArrowError> {
+        let metrics = self.scan.metrics.clone();
         let (parquet_schema, limits, codecs, mut step) =
             match self
                 .scan
-                .start_filter(rg_idx, sub_range, self.reader.len())?
+                .start_filter(rg_idx, sub_selection, self.reader.len())?
             {
                 common::FilterStart::Unfiltered(plan) => return Ok(Some(plan)),
                 common::FilterStart::Active {
@@ -774,8 +827,14 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
             match step {
                 FilterStep::NeedBytes(pending) => {
                     let mut fetched = Vec::with_capacity(pending.ranges().len());
+                    let mut fetched_bytes = 0_u64;
                     for range in pending.ranges() {
-                        fetched.push(self.reader.get_bytes(range.clone())?);
+                        let bytes = self.reader.get_bytes(range.clone())?;
+                        fetched_bytes = fetched_bytes.saturating_add(bytes.len() as u64);
+                        fetched.push(bytes);
+                    }
+                    if let Some(ref metrics) = metrics {
+                        metrics.record_bytes_scanned(fetched_bytes);
                     }
                     step = pending.feed(fetched, parquet_schema, limits, codecs)?;
                 }
@@ -802,10 +861,14 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
         if !to_fetch.is_empty() {
             let mut cols = Vec::with_capacity(to_fetch.len());
             let mut fetched = Vec::with_capacity(to_fetch.len());
+            let mut fetched_bytes = 0_u64;
             for (col_idx, range) in to_fetch {
                 cols.push(col_idx);
-                fetched.push(self.reader.get_bytes(range)?);
+                let bytes = self.reader.get_bytes(range)?;
+                fetched_bytes = fetched_bytes.saturating_add(bytes.len() as u64);
+                fetched.push(bytes);
             }
+            self.scan.record_bytes_scanned(fetched_bytes);
             common::decode_projected_offset_indexes(
                 &cols,
                 fetched,
@@ -836,7 +899,7 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
                 prefetched_chunks,
                 mut offset_indexes,
                 deferred_filters,
-            }) = self.run_filter_machine(rg_idx, morsel.sub_range)?
+            }) = self.run_filter_machine(rg_idx, &morsel.sub_selection)?
             else {
                 continue 'rg;
             };
@@ -884,6 +947,7 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
                     reader: &self.reader,
                     columns: &active.columns,
                     error: Cell::new(None),
+                    metrics: self.scan.metrics.as_deref(),
                 };
                 let max_rows = self.scan.window.next_batch_size(self.scan.batch_size);
                 let result = active.decoder.next_batch(&source, max_rows);

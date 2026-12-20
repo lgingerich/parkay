@@ -2279,3 +2279,401 @@ async fn streaming_deferred_async_fetches_bounded_chunks_and_matches_sync() {
          first={bytes_after_first}, full={full_bytes_read}"
     );
 }
+
+fn build_metrics_test_fixture() -> Bytes {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("tag", DataType::Utf8, false),
+        Field::new("val", DataType::Int32, false),
+    ]));
+    // 3 row groups of 600 rows each:
+    // - RG 0: id in [0..600), tag in {"a", "b"}
+    // - RG 1: id in [1000..1600), tag in {"c", "d"} -> pruned by Bloom on tag="needle"
+    // - RG 2: id in [2000..2600), tag="needle" on even rows in tail pages -> page-pruned + pushdown
+    let mut batches = Vec::new();
+    for (rg, base) in [(0_i64, 0_i64), (1, 1000), (2, 2000)] {
+        let ids = Int64Array::from_iter_values(base..base + 600);
+        let tags = StringArray::from_iter_values((0_i64..600).map(|i| match rg {
+            0 => {
+                if i % 2 == 0 {
+                    "a"
+                } else {
+                    "b"
+                }
+            }
+            1 => {
+                // min="a" <= "needle" <= "z"=max so Stage 1 RG stats pass, then Stage 2 Bloom prunes.
+                if i % 2 == 0 { "a" } else { "z" }
+            }
+            _ => {
+                if i >= 400 && i % 2 == 0 {
+                    "needle"
+                } else {
+                    "hay"
+                }
+            }
+        }));
+        let vals = Int32Array::from_iter_values((0_i32..600).map(|i| i * 3));
+        batches.push(
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(ids), Arc::new(tags), Arc::new(vals)],
+            )
+            .unwrap(),
+        );
+    }
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(600))
+        .set_data_page_row_count_limit(100)
+        .set_write_batch_size(50)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .set_bloom_filter_enabled(true)
+        .build();
+    write_batches(&batches, props)
+}
+
+#[tokio::test]
+async fn reader_metrics_records_rg_bloom_page_pushdown_and_bytes_in_sync_and_async() {
+    use parkay_arrow::ArrowReaderMetrics;
+
+    let file_bytes = build_metrics_test_fixture();
+    let filter = RowFilter::single(ColumnFilter::gt_eq("id", 1_500_i64))
+        .and(ColumnFilter::eq("tag", "needle"));
+    let proj = Projection::names(["id", "val"]);
+
+    // Sync scan with metrics.
+    let sync_metrics = Arc::new(ArrowReaderMetrics::new());
+    let sync_batches: Vec<RecordBatch> =
+        ParquetRecordBatchReaderBuilder::try_new(file_bytes.clone())
+            .unwrap()
+            .with_projection(&proj)
+            .unwrap()
+            .with_filter(&filter)
+            .unwrap()
+            .with_metrics(Arc::clone(&sync_metrics))
+            .build()
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+    let sync_rows: usize = sync_batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(sync_rows, 100);
+
+    // Async scan with metrics.
+    let async_metrics = Arc::new(ArrowReaderMetrics::new());
+    let async_batches = collect_stream(
+        ParquetRecordBatchStreamBuilder::try_new(file_bytes)
+            .await
+            .unwrap()
+            .with_projection(&proj)
+            .unwrap()
+            .with_filter(&filter)
+            .unwrap()
+            .with_metrics(Arc::clone(&async_metrics))
+            .build()
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let async_rows: usize = async_batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(async_rows, 100);
+
+    for (label, m) in [("sync", &sync_metrics), ("async", &async_metrics)] {
+        assert_eq!(
+            m.row_groups_pruned_statistics(),
+            1,
+            "{label}: RG 0 pruned by stats"
+        );
+        assert_eq!(
+            m.row_groups_matched_statistics(),
+            2,
+            "{label}: RG 1 & 2 matched stats"
+        );
+        assert_eq!(
+            m.row_groups_pruned_bloom_filter(),
+            1,
+            "{label}: RG 1 pruned by bloom"
+        );
+        assert_eq!(
+            m.row_groups_matched_bloom_filter(),
+            1,
+            "{label}: RG 2 matched bloom"
+        );
+        assert!(
+            m.pages_pruned_statistics() > 0,
+            "{label}: pages pruned by PageIndex"
+        );
+        assert!(
+            m.pages_matched_statistics() > 0,
+            "{label}: pages matched by PageIndex"
+        );
+        assert!(
+            m.rows_pruned_statistics() > 0,
+            "{label}: rows pruned by PageIndex"
+        );
+        assert_eq!(
+            m.rows_matched_pushdown(),
+            100,
+            "{label}: rows surviving pushdown"
+        );
+        assert!(
+            m.rows_pruned_pushdown() > 0,
+            "{label}: rows pruned by pushdown"
+        );
+        assert!(m.bytes_scanned() > 0, "{label}: bytes_scanned recorded");
+    }
+}
+
+#[tokio::test]
+async fn morsel_from_ranges_selects_disjoint_rows_with_page_pruning_and_offset_limit() {
+    use parkay_arrow::ArrowReaderMetrics;
+
+    let rows = 2_000_usize;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+    let ids = Int32Array::from_iter_values((0..rows).map(|i| i32::try_from(i).unwrap()));
+    let payloads =
+        StringArray::from_iter_values((0..rows).map(|i| format!("row-{i:05}-{}", "x".repeat(64))));
+    let batch =
+        RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(ids), Arc::new(payloads)]).unwrap();
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(rows))
+        .set_data_page_size_limit(2048)
+        .set_data_page_row_count_limit(100)
+        .set_write_batch_size(50)
+        .set_dictionary_enabled(false)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .build();
+    let file_bytes = write_batches(&[batch], props);
+
+    let morsel = RowGroupMorsel::from_ranges(0, [5..15, 500..520, 1990..2000]);
+    assert_eq!(morsel.row_count(), 40);
+    assert_eq!(morsel.row_ranges(), &[5..15, 500..520, 1990..2000]);
+    assert_eq!(morsel.rows(), 5..2000);
+
+    let expected_ids: Vec<i32> = (5..15).chain(500..520).chain(1990..2000).collect();
+
+    // Sync + async full disjoint selection with page pruning check.
+    let async_metrics = Arc::new(ArrowReaderMetrics::new());
+    let async_batches = collect_stream(
+        ParquetRecordBatchStreamBuilder::try_new(file_bytes.clone())
+            .await
+            .unwrap()
+            .with_coalesce_config(parkay_arrow::CoalesceConfig::new().with_max_gap_bytes(0))
+            .with_morsels([morsel.clone()])
+            .with_metrics(Arc::clone(&async_metrics))
+            .build()
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let got_async = concat_batches(&schema, &async_batches);
+    let got_ids = got_async
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    assert_eq!(got_ids.values(), expected_ids.as_slice());
+    assert!(
+        async_metrics.bytes_scanned() < (file_bytes.len() as u64) / 3,
+        "disjoint ranges should skip middle pages via OffsetIndex: scanned={} file_len={}",
+        async_metrics.bytes_scanned(),
+        file_bytes.len()
+    );
+
+    // Offset + limit across disjoint ranges (`offset=8, limit=10` -> 13..15 + 500..508).
+    let sync_windowed: Vec<RecordBatch> =
+        ParquetRecordBatchReaderBuilder::try_new(file_bytes.clone())
+            .unwrap()
+            .with_morsels([morsel])
+            .with_offset(8)
+            .with_limit(10)
+            .build()
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+    let windowed = concat_batches(&schema, &sync_windowed);
+    let windowed_ids = windowed
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    let expected_window: Vec<i32> = (13..15).chain(500..508).collect();
+    assert_eq!(windowed_ids.values(), expected_window.as_slice());
+
+    // Overlapping / unsorted ranges are rejected with InvalidRowSelection.
+    let bad = RowGroupMorsel::from_ranges(0, [10..20, 15..25]);
+    let err = ParquetRecordBatchReaderBuilder::try_new(file_bytes)
+        .unwrap()
+        .with_morsels([bad])
+        .build()
+        .unwrap_err();
+    assert!(matches!(err, ArrowError::InvalidRowSelection { .. }));
+}
+
+fn build_virtual_row_index_fixture() -> Bytes {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("flag", DataType::Int32, false),
+    ]));
+    // 3 row groups with distinct sizes: 100, 150, 80 -> file offsets 0, 100, 250 (total 330).
+    let rg_sizes = [100_usize, 150, 80];
+    let mut batches = Vec::new();
+    let mut next_id = 0_i32;
+    for &size in &rg_sizes {
+        let ids = Int32Array::from_iter_values(next_id..next_id + i32::try_from(size).unwrap());
+        let flags = Int32Array::from_iter_values((0..size).map(|i| i32::try_from(i % 5).unwrap()));
+        next_id += i32::try_from(size).unwrap();
+        batches.push(
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(ids), Arc::new(flags)])
+                .unwrap(),
+        );
+    }
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(200))
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .build();
+    let mut buf = Vec::new();
+    let mut writer =
+        parquet::arrow::ArrowWriter::try_new(&mut buf, Arc::clone(&schema), Some(props)).unwrap();
+    for b in &batches {
+        writer.write(b).unwrap();
+        writer.flush().unwrap();
+    }
+    writer.close().unwrap();
+    Bytes::from(buf)
+}
+
+#[tokio::test]
+async fn virtual_file_row_index_and_row_group_index_accurate_across_filters_and_morsels() {
+    let file_bytes = build_virtual_row_index_fixture();
+
+    // 1. Stage 4b deferred filter (projected `flag == 0`) + virtual columns (sync & async).
+    let filter = RowFilter::single(ColumnFilter::eq("flag", 0_i32));
+    let sync_builder = ParquetRecordBatchReaderBuilder::try_new(file_bytes.clone())
+        .unwrap()
+        .with_filter(&filter)
+        .unwrap()
+        .with_row_index_column("_row_idx")
+        .unwrap()
+        .with_row_group_index_column("_rg_idx")
+        .unwrap()
+        .with_batch_size(17);
+    let out_schema = Arc::clone(sync_builder.arrow_schema());
+    let sync_out = concat_batches(
+        &out_schema,
+        &sync_builder
+            .build()
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap(),
+    );
+    let async_out = concat_batches(
+        &out_schema,
+        &collect_stream(
+            ParquetRecordBatchStreamBuilder::try_new(file_bytes.clone())
+                .await
+                .unwrap()
+                .with_filter(&filter)
+                .unwrap()
+                .with_row_index_column("_row_idx")
+                .unwrap()
+                .with_row_group_index_column("_rg_idx")
+                .unwrap()
+                .with_batch_size(17)
+                .build()
+                .unwrap(),
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(sync_out, async_out);
+    assert_eq!(sync_out.num_rows(), 66); // 20 + 30 + 16
+    let ids = sync_out
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    let row_idxs = sync_out
+        .column(2)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    let rg_idxs = sync_out
+        .column(3)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    for r in 0..sync_out.num_rows() {
+        let id = i64::from(ids.value(r));
+        assert_eq!(
+            row_idxs.value(r),
+            id,
+            "file_row_index must match global row id"
+        );
+        let expected_rg = if id < 100 {
+            0
+        } else if id < 250 {
+            1
+        } else {
+            2
+        };
+        assert_eq!(rg_idxs.value(r), expected_rg);
+    }
+}
+
+#[test]
+fn virtual_row_index_zero_leaf_projection_disjoint_morsels_and_duplicate_name() {
+    let file_bytes = build_virtual_row_index_fixture();
+    let filter = RowFilter::single(ColumnFilter::eq("flag", 0_i32));
+
+    // Zero-Parquet-column projection with virtual columns + Stage 4a filter + disjoint morsel.
+    let morsels = [
+        RowGroupMorsel::from_ranges(1, [5..20, 100..115]),
+        RowGroupMorsel::new(2, 0..10),
+    ];
+    let zero_leaf_builder = ParquetRecordBatchReaderBuilder::try_new(file_bytes.clone())
+        .unwrap()
+        .with_projection(&Projection::Columns(vec![]))
+        .unwrap()
+        .with_morsels(morsels)
+        .with_filter(&filter)
+        .unwrap()
+        .with_row_index_column("_row_idx")
+        .unwrap()
+        .with_row_group_index_column("_rg_idx")
+        .unwrap();
+    let zero_schema = Arc::clone(zero_leaf_builder.arrow_schema());
+    let zero_out = concat_batches(
+        &zero_schema,
+        &zero_leaf_builder
+            .build()
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap(),
+    );
+    let zero_rows = zero_out
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    let zero_rgs = zero_out
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    // RG 1 offset=100: [5,10,15] + [100,105,110] -> [105,110,115,200,205,210]; RG 2 offset=250: [0,5] -> [250,255]
+    assert_eq!(
+        zero_rows.values(),
+        &[105, 110, 115, 200, 205, 210, 250, 255]
+    );
+    assert_eq!(zero_rgs.values(), &[1, 1, 1, 1, 1, 1, 2, 2]);
+
+    // 3. Duplicate column name is rejected.
+    let dup_err = ParquetRecordBatchReaderBuilder::try_new(file_bytes)
+        .unwrap()
+        .with_row_index_column("id")
+        .unwrap_err();
+    assert!(matches!(dup_err, ArrowError::InvalidProjection { .. }));
+}

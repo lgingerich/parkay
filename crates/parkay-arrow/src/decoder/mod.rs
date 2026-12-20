@@ -23,7 +23,7 @@ use parkay::pruning::OffsetIndex;
 pub(crate) use self::deferred::DeferredSpan;
 use self::mask::{find_selection_window, last_set_bit};
 use crate::ArrowError;
-use crate::array::assemble::assemble_columns;
+use crate::array::assemble::{RowIndexContext, assemble_columns};
 use crate::array::dict::{
     DictKeyType, LoadedDictionary, decode_dictionary_batch, decode_fallback_dictionary_batch,
     load_dictionary,
@@ -31,7 +31,7 @@ use crate::array::dict::{
 use crate::array::eval::CompiledLeafFilter;
 use crate::array::leaf::{BatchSizing, BatchWindow, DecodedLeaf, LeafInput, decode_leaf_batch};
 use crate::filter::{BatchPredicate, DeferredPredicate};
-use crate::reader::{RowGroupMorsel, common};
+use crate::reader::{ArrowReaderMetrics, RowGroupMorsel, common};
 use crate::schema::{ArrowSchemaPlan, FieldPlan, LeafPlan};
 use crate::unchecked;
 
@@ -366,11 +366,14 @@ pub struct RowGroupDecoder {
     pub(super) parquet_schema: Arc<ParquetSchema>,
     pub(super) leaves: Vec<LeafRuntime>,
     pub(super) codecs: Codecs,
+    pub(super) row_group_index: u32,
+    pub(super) file_row_offset: u64,
     pub(super) row_group_rows: u64,
     pub(super) rows_read: u64,
     pub(super) selection: Option<ValidatedSelection>,
     pub(super) offset_indexes: HashMap<u32, OffsetIndex>,
     pub(super) deferred_plan: DeferredFilterPlan,
+    pub(super) metrics: Option<Arc<ArrowReaderMetrics>>,
 }
 
 impl RowGroupDecoder {
@@ -504,16 +507,21 @@ impl RowGroupDecoder {
             });
         }
 
+        let file_row_offset = compute_file_row_offset(&plan, metadata, row_group);
+
         Ok(Self {
             plan,
             parquet_schema,
             leaves,
             codecs: reuse.codecs,
+            row_group_index: row_group,
+            file_row_offset,
             row_group_rows,
             rows_read: 0,
             selection: None,
             offset_indexes: HashMap::new(),
             deferred_plan: DeferredFilterPlan::default(),
+            metrics: None,
         })
     }
 
@@ -537,16 +545,14 @@ impl RowGroupDecoder {
         }
     }
 
-    /// Prepares a decoder for `morsel` (`row_group` + contiguous row range) under `plan`.
-    ///
-    /// Equivalent to calling [`Self::try_new`] for `morsel.row_group()` followed by
-    /// [`Self::with_row_range`] for `morsel.rows()`.
+    /// Prepares a decoder for `morsel` (`row_group` + contiguous or multi-range row
+    /// selection) under `plan`.
     ///
     /// # Errors
     ///
-    /// Returns an error if `morsel.row_group()` is out of range, `morsel.rows()` is
-    /// inverted or exceeds the row group's row count, metadata extraction fails, or any
-    /// projected chunk cannot be opened.
+    /// Returns an error if `morsel.row_group()` is out of range, any row range in `morsel`
+    /// is inverted, unsorted, overlapping, or exceeds the row group's row count, metadata
+    /// extraction fails, or any projected chunk cannot be opened.
     pub fn try_new_morsel(
         plan: Arc<ArrowSchemaPlan>,
         parquet_schema: Arc<ParquetSchema>,
@@ -554,8 +560,16 @@ impl RowGroupDecoder {
         morsel: &RowGroupMorsel,
         limits: &Limits,
     ) -> Result<Self, ArrowError> {
-        Self::try_new(plan, parquet_schema, metadata, morsel.row_group(), limits)?
-            .with_row_range(morsel.rows())
+        let decoder = Self::try_new(plan, parquet_schema, metadata, morsel.row_group(), limits)?;
+        decoder.with_row_ranges(morsel.row_ranges())
+    }
+
+    /// Attaches an [`ArrowReaderMetrics`] collector to record Stage 4b deferred pushdown
+    /// row counts.
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: Arc<ArrowReaderMetrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
     }
 
     /// Attaches decoded [`OffsetIndex`]es keyed by Parquet leaf column index so
@@ -635,6 +649,30 @@ impl RowGroupDecoder {
         };
         let bitmask =
             common::build_range_bitmask(rows_u32, (rows.start as u32)..(rows.end as u32))?;
+        self.with_row_selection(bitmask)
+    }
+
+    /// Restricts decoding to an arbitrary sorted, non-overlapping sequence of half-open row
+    /// ranges within this row group.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArrowError::InvalidRowSelection`] if any range is inverted, out of order,
+    /// overlapping, exceeds [`Self::row_group_rows`], or the row group exceeds `u32::MAX` rows.
+    pub fn with_row_ranges(self, ranges: &[Range<u64>]) -> Result<Self, ArrowError> {
+        if let [single] = ranges {
+            return self.with_row_range(single.clone());
+        }
+        let Ok(rows_u32) = u32::try_from(self.row_group_rows) else {
+            return Err(ArrowError::InvalidRowSelection {
+                reason: format!(
+                    "row group row count {} exceeds u32::MAX",
+                    self.row_group_rows
+                ),
+            });
+        };
+        let validated = common::validate_row_ranges_u32(ranges, self.row_group_rows)?;
+        let bitmask = common::build_ranges_bitmask(rows_u32, &validated)?;
         self.with_row_selection(bitmask)
     }
 
@@ -883,6 +921,7 @@ impl RowGroupDecoder {
                 (step, step as usize, None, false)
             };
 
+        let batch_start_row = self.rows_read;
         let has_offset_indexes = !self.offset_indexes.is_empty();
         let mut decoded_leaves: Vec<DecodedLeaf> = Vec::with_capacity(self.leaves.len());
         for (rt, leaf_plan) in self.leaves.iter_mut().zip(self.plan.leaves()) {
@@ -907,12 +946,18 @@ impl RowGroupDecoder {
             decoded_leaves.push(decoded);
         }
 
+        let batch = self.assemble_batch(
+            decoded_leaves,
+            output_rows,
+            batch_start_row,
+            batch_selection,
+        )?;
         if reached_end {
             self.rows_read = self.row_group_rows;
         } else {
             self.rows_read += u64::from(step_rows);
         }
-        self.assemble_batch(decoded_leaves, output_rows).map(Some)
+        Ok(Some(batch))
     }
 
     /// Assembles decoded leaves into a [`RecordBatch`]. Non-generic and outlined so batch
@@ -923,12 +968,21 @@ impl RowGroupDecoder {
         &self,
         decoded_leaves: Vec<DecodedLeaf>,
         output_rows: usize,
+        batch_start_row: u64,
+        batch_selection: Option<RowSelection<'_>>,
     ) -> Result<RecordBatch, ArrowError> {
+        let row_ctx = RowIndexContext {
+            row_group_index: self.row_group_index,
+            file_row_offset: self.file_row_offset,
+            batch_start_row,
+            selection: batch_selection,
+        };
         let columns = assemble_columns(
             self.plan.fields(),
             decoded_leaves,
             self.plan.ancestor_count(),
             output_rows,
+            row_ctx,
         )?;
         Ok(unchecked::record_batch(
             Arc::clone(self.plan.arrow_schema()),
@@ -936,6 +990,17 @@ impl RowGroupDecoder {
             output_rows,
         )?)
     }
+}
+
+fn compute_file_row_offset(plan: &ArrowSchemaPlan, metadata: &Metadata, row_group: u32) -> u64 {
+    if !plan.has_virtual_columns() {
+        return 0;
+    }
+    let mut offset = 0_u64;
+    for prior_rg in 0..row_group {
+        offset = offset.saturating_add(metadata.row_group_row_count(prior_rg).unwrap_or(0));
+    }
+    offset
 }
 
 /// Computes the next selection window for eager row-selected decoding. Non-generic and

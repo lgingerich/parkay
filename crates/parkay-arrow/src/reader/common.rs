@@ -16,6 +16,7 @@ use parkay::metadata::{
 };
 use parkay::pruning::OffsetIndex;
 
+use super::metrics::ArrowReaderMetrics;
 use super::morsel::RowGroupMorsel;
 use super::{DEFAULT_BATCH_SIZE, ParquetFile};
 use crate::ArrowError;
@@ -114,6 +115,7 @@ pub(crate) struct ReaderBuilderState {
     pub(crate) dynamic_filter: Option<Arc<dyn DynamicRowFilter>>,
     pub(crate) batch_predicates: Vec<Arc<dyn BatchPredicate>>,
     pub(crate) read_options: ReadOptions,
+    pub(crate) metrics: Option<Arc<ArrowReaderMetrics>>,
 }
 
 impl ReaderBuilderState {
@@ -133,6 +135,7 @@ impl ReaderBuilderState {
             dynamic_filter: None,
             batch_predicates: Vec::new(),
             read_options,
+            metrics: None,
         }
     }
 
@@ -142,6 +145,30 @@ impl ReaderBuilderState {
         self.plan = Arc::new(projected);
         self.resolved_plan = OnceLock::new();
         Ok(())
+    }
+
+    pub(crate) fn apply_row_index_column(
+        &mut self,
+        name: impl Into<String>,
+    ) -> Result<(), ArrowError> {
+        let updated = self.plan.with_row_index_column(name)?;
+        self.plan = Arc::new(updated);
+        self.resolved_plan = OnceLock::new();
+        Ok(())
+    }
+
+    pub(crate) fn apply_row_group_index_column(
+        &mut self,
+        name: impl Into<String>,
+    ) -> Result<(), ArrowError> {
+        let updated = self.plan.with_row_group_index_column(name)?;
+        self.plan = Arc::new(updated);
+        self.resolved_plan = OnceLock::new();
+        Ok(())
+    }
+
+    pub(crate) fn set_metrics(&mut self, metrics: Arc<ArrowReaderMetrics>) {
+        self.metrics = Some(metrics);
     }
 
     pub(crate) fn set_row_groups(&mut self, row_groups: impl IntoIterator<Item = u32>) {
@@ -267,6 +294,7 @@ impl ReaderBuilderState {
             &self.plan,
             &self.parquet_schema,
             self.read_options,
+            self.metrics.clone(),
         );
         Ok(RowGroupScanState {
             metadata: self.metadata,
@@ -283,6 +311,7 @@ impl ReaderBuilderState {
             batch_predicates,
             decoder_reuse: None,
             facts: ChunkFacts::new(),
+            metrics: self.metrics,
         })
     }
 }
@@ -317,9 +346,15 @@ pub(crate) struct RowGroupScanState {
     pub(crate) batch_predicates: Vec<CompiledBatchPredicate>,
     pub(crate) decoder_reuse: Option<DecoderReuse>,
     pub(crate) facts: ChunkFacts,
+    pub(crate) metrics: Option<Arc<ArrowReaderMetrics>>,
 }
 
 impl RowGroupScanState {
+    pub(crate) fn record_bytes_scanned(&self, bytes: u64) {
+        if let Some(ref metrics) = self.metrics {
+            metrics.record_bytes_scanned(bytes);
+        }
+    }
     pub(crate) fn recycle_decoder(&mut self, decoder: RowGroupDecoder) {
         self.decoder_reuse = Some(decoder.into_reuse());
     }
@@ -348,7 +383,7 @@ impl RowGroupScanState {
     pub(crate) fn start_filter(
         &mut self,
         rg_idx: u32,
-        sub_range: Option<Range<u32>>,
+        sub_selection: &MorselSelection,
         file_len: u64,
     ) -> Result<FilterStart<'_>, ArrowError> {
         let Some(filter) =
@@ -356,7 +391,7 @@ impl RowGroupScanState {
                 .prepare_for_row_group(&self.metadata, &self.parquet_schema, &self.plan)?
         else {
             let selection =
-                selection_for_sub_range(&self.metadata, rg_idx, sub_range, &self.limits)?;
+                selection_for_morsel(&self.metadata, rg_idx, sub_selection, &self.limits)?;
             return Ok(FilterStart::Unfiltered(RowGroupFilterPlan {
                 selection,
                 ..RowGroupFilterPlan::default()
@@ -370,7 +405,7 @@ impl RowGroupScanState {
             &self.metadata,
             &self.parquet_schema,
             rg_idx,
-            sub_range,
+            sub_selection,
             file_len,
             &self.limits,
             codecs,
@@ -392,7 +427,7 @@ impl RowGroupScanState {
     ) -> Result<RowGroupDecoder, ArrowError> {
         seed_preloaded_offset_indexes(&mut self.preloaded_offset_indexes, rg_idx, offset_indexes);
         let reuse = self.decoder_reuse.take();
-        prepare_row_group_decoder(
+        let mut decoder = prepare_row_group_decoder(
             Arc::clone(&self.plan),
             Arc::clone(&self.parquet_schema),
             &self.metadata,
@@ -406,7 +441,11 @@ impl RowGroupScanState {
             },
             reuse,
             &mut self.facts,
-        )
+        )?;
+        if let Some(ref metrics) = self.metrics {
+            decoder = decoder.with_metrics(Arc::clone(metrics));
+        }
+        Ok(decoder)
     }
 }
 
@@ -522,16 +561,86 @@ pub(crate) enum RowGroupSelection {
     },
 }
 
-/// Validated row-group work unit with an optional sub-row-group row range.
+/// Validated sub-row-group row selection for a [`ResolvedMorsel`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MorselSelection {
+    /// Every row in the row group (`0..rg_rows`).
+    All,
+    /// Single contiguous sub-range within `0..rg_rows`.
+    Range(Range<u32>),
+    /// Arbitrary sorted, non-overlapping non-empty ranges within `0..rg_rows`.
+    Ranges(Vec<Range<u32>>),
+}
+
+impl MorselSelection {
+    pub(crate) fn is_empty(&self) -> bool {
+        match self {
+            Self::All => false,
+            Self::Range(range) => range.is_empty(),
+            Self::Ranges(ranges) => ranges.iter().all(Range::is_empty),
+        }
+    }
+
+    pub(crate) fn build_bitmask(
+        &self,
+        rg_rows_u32: u32,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, ArrowError> {
+        match self {
+            Self::All => Ok(None),
+            Self::Range(range) => {
+                build_range_bitmask_capped(rg_rows_u32, range.clone(), max_bytes).map(Some)
+            }
+            Self::Ranges(ranges) => {
+                build_ranges_bitmask_capped(rg_rows_u32, ranges, max_bytes).map(Some)
+            }
+        }
+    }
+}
+
+/// Validated row-group work unit with an optional sub-row-group row selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedMorsel {
     pub(crate) row_group: u32,
-    pub(crate) sub_range: Option<Range<u32>>,
+    pub(crate) sub_selection: MorselSelection,
+}
+
+fn trim_ranges_for_window(
+    ranges: &[Range<u32>],
+    remaining_offset: &mut u64,
+    remaining_limit: &mut Option<u64>,
+) -> Vec<Range<u32>> {
+    let mut kept = Vec::new();
+    for range in ranges {
+        if *remaining_limit == Some(0) {
+            break;
+        }
+        let len = u64::from(range.end - range.start);
+        if *remaining_offset >= len {
+            *remaining_offset -= len;
+            continue;
+        }
+        let new_start = range.start + (*remaining_offset as u32);
+        *remaining_offset = 0;
+        let available = u64::from(range.end - new_start);
+        let take = match remaining_limit {
+            Some(rem) => {
+                let take = available.min(*rem);
+                *rem -= take;
+                take
+            }
+            None => available,
+        };
+        if take > 0 {
+            kept.push(new_start..(new_start + take as u32));
+        }
+    }
+    kept
 }
 
 /// Trims an unfiltered list of resolved morsels against `offset` and `limit`, skipping
 /// whole leading/trailing morsels and narrowing partially overlapping morsels into
-/// `sub_range`s so skipped row groups and pages incur zero I/O.
+/// `sub_selection`s so skipped row groups and pages incur zero I/O.
 ///
 /// Returns any residual offset that could not be represented as a `u32` sub-range (only
 /// possible for row groups exceeding `u32::MAX` rows).
@@ -551,60 +660,124 @@ fn trim_unfiltered_morsels(
             break;
         }
         let rg_rows = metadata.row_group_row_count(morsel.row_group).unwrap_or(0);
-        let (base_start, base_end) = match &morsel.sub_range {
-            Some(range) => (u64::from(range.start), u64::from(range.end)),
-            None => (0, rg_rows),
-        };
-        let morsel_rows = base_end.saturating_sub(base_start);
-        if morsel_rows == 0 {
-            continue;
-        }
-        if remaining_offset >= morsel_rows {
-            remaining_offset -= morsel_rows;
-            continue;
-        }
-
-        // Row groups above `u32::MAX` rows fall back to runtime `RowWindow` slicing.
-        if base_end > u64::from(u32::MAX) {
-            trimmed.push(morsel);
-            trimmed.extend(iter);
-            *morsels = trimmed;
-            return usize::try_from(remaining_offset).unwrap_or(usize::MAX);
-        }
-
-        let new_start = base_start + remaining_offset;
-        remaining_offset = 0;
-        let available = base_end - new_start;
-        let new_end = match &mut remaining_limit {
-            Some(rem) => {
-                let take = available.min(*rem);
-                *rem -= take;
-                new_start + take
+        match morsel.sub_selection {
+            MorselSelection::Ranges(ranges) => {
+                let kept =
+                    trim_ranges_for_window(&ranges, &mut remaining_offset, &mut remaining_limit);
+                if !kept.is_empty() {
+                    let sub_selection = if let [single] = kept.as_slice() {
+                        MorselSelection::Range(single.clone())
+                    } else {
+                        MorselSelection::Ranges(kept)
+                    };
+                    trimmed.push(ResolvedMorsel {
+                        row_group: morsel.row_group,
+                        sub_selection,
+                    });
+                }
             }
-            None => base_end,
-        };
-        if new_start == new_end {
-            continue;
+            sub @ (MorselSelection::All | MorselSelection::Range(_)) => {
+                let (base_start, base_end) = match &sub {
+                    MorselSelection::Range(range) => (u64::from(range.start), u64::from(range.end)),
+                    MorselSelection::All => (0, rg_rows),
+                    MorselSelection::Ranges(_) => unreachable!(),
+                };
+                let morsel_rows = base_end.saturating_sub(base_start);
+                if morsel_rows == 0 {
+                    continue;
+                }
+                if remaining_offset >= morsel_rows {
+                    remaining_offset -= morsel_rows;
+                    continue;
+                }
+                // Row groups above `u32::MAX` rows fall back to runtime `RowWindow` slicing.
+                if base_end > u64::from(u32::MAX) {
+                    trimmed.push(ResolvedMorsel {
+                        row_group: morsel.row_group,
+                        sub_selection: sub,
+                    });
+                    trimmed.extend(iter);
+                    *morsels = trimmed;
+                    return usize::try_from(remaining_offset).unwrap_or(usize::MAX);
+                }
+                let new_start = base_start + remaining_offset;
+                remaining_offset = 0;
+                let available = base_end - new_start;
+                let new_end = match &mut remaining_limit {
+                    Some(rem) => {
+                        let take = available.min(*rem);
+                        *rem -= take;
+                        new_start + take
+                    }
+                    None => base_end,
+                };
+                if new_start == new_end {
+                    continue;
+                }
+                let sub_selection = if new_start == 0 && new_end == rg_rows {
+                    MorselSelection::All
+                } else {
+                    MorselSelection::Range((new_start as u32)..(new_end as u32))
+                };
+                trimmed.push(ResolvedMorsel {
+                    row_group: morsel.row_group,
+                    sub_selection,
+                });
+            }
         }
-        let sub_range = if new_start == 0 && new_end == rg_rows {
-            None
-        } else {
-            let Ok(start_u32) = u32::try_from(new_start) else {
-                unreachable!("new_start <= base_end <= u32::MAX")
-            };
-            let Ok(end_u32) = u32::try_from(new_end) else {
-                unreachable!("new_end <= base_end <= u32::MAX")
-            };
-            Some(start_u32..end_u32)
-        };
-        trimmed.push(ResolvedMorsel {
-            row_group: morsel.row_group,
-            sub_range,
-        });
     }
 
     *morsels = trimmed;
     0
+}
+
+/// Validates a sorted, non-overlapping slice of row ranges against `rg_rows` and converts
+/// non-empty ranges to `u32`.
+pub(crate) fn validate_row_ranges_u32(
+    ranges: &[Range<u64>],
+    rg_rows: u64,
+) -> Result<Vec<Range<u32>>, ArrowError> {
+    let mut prev_end = 0_u64;
+    let mut out = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        if range.start > range.end {
+            return Err(ArrowError::InvalidRowSelection {
+                reason: format!("row range {}..{} is inverted", range.start, range.end),
+            });
+        }
+        if range.end > rg_rows {
+            return Err(ArrowError::InvalidRowSelection {
+                reason: format!(
+                    "row range {}..{} exceeds row group row count {rg_rows}",
+                    range.start, range.end
+                ),
+            });
+        }
+        if range.start < prev_end {
+            return Err(ArrowError::InvalidRowSelection {
+                reason: format!(
+                    "row range {}..{} overlaps or is out of order after {prev_end}",
+                    range.start, range.end
+                ),
+            });
+        }
+        prev_end = range.end;
+        if range.start == range.end {
+            continue;
+        }
+        let Ok(start_u32) = u32::try_from(range.start) else {
+            return Err(ArrowError::InvalidRowSelection {
+                reason: format!("row group row count {rg_rows} exceeds u32::MAX"),
+            });
+        };
+        let Ok(end_u32) = u32::try_from(range.end) else {
+            return Err(ArrowError::InvalidRowSelection {
+                reason: format!("row group row count {rg_rows} exceeds u32::MAX"),
+            });
+        };
+        out.push(start_u32..end_u32);
+    }
+    Ok(out)
 }
 
 /// Validates and resolves caller-supplied row-group or morsel selection against `metadata`.
@@ -618,7 +791,7 @@ pub(crate) fn resolve_morsels(
             (0..rg_count)
                 .map(|row_group| ResolvedMorsel {
                     row_group,
-                    sub_range: None,
+                    sub_selection: MorselSelection::All,
                 })
                 .collect(),
             HashMap::new(),
@@ -634,7 +807,7 @@ pub(crate) fn resolve_morsels(
                 }
                 out.push(ResolvedMorsel {
                     row_group: idx,
-                    sub_range: None,
+                    sub_selection: MorselSelection::All,
                 });
             }
             Ok((out, HashMap::new()))
@@ -652,44 +825,43 @@ pub(crate) fn resolve_morsels(
                         row_group_count: rg_count,
                     });
                 };
-                let rows = morsel.rows();
-                if rows.start > rows.end {
-                    return Err(ArrowError::InvalidRowSelection {
-                        reason: format!(
-                            "morsel row range {}..{} is inverted for row group {row_group}",
-                            rows.start, rows.end
-                        ),
-                    });
-                }
-                if rows.end > rg_rows {
-                    return Err(ArrowError::InvalidRowSelection {
-                        reason: format!(
-                            "morsel row range {}..{} exceeds row group {row_group} row count {rg_rows}",
-                            rows.start, rows.end
-                        ),
-                    });
-                }
-                if rows.start == rows.end {
-                    continue;
-                }
-                if rows.start == 0 && rows.end == rg_rows {
-                    out.push(ResolvedMorsel {
-                        row_group,
-                        sub_range: None,
-                    });
-                } else {
-                    if u32::try_from(rg_rows).is_err() {
-                        return Err(ArrowError::InvalidRowSelection {
-                            reason: format!(
-                                "row group {row_group} row count {rg_rows} exceeds u32::MAX"
-                            ),
+                let ranges = morsel.row_ranges();
+                if let [single] = ranges
+                    && single.start == 0
+                    && single.end == rg_rows
+                {
+                    if rg_rows > 0 {
+                        out.push(ResolvedMorsel {
+                            row_group,
+                            sub_selection: MorselSelection::All,
                         });
                     }
-                    out.push(ResolvedMorsel {
-                        row_group,
-                        sub_range: Some((rows.start as u32)..(rows.end as u32)),
+                    continue;
+                }
+                let validated = validate_row_ranges_u32(ranges, rg_rows)?;
+                if validated.is_empty() {
+                    continue;
+                }
+                if u32::try_from(rg_rows).is_err() {
+                    return Err(ArrowError::InvalidRowSelection {
+                        reason: format!(
+                            "row group {row_group} row count {rg_rows} exceeds u32::MAX"
+                        ),
                     });
                 }
+                let sub_selection = if let [single] = validated.as_slice() {
+                    if single.start == 0 && u64::from(single.end) == rg_rows {
+                        MorselSelection::All
+                    } else {
+                        MorselSelection::Range(single.clone())
+                    }
+                } else {
+                    MorselSelection::Ranges(validated)
+                };
+                out.push(ResolvedMorsel {
+                    row_group,
+                    sub_selection,
+                });
             }
             Ok((out, preloaded_offset_indexes))
         }
@@ -705,18 +877,20 @@ const MAX_RANGE_BITMASK_BYTES: usize = 64 * 1024 * 1024;
 /// Lower floor for the bitmask size cap when callers configure very small `page_size_max`.
 const MIN_RANGE_BITMASK_BYTES: usize = 16 * 1024;
 
-fn build_range_bitmask_capped(
+fn build_ranges_bitmask_capped(
     rg_rows_u32: u32,
-    range: Range<u32>,
+    ranges: &[Range<u32>],
     max_bytes: usize,
 ) -> Result<Vec<u8>, ArrowError> {
-    if range.start > range.end || range.end > rg_rows_u32 {
-        return Err(ArrowError::InvalidRowSelection {
-            reason: format!(
-                "morsel row range {}..{} out of bounds for row group with {rg_rows_u32} rows",
-                range.start, range.end
-            ),
-        });
+    for range in ranges {
+        if range.start > range.end || range.end > rg_rows_u32 {
+            return Err(ArrowError::InvalidRowSelection {
+                reason: format!(
+                    "morsel row range {}..{} out of bounds for row group with {rg_rows_u32} rows",
+                    range.start, range.end
+                ),
+            });
+        }
     }
     let byte_len = (rg_rows_u32 as usize).div_ceil(8);
     if byte_len > max_bytes {
@@ -730,11 +904,21 @@ fn build_range_bitmask_capped(
     let mut bitmask = vec![0_u8; byte_len];
     {
         let mut sel = RowSelectionMut::new(&mut bitmask, rg_rows_u32)?;
-        if let Some(mut slice) = sel.slice_mut(range.start, range.end - range.start) {
-            slice.fill(true);
+        for range in ranges {
+            if let Some(mut slice) = sel.slice_mut(range.start, range.end - range.start) {
+                slice.fill(true);
+            }
         }
     }
     Ok(bitmask)
+}
+
+fn build_range_bitmask_capped(
+    rg_rows_u32: u32,
+    range: Range<u32>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ArrowError> {
+    build_ranges_bitmask_capped(rg_rows_u32, std::slice::from_ref(&range), max_bytes)
 }
 
 /// Builds an LSB-first row-selection bitmask for a row group of `rg_rows_u32` rows with
@@ -746,17 +930,26 @@ pub(crate) fn build_range_bitmask(
     build_range_bitmask_capped(rg_rows_u32, range, MAX_RANGE_BITMASK_BYTES)
 }
 
-/// Builds an optional row-selection bitmask for an unfiltered morsel `sub_range`,
+/// Builds an LSB-first row-selection bitmask for a row group of `rg_rows_u32` rows with
+/// only bits in `ranges` set to `1`.
+pub(crate) fn build_ranges_bitmask(
+    rg_rows_u32: u32,
+    ranges: &[Range<u32>],
+) -> Result<Vec<u8>, ArrowError> {
+    build_ranges_bitmask_capped(rg_rows_u32, ranges, MAX_RANGE_BITMASK_BYTES)
+}
+
+/// Builds an optional row-selection bitmask for an unfiltered morsel `sub_selection`,
 /// enforcing both `limits.page_size_max()` and the 64 MiB hard ceiling before allocating.
-pub(crate) fn selection_for_sub_range(
+pub(crate) fn selection_for_morsel(
     metadata: &Metadata,
     rg_idx: u32,
-    sub_range: Option<Range<u32>>,
+    sub_selection: &MorselSelection,
     limits: &Limits,
 ) -> Result<Option<Vec<u8>>, ArrowError> {
-    let Some(range) = sub_range else {
+    if matches!(sub_selection, MorselSelection::All) {
         return Ok(None);
-    };
+    }
     let rg_rows = metadata.row_group_row_count(rg_idx).unwrap_or(0);
     let Ok(rg_rows_u32) = u32::try_from(rg_rows) else {
         return Err(ArrowError::InvalidRowSelection {
@@ -766,7 +959,7 @@ pub(crate) fn selection_for_sub_range(
     let max_bytes = usize::try_from(limits.page_size_max())
         .unwrap_or(usize::MAX)
         .clamp(MIN_RANGE_BITMASK_BYTES, MAX_RANGE_BITMASK_BYTES);
-    build_range_bitmask_capped(rg_rows_u32, range, max_bytes).map(Some)
+    sub_selection.build_bitmask(rg_rows_u32, max_bytes)
 }
 
 /// Filter and selection configuration attached to a [`RowGroupDecoder`].

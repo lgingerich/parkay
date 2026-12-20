@@ -4,10 +4,13 @@
 
 use std::sync::Arc;
 
-use arrow_array::{Array, ArrayRef, NullArray, OffsetSizeTrait, make_array};
+use arrow_array::{
+    Array, ArrayRef, Int32Array, Int64Array, NullArray, OffsetSizeTrait, make_array,
+};
 use arrow_buffer::{ArrowNativeType, Buffer, MutableBuffer, NullBuffer, ScalarBuffer};
 use arrow_data::transform::MutableArrayData;
 use arrow_schema::{DataType, FieldRef, IntervalUnit, UnionMode};
+use parkay::column::RowSelection;
 
 use super::leaf::{DecodedAncestor, DecodedLeaf};
 use crate::ArrowError;
@@ -23,13 +26,24 @@ const MAX_FIXED_SIZE_LIST_PAD_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum type-nesting depth walked by fixed-size-list padding helpers.
 const PAD_TYPE_DEPTH_MAX: u16 = 256;
 
-/// Mutable leaf and ancestor arrays consumed once during bottom-up batch assembly.
-struct AssemblyState {
-    leaves: Vec<Option<ArrayRef>>,
-    ancestors: Vec<Option<DecodedAncestor>>,
+/// Per-batch row-origin metadata used to synthesize virtual `file_row_index` and
+/// `row_group_index` columns during batch assembly.
+#[derive(Clone, Copy)]
+pub(crate) struct RowIndexContext<'a> {
+    pub(crate) row_group_index: u32,
+    pub(crate) file_row_offset: u64,
+    pub(crate) batch_start_row: u64,
+    pub(crate) selection: Option<RowSelection<'a>>,
 }
 
-impl AssemblyState {
+/// Mutable leaf and ancestor arrays consumed once during bottom-up batch assembly.
+struct AssemblyState<'a> {
+    leaves: Vec<Option<ArrayRef>>,
+    ancestors: Vec<Option<DecodedAncestor>>,
+    row_ctx: RowIndexContext<'a>,
+}
+
+impl AssemblyState<'_> {
     fn take_leaf(&mut self, leaf_id: usize) -> ArrayRef {
         let Some(array) = self.leaves[leaf_id].take() else {
             panic!("leaf {leaf_id} already consumed during assembly");
@@ -143,6 +157,13 @@ impl AssemblyState {
                 *ordered,
                 parent_slots,
             ),
+            FieldPlan::FileRowIndex { .. } => {
+                Ok(build_file_row_index_array(self.row_ctx, parent_slots))
+            }
+            FieldPlan::RowGroupIndex { .. } => Ok(build_row_group_index_array(
+                self.row_ctx.row_group_index,
+                parent_slots,
+            )),
         }
     }
 
@@ -470,6 +491,7 @@ pub(crate) fn assemble_columns(
     decoded_leaves: Vec<DecodedLeaf>,
     ancestor_count: usize,
     row_count: usize,
+    row_ctx: RowIndexContext<'_>,
 ) -> Result<Vec<ArrayRef>, ArrowError> {
     let mut leaves: Vec<Option<ArrayRef>> = Vec::with_capacity(decoded_leaves.len());
     let mut ancestors: Vec<Option<DecodedAncestor>> = (0..ancestor_count).map(|_| None).collect();
@@ -482,12 +504,56 @@ pub(crate) fn assemble_columns(
         }
     }
 
-    let mut state = AssemblyState { leaves, ancestors };
+    let mut state = AssemblyState {
+        leaves,
+        ancestors,
+        row_ctx,
+    };
     let mut columns = Vec::with_capacity(fields.len());
     for plan in fields {
         columns.push(state.assemble_field(plan, row_count, None)?);
     }
     Ok(columns)
+}
+
+fn build_file_row_index_array(row_ctx: RowIndexContext<'_>, row_count: usize) -> ArrayRef {
+    let base = row_ctx
+        .file_row_offset
+        .saturating_add(row_ctx.batch_start_row);
+    let mut values = Vec::with_capacity(row_count);
+    if let Some(sel) = row_ctx.selection {
+        let bytes = sel.bytes();
+        let start_bit = sel.bit_offset() as usize;
+        let total_bits = sel.row_count() as usize;
+        let mut rel_row = 0_usize;
+        while rel_row < total_bits {
+            let bit_pos = start_bit + rel_row;
+            let byte_idx = bit_pos / 8;
+            let bit_in_byte = bit_pos % 8;
+            let bits_in_this_byte = (8 - bit_in_byte).min(total_bits - rel_row);
+            let mask = ((1_u16 << bits_in_this_byte) - 1) as u8;
+            let mut active = (bytes[byte_idx] >> bit_in_byte) & mask;
+            while active != 0 {
+                let tz = active.trailing_zeros() as usize;
+                let file_row = base.saturating_add((rel_row + tz) as u64);
+                values.push(i64::try_from(file_row).unwrap_or(i64::MAX));
+                active &= active - 1;
+            }
+            rel_row += bits_in_this_byte;
+        }
+    } else {
+        for offset in 0..row_count {
+            let file_row = base.saturating_add(offset as u64);
+            values.push(i64::try_from(file_row).unwrap_or(i64::MAX));
+        }
+    }
+    debug_assert_eq!(values.len(), row_count);
+    Arc::new(Int64Array::from(values))
+}
+
+fn build_row_group_index_array(row_group_index: u32, row_count: usize) -> ArrayRef {
+    let rg_i32 = i32::try_from(row_group_index).unwrap_or(i32::MAX);
+    Arc::new(Int32Array::from(vec![rg_i32; row_count]))
 }
 
 fn check_len(field: &FieldRef, found: usize, expected: usize) -> Result<(), ArrowError> {

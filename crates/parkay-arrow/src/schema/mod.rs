@@ -464,6 +464,16 @@ pub(crate) enum FieldPlan {
         entries_node: u32,
         outer_node: u32,
     },
+    /// Virtual non-null `Int64` column carrying each surviving row's 0-based file-wide
+    /// row index (`0..file_rows`), synthesized during batch assembly with zero Parquet I/O.
+    FileRowIndex {
+        field: FieldRef,
+    },
+    /// Virtual non-null `Int32` column carrying each surviving row's 0-based Parquet row
+    /// group index (`0..row_group_count`), synthesized during batch assembly with zero I/O.
+    RowGroupIndex {
+        field: FieldRef,
+    },
 }
 
 impl FieldPlan {
@@ -474,7 +484,9 @@ impl FieldPlan {
             | Self::Struct { field, .. }
             | Self::List { field, .. }
             | Self::FixedSizeList { field, .. }
-            | Self::Map { field, .. } => field,
+            | Self::Map { field, .. }
+            | Self::FileRowIndex { field }
+            | Self::RowGroupIndex { field } => field,
         }
     }
 }
@@ -696,7 +708,9 @@ impl ArrowSchemaPlan {
             | FieldPlan::Struct { .. }
             | FieldPlan::List { .. }
             | FieldPlan::FixedSizeList { .. }
-            | FieldPlan::Map { .. } => None,
+            | FieldPlan::Map { .. }
+            | FieldPlan::FileRowIndex { .. }
+            | FieldPlan::RowGroupIndex { .. } => None,
         })
     }
 
@@ -713,7 +727,71 @@ impl ArrowSchemaPlan {
             | FieldPlan::Struct { .. }
             | FieldPlan::List { .. }
             | FieldPlan::FixedSizeList { .. }
-            | FieldPlan::Map { .. } => None,
+            | FieldPlan::Map { .. }
+            | FieldPlan::FileRowIndex { .. }
+            | FieldPlan::RowGroupIndex { .. } => None,
+        })
+    }
+
+    /// Returns `true` if this plan includes any virtual metadata columns
+    /// (`file_row_index` or `row_group_index`).
+    #[must_use]
+    pub fn has_virtual_columns(&self) -> bool {
+        self.fields.iter().any(|plan| {
+            matches!(
+                plan,
+                FieldPlan::FileRowIndex { .. } | FieldPlan::RowGroupIndex { .. }
+            )
+        })
+    }
+
+    /// Returns a copy of this plan with a virtual non-null `Int64` column appended that
+    /// reports each surviving row's 0-based file-wide row index.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArrowError::InvalidProjection`] if `name` collides with an existing
+    /// top-level field in this plan.
+    pub fn with_row_index_column(&self, name: impl Into<String>) -> Result<Self, ArrowError> {
+        let name = name.into();
+        let field = Arc::new(Field::new(name, DataType::Int64, false));
+        self.append_virtual_field(FieldPlan::FileRowIndex { field })
+    }
+
+    /// Returns a copy of this plan with a virtual non-null `Int32` column appended that
+    /// reports each surviving row's 0-based Parquet row group index.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArrowError::InvalidProjection`] if `name` collides with an existing
+    /// top-level field in this plan.
+    pub fn with_row_group_index_column(&self, name: impl Into<String>) -> Result<Self, ArrowError> {
+        let name = name.into();
+        let field = Arc::new(Field::new(name, DataType::Int32, false));
+        self.append_virtual_field(FieldPlan::RowGroupIndex { field })
+    }
+
+    fn append_virtual_field(&self, virtual_plan: FieldPlan) -> Result<Self, ArrowError> {
+        let col_name = virtual_plan.field().name();
+        if self.arrow_schema.index_of(col_name).is_ok() {
+            return Err(ArrowError::InvalidProjection {
+                reason: format!("virtual column `{col_name}` already exists in Arrow schema"),
+            });
+        }
+        let mut fields = self.fields.clone();
+        fields.push(virtual_plan);
+        let new_fields: Fields = fields.iter().map(|p| Arc::clone(p.field())).collect();
+        let new_schema = Arc::new(ArrowSchema::new_with_metadata(
+            new_fields,
+            self.arrow_schema.metadata().clone(),
+        ));
+        Ok(Self {
+            arrow_schema: new_schema,
+            fields,
+            leaves: self.leaves.clone(),
+            leaf_columns: self.leaf_columns.clone(),
+            ancestor_count: self.ancestor_count,
+            pending_dictionary_preserve: self.pending_dictionary_preserve,
         })
     }
 
@@ -936,7 +1014,9 @@ fn promote_field_plan_dictionaries(
                 false
             }
         }
-        FieldPlan::Null { .. } => false,
+        FieldPlan::Null { .. }
+        | FieldPlan::FileRowIndex { .. }
+        | FieldPlan::RowGroupIndex { .. } => false,
         FieldPlan::Struct {
             field, children, ..
         } => {
@@ -1076,12 +1156,56 @@ fn prune_plan_by_leaves(
                 outer_node: *outer_node,
             })
         }
-        FieldPlan::Map { key, value, .. } => {
-            let has_key = prune_plan_by_leaves(key, old_leaves, keep_cols).is_some();
-            let has_val = prune_plan_by_leaves(value, old_leaves, keep_cols).is_some();
-            (has_key || has_val).then(|| plan.clone())
-        }
+        FieldPlan::Map { .. } => prune_map_by_leaves(plan, old_leaves, keep_cols),
+        FieldPlan::FileRowIndex { .. } | FieldPlan::RowGroupIndex { .. } => Some(plan.clone()),
     }
+}
+
+fn prune_map_by_leaves(
+    plan: &FieldPlan,
+    old_leaves: &[LeafPlan],
+    keep_cols: &HashSet<u32>,
+) -> Option<FieldPlan> {
+    let FieldPlan::Map {
+        field,
+        entries_field,
+        key,
+        value,
+        offsets_ancestor,
+        validity_ancestor,
+        ordered,
+        entries_node,
+        outer_node,
+    } = plan
+    else {
+        return None;
+    };
+    let kept_key = prune_plan_by_leaves(key, old_leaves, keep_cols);
+    let kept_val = prune_plan_by_leaves(value, old_leaves, keep_cols);
+    if kept_key.is_none() && kept_val.is_none() {
+        return None;
+    }
+    // Arrow Map always requires both key and value children, while preserving any nested
+    // subfield pruning applied inside `key` or `value` (e.g. `Map<K, Struct<a, b, c>>`).
+    let new_key = kept_key.unwrap_or_else(|| (**key).clone());
+    let new_val = kept_val.unwrap_or_else(|| (**value).clone());
+    let entry_fields = Fields::from(vec![
+        Arc::clone(new_key.field()),
+        Arc::clone(new_val.field()),
+    ]);
+    let new_entries = with_data_type(entries_field, DataType::Struct(entry_fields));
+    let new_map_field = with_data_type(field, DataType::Map(Arc::clone(&new_entries), *ordered));
+    Some(FieldPlan::Map {
+        field: new_map_field,
+        entries_field: new_entries,
+        key: Box::new(new_key),
+        value: Box::new(new_val),
+        offsets_ancestor: *offsets_ancestor,
+        validity_ancestor: *validity_ancestor,
+        ordered: *ordered,
+        entries_node: *entries_node,
+        outer_node: *outer_node,
+    })
 }
 
 fn remap_leaf_ids(plan: &mut FieldPlan, old_leaves: &[LeafPlan], new_leaves: &mut Vec<LeafPlan>) {
@@ -1110,6 +1234,7 @@ fn remap_leaf_ids(plan: &mut FieldPlan, old_leaves: &[LeafPlan], new_leaves: &mu
             remap_leaf_ids(key, old_leaves, new_leaves);
             remap_leaf_ids(value, old_leaves, new_leaves);
         }
+        FieldPlan::FileRowIndex { .. } | FieldPlan::RowGroupIndex { .. } => {}
     }
 }
 
@@ -1187,7 +1312,10 @@ fn wire_plan_ancestors(
     next_id: &mut usize,
 ) -> Result<(), ArrowError> {
     match plan {
-        FieldPlan::Leaf { .. } | FieldPlan::Null { .. } => Ok(()),
+        FieldPlan::Leaf { .. }
+        | FieldPlan::Null { .. }
+        | FieldPlan::FileRowIndex { .. }
+        | FieldPlan::RowGroupIndex { .. } => Ok(()),
         FieldPlan::Struct {
             children,
             validity_ancestor,

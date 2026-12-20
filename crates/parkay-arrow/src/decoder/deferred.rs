@@ -422,11 +422,16 @@ impl RowGroupDecoder {
                 .collect(),
         };
 
+        let initial_selected = state.selection.selected_count(state.rows) as u64;
         if !self.deferred_plan.deferred_filters.is_empty() {
             self.eval_typed_deferred_filters(source, &mut state, eval_buf)?;
         }
         if !self.deferred_plan.batch_predicates.is_empty() {
             self.eval_batch_predicates(source, &mut state)?;
+        }
+        if let Some(ref metrics) = self.metrics {
+            let surviving = state.selection.selected_count(state.rows) as u64;
+            metrics.record_rows_pushdown(surviving, initial_selected.saturating_sub(surviving));
         }
 
         // Any filter leaf skipped by a currently-noop `BatchPredicate` still belongs to
@@ -588,7 +593,12 @@ impl RowGroupDecoder {
             decoded_leaves.push(decoded);
         }
 
-        self.assemble_batch(decoded_leaves, span.selected)
+        let batch_selection = if span.selected < span.rows as usize {
+            Some(RowSelection::new(&span.mask, span.rows)?)
+        } else {
+            None
+        };
+        self.assemble_batch(decoded_leaves, span.selected, span.start, batch_selection)
     }
 
     #[inline(never)]

@@ -1190,3 +1190,82 @@ fn fixed_size_list_pad_rejects_oversized_null_row_allocation() {
         );
     }
 }
+
+#[test]
+fn map_value_struct_subfield_projection_prunes_unselected_leaves() {
+    use arrow_array::cast::AsArray;
+    use arrow_array::{MapArray, StructArray};
+    use arrow_buffer::OffsetBuffer;
+    use arrow_schema::Fields;
+    use parkay_arrow::Projection;
+
+    let val_fields = Fields::from(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Utf8, false),
+    ]);
+    let entry_fields = Fields::from(vec![
+        Field::new("keys", DataType::Utf8, false),
+        Field::new("values", DataType::Struct(val_fields.clone()), true),
+    ]);
+    let map_field = Field::new(
+        "m",
+        DataType::Map(
+            Arc::new(Field::new(
+                "entries",
+                DataType::Struct(entry_fields.clone()),
+                false,
+            )),
+            false,
+        ),
+        false,
+    );
+    let schema = Arc::new(Schema::new(vec![map_field]));
+
+    let keys = Arc::new(StringArray::from(vec!["k0", "k1", "k2"]));
+    let a = Arc::new(Int32Array::from(vec![10, 20, 30]));
+    let b = Arc::new(StringArray::from(vec!["drop0", "drop1", "drop2"]));
+    let val_struct = Arc::new(StructArray::new(val_fields, vec![a, b], None));
+    let entries = StructArray::new(entry_fields, vec![keys, val_struct], None);
+    let offsets = OffsetBuffer::new(vec![0_i32, 2, 3].into());
+    let map_arr = MapArray::new(
+        Arc::new(Field::new("entries", entries.data_type().clone(), false)),
+        offsets,
+        entries,
+        None,
+        false,
+    );
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(map_arr)]).unwrap();
+    let bytes = write_batch(&batch, None);
+
+    // Leaf 0 = map keys, Leaf 1 = value.a, Leaf 2 = value.b (pruned out).
+    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes)
+        .unwrap()
+        .with_projection(&Projection::leaves([0, 1]))
+        .unwrap();
+    assert_eq!(builder.plan().leaf_columns(), &[0, 1]);
+
+    let DataType::Map(entries_f, _) = builder.arrow_schema().field(0).data_type() else {
+        panic!("expected Map type");
+    };
+    let DataType::Struct(kv_fields) = entries_f.data_type() else {
+        panic!("expected Map entries Struct");
+    };
+    let DataType::Struct(pruned_val_fields) = kv_fields[1].data_type() else {
+        panic!("expected Map value Struct");
+    };
+    assert_eq!(pruned_val_fields.len(), 1);
+    assert_eq!(pruned_val_fields[0].name(), "a");
+
+    let batches: Vec<RecordBatch> = builder.build().unwrap().collect::<Result<_, _>>().unwrap();
+    let out = concat_batches(&batches);
+    assert_eq!(out.num_rows(), 2);
+    let out_map = out.column(0).as_map();
+    let out_val_struct = out_map.values().as_struct();
+    assert_eq!(out_val_struct.num_columns(), 1);
+    let out_a = out_val_struct
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    assert_eq!(out_a.values(), &[10, 20, 30]);
+}
