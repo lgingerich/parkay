@@ -18,9 +18,11 @@ use datafusion_physical_expr::utils::{collect_columns, split_conjunction};
 use datafusion_physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use parkay::metadata::Schema as ParquetSchema;
 use parkay::types::{LogicalType, PhysicalType, TimeUnit};
+#[cfg(test)]
+use parkay_arrow::ArrowSchemaPlan;
 use parkay_arrow::{
-    ArrowError, ArrowSchemaPlan, BatchPredicate, ColumnFilter, DynamicRowFilter, FilterPredicate,
-    FilterValue, FloatOrder, RowFilter,
+    ArrowError, BatchPredicate, ColumnFilter, DynamicRowFilter, FilterPredicate, FilterValue,
+    FloatOrder, RowFilter,
 };
 
 use crate::stats::unwrap_dictionary_type;
@@ -260,6 +262,7 @@ pub(crate) struct LeafResolver {
 }
 
 impl LeafResolver {
+    #[cfg(test)]
     pub(crate) fn from_plan(parquet_schema: Arc<ParquetSchema>, plan: &ArrowSchemaPlan) -> Self {
         let mut arrow_name_to_leaf = HashMap::new();
         for field in plan.arrow_schema().fields() {
@@ -267,6 +270,29 @@ impl LeafResolver {
                 arrow_name_to_leaf
                     .entry(field.name().clone())
                     .or_insert_with(|| (leaf_idx, field.data_type().clone()));
+            }
+        }
+        Self {
+            parquet_schema,
+            arrow_name_to_leaf,
+        }
+    }
+
+    /// Builds a [`LeafResolver`] for only the columns in `column_names` using a zero-cost
+    /// lookup that avoids resolving deferred `DictionaryPolicy::Preserve` across unprojected
+    /// columns on wide tables.
+    pub(crate) fn from_columns<'a>(
+        parquet_schema: Arc<ParquetSchema>,
+        column_names: impl IntoIterator<Item = &'a str>,
+        mut lookup: impl FnMut(&str) -> Option<(u32, DataType)>,
+    ) -> Self {
+        let mut arrow_name_to_leaf = HashMap::new();
+        for name in column_names {
+            if arrow_name_to_leaf.contains_key(name) {
+                continue;
+            }
+            if let Some(entry) = lookup(name) {
+                arrow_name_to_leaf.insert(name.to_owned(), entry);
             }
         }
         Self {

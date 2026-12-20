@@ -134,7 +134,6 @@ pub(crate) fn statistics_from_parquet_file(
 ) -> Statistics {
     let metadata = file.metadata();
     let parquet_schema = file.parquet_schema();
-    let plan = file.plan();
 
     let total_rows_u64 = metadata.row_count();
     let num_rows = usize::try_from(total_rows_u64).map_or(Precision::Absent, Precision::Exact);
@@ -161,8 +160,8 @@ pub(crate) fn statistics_from_parquet_file(
     let mut extract_cols: Vec<u32> = Vec::with_capacity(field_count);
 
     for field in table_schema.fields() {
-        present_in_file.push(plan.arrow_schema().index_of(field.name()).is_ok());
-        let leaf_idx = plan.flat_leaf_column(field.name()).filter(|&idx| {
+        present_in_file.push(file.field_index(field.name()).is_some());
+        let leaf_idx = file.flat_leaf_column(field.name()).filter(|&idx| {
             parquet_schema
                 .column(idx)
                 .is_some_and(|node| node.repetition_level_max() == 0)
@@ -828,14 +827,13 @@ fn resolve_top_level_field<'a>(
     if node.repetition_level_max() != 0 {
         return None;
     }
-    let plan = file.plan();
     if let Some((field_idx, field)) = table_schema.column_with_name(node.name())
-        && plan.flat_leaf_column(field.name()) == Some(leaf_idx)
+        && file.flat_leaf_column(field.name()) == Some(leaf_idx)
     {
         return Some((field_idx, field.name().as_str()));
     }
     for (field_idx, field) in table_schema.fields().iter().enumerate() {
-        if plan.flat_leaf_column(field.name()) == Some(leaf_idx) {
+        if file.flat_leaf_column(field.name()) == Some(leaf_idx) {
             return Some((field_idx, field.name().as_str()));
         }
     }

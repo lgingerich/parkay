@@ -535,14 +535,29 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
     /// The compiled [`ArrowSchemaPlan`].
     #[must_use]
     pub fn plan(&self) -> &ArrowSchemaPlan {
-        &self.state.plan
+        self.state.resolved_plan()
+    }
+
+    /// Returns the top-level Arrow field index matching `arrow_field_name`, without
+    /// triggering full-schema dictionary inspection.
+    #[must_use]
+    pub fn field_index(&self, arrow_field_name: &str) -> Option<usize> {
+        self.state.field_index(arrow_field_name)
     }
 
     /// Returns the Parquet leaf column index for a top-level scalar Arrow field named
-    /// `arrow_field_name`, resolved through [`Self::plan`].
+    /// `arrow_field_name`, without triggering full-schema dictionary inspection.
     #[must_use]
     pub fn flat_leaf_column(&self, arrow_field_name: &str) -> Option<u32> {
         self.state.plan.flat_leaf_column(arrow_field_name)
+    }
+
+    /// Returns the underlying value [`arrow_schema::DataType`] (unwrapping any
+    /// `Dictionary(_, V)`) for a top-level scalar Arrow field named `arrow_field_name`,
+    /// without triggering full-schema dictionary inspection.
+    #[must_use]
+    pub fn flat_leaf_value_type(&self, arrow_field_name: &str) -> Option<&arrow_schema::DataType> {
+        self.state.flat_leaf_value_type(arrow_field_name)
     }
 
     /// Builds a synchronous [`ParquetRecordBatchReader`].

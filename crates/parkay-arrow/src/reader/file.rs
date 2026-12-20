@@ -3,9 +3,9 @@
 
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use arrow_schema::SchemaRef;
+use arrow_schema::{DataType, SchemaRef};
 use parkay::Limits;
 use parkay::column::ReadOptions;
 #[cfg(feature = "encryption")]
@@ -34,6 +34,7 @@ pub struct ParquetFile {
     metadata: Arc<Metadata>,
     parquet_schema: Arc<ParquetSchema>,
     plan: Arc<ArrowSchemaPlan>,
+    resolved_plan: Arc<OnceLock<Arc<ArrowSchemaPlan>>>,
     limits: Limits,
     read_options: ReadOptions,
 }
@@ -134,11 +135,16 @@ impl ParquetFile {
         parquet_schema: Arc<ParquetSchema>,
         options: &ArrowReaderOptions,
     ) -> Result<Self, ArrowError> {
-        let plan = ArrowSchemaPlan::try_new(&metadata, &parquet_schema, options.schema_options())?;
+        let plan = ArrowSchemaPlan::try_new_deferred(
+            &metadata,
+            &parquet_schema,
+            options.schema_options(),
+        )?;
         Ok(Self {
             metadata,
             parquet_schema,
             plan: Arc::new(plan),
+            resolved_plan: Arc::new(OnceLock::new()),
             limits: options.limits(),
             read_options: options.read_options(),
         })
@@ -169,22 +175,55 @@ impl ParquetFile {
     }
 
     /// The resolved Arrow [`SchemaRef`] for all columns in the file.
+    ///
+    /// When opened with [`DictionaryPolicy::Preserve`](crate::DictionaryPolicy::Preserve),
+    /// inspecting the unprojected schema lazily resolves per-column dictionary preservation
+    /// across all columns. Prefer [`Self::field_index`] or [`Self::flat_leaf_column`] (or
+    /// project a builder first) to stay `O(projected)` on wide tables.
     #[must_use]
     pub fn arrow_schema(&self) -> &SchemaRef {
-        self.plan.arrow_schema()
+        self.plan().arrow_schema()
     }
 
     /// The compiled [`ArrowSchemaPlan`] for all columns in the file.
     #[must_use]
     pub fn plan(&self) -> &ArrowSchemaPlan {
-        &self.plan
+        if !self.plan.has_pending_dictionary_preserve() {
+            return &self.plan;
+        }
+        self.resolved_plan.get_or_init(|| {
+            let mut resolved = (*self.plan).clone();
+            if resolved
+                .resolve_dictionary_preservation(&self.metadata, &self.parquet_schema)
+                .is_ok()
+            {
+                Arc::new(resolved)
+            } else {
+                Arc::clone(&self.plan)
+            }
+        })
+    }
+
+    /// Returns the top-level Arrow field index matching `arrow_field_name`, without
+    /// triggering full-schema dictionary inspection.
+    #[must_use]
+    pub fn field_index(&self, arrow_field_name: &str) -> Option<usize> {
+        self.plan.field_index(arrow_field_name)
     }
 
     /// Returns the Parquet leaf column index for a top-level scalar Arrow field named
-    /// `arrow_field_name`, resolved through [`Self::plan`].
+    /// `arrow_field_name`, without triggering full-schema dictionary inspection.
     #[must_use]
     pub fn flat_leaf_column(&self, arrow_field_name: &str) -> Option<u32> {
         self.plan.flat_leaf_column(arrow_field_name)
+    }
+
+    /// Returns the underlying value [`DataType`] (unwrapping any `Dictionary(_, V)`) for a
+    /// top-level scalar Arrow field named `arrow_field_name`, without triggering
+    /// full-schema dictionary inspection.
+    #[must_use]
+    pub fn flat_leaf_value_type(&self, arrow_field_name: &str) -> Option<&DataType> {
+        self.plan.flat_leaf_value_type(arrow_field_name)
     }
 
     /// Number of row groups in this file.

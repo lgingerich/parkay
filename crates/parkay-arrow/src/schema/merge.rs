@@ -26,20 +26,14 @@ use crate::ArrowError;
 pub(crate) struct PlanCompiler<'a> {
     tree: &'a ParquetTree<'a>,
     options: ArrowSchemaOptions,
-    all_dict_columns: Option<&'a [bool]>,
     leaves: Vec<LeafPlan>,
 }
 
 impl<'a> PlanCompiler<'a> {
-    pub(crate) fn new(
-        tree: &'a ParquetTree<'a>,
-        options: ArrowSchemaOptions,
-        all_dict_columns: Option<&'a [bool]>,
-    ) -> Self {
+    pub(crate) fn new(tree: &'a ParquetTree<'a>, options: ArrowSchemaOptions) -> Self {
         Self {
             tree,
             options,
-            all_dict_columns,
             leaves: Vec::new(),
         }
     }
@@ -531,18 +525,7 @@ impl<'a> PlanCompiler<'a> {
                 validate_dictionary_key(arrow_field.name(), key_type)?;
                 (arrow_field.data_type().clone(), (**val_type).clone())
             }
-            other => {
-                let promote = self
-                    .all_dict_columns
-                    .is_some_and(|cols| cols.get(col_idx as usize).copied().unwrap_or(false))
-                    && !matches!(other, DataType::Boolean | DataType::Null);
-                let dt = if promote {
-                    DataType::Dictionary(Box::new(DataType::Int32), Box::new(other.clone()))
-                } else {
-                    other.clone()
-                };
-                (dt, other.clone())
-            }
+            other => (other.clone(), other.clone()),
         };
 
         let (binary_layout, validate_utf8, conversion) =

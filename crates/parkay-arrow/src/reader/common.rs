@@ -4,10 +4,10 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arrow_array::RecordBatch;
-use arrow_schema::SchemaRef;
+use arrow_schema::{DataType, SchemaRef};
 use bytes::Bytes;
 use parkay::Limits;
 use parkay::column::{ChunkBytes, Codecs, ReadOptions, RowSelectionMut};
@@ -104,6 +104,7 @@ pub(crate) struct ReaderBuilderState {
     pub(crate) metadata: Arc<Metadata>,
     pub(crate) parquet_schema: Arc<ParquetSchema>,
     pub(crate) plan: Arc<ArrowSchemaPlan>,
+    resolved_plan: OnceLock<Arc<ArrowSchemaPlan>>,
     pub(crate) limits: Limits,
     pub(crate) batch_size: usize,
     pub(crate) offset: usize,
@@ -122,6 +123,7 @@ impl ReaderBuilderState {
             metadata,
             parquet_schema,
             plan,
+            resolved_plan: OnceLock::new(),
             limits,
             batch_size: DEFAULT_BATCH_SIZE,
             offset: 0,
@@ -135,7 +137,10 @@ impl ReaderBuilderState {
     }
 
     pub(crate) fn apply_projection(&mut self, projection: &Projection) -> Result<(), ArrowError> {
-        self.plan = Arc::new(self.plan.project(projection)?);
+        let mut projected = self.plan.project(projection)?;
+        projected.resolve_dictionary_preservation(&self.metadata, &self.parquet_schema)?;
+        self.plan = Arc::new(projected);
+        self.resolved_plan = OnceLock::new();
         Ok(())
     }
 
@@ -180,8 +185,33 @@ impl ReaderBuilderState {
         Ok(())
     }
 
+    pub(crate) fn resolved_plan(&self) -> &ArrowSchemaPlan {
+        if !self.plan.has_pending_dictionary_preserve() {
+            return &self.plan;
+        }
+        self.resolved_plan.get_or_init(|| {
+            let mut resolved = (*self.plan).clone();
+            if resolved
+                .resolve_dictionary_preservation(&self.metadata, &self.parquet_schema)
+                .is_ok()
+            {
+                Arc::new(resolved)
+            } else {
+                Arc::clone(&self.plan)
+            }
+        })
+    }
+
     pub(crate) fn arrow_schema(&self) -> &SchemaRef {
-        self.plan.arrow_schema()
+        self.resolved_plan().arrow_schema()
+    }
+
+    pub(crate) fn field_index(&self, arrow_field_name: &str) -> Option<usize> {
+        self.plan.field_index(arrow_field_name)
+    }
+
+    pub(crate) fn flat_leaf_value_type(&self, arrow_field_name: &str) -> Option<&DataType> {
+        self.plan.flat_leaf_value_type(arrow_field_name)
     }
 
     pub(crate) fn fmt_debug_fields(&self, ds: &mut std::fmt::DebugStruct<'_, '_>) {
@@ -195,11 +225,20 @@ impl ReaderBuilderState {
             .field("read_options", &self.read_options);
     }
 
-    pub(crate) fn into_scan_state(self) -> Result<RowGroupScanState, ArrowError> {
+    pub(crate) fn into_scan_state(mut self) -> Result<RowGroupScanState, ArrowError> {
         if self.batch_size == 0 {
             return Err(ArrowError::InvalidBatchSize {
                 batch_size: self.batch_size,
             });
+        }
+        if self.plan.has_pending_dictionary_preserve() {
+            if let Some(resolved) = self.resolved_plan.into_inner() {
+                self.plan = resolved;
+            } else {
+                let mut resolved = (*self.plan).clone();
+                resolved.resolve_dictionary_preservation(&self.metadata, &self.parquet_schema)?;
+                self.plan = Arc::new(resolved);
+            }
         }
         let batch_predicates = self
             .batch_predicates

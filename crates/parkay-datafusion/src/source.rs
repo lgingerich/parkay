@@ -398,11 +398,11 @@ impl FileOpener for ParkayOpener {
             } else {
                 metrics.metadata_cache_misses.add(1);
             }
-            // Resolve leading sort-column leaf before projection shrinks the builder plan.
+            // Resolve leading sort-column leaf without triggering full-schema dictionary scan.
             let sort_leaf = sort_order.as_ref().and_then(|lex| {
                 let col = lex.first().expr.downcast_ref::<Column>()?;
                 let field_idx = file_schema.index_of(col.name()).ok()?;
-                let leaf_idx = file.plan().flat_leaf_column(col.name())?;
+                let leaf_idx = file.flat_leaf_column(col.name())?;
                 Some((leaf_idx, field_idx, lex.first().options.descending))
             });
             let builder = ParquetRecordBatchStreamBuilder::from_file(reader, file)
@@ -558,6 +558,12 @@ impl BatchTransform {
     }
 }
 
+struct SplitPredicates {
+    static_row_filters: Vec<parkay_arrow::ColumnFilter>,
+    candidate_static_exprs: Vec<Arc<dyn PhysicalExpr>>,
+    candidate_dynamic_exprs: Vec<Arc<DynamicFilterPhysicalExpr>>,
+}
+
 struct ClassifiedFilters {
     static_row_filters: Vec<parkay_arrow::ColumnFilter>,
     static_batch_exprs: Vec<Arc<dyn PhysicalExpr>>,
@@ -566,19 +572,16 @@ struct ClassifiedFilters {
     raw_dynamic_post_filters: Vec<Arc<DynamicFilterPhysicalExpr>>,
 }
 
-fn classify_predicates(
+fn split_and_translate_predicates(
     predicate: &Arc<dyn PhysicalExpr>,
     leaf_resolver: &LeafResolver,
     file_schema: &Schema,
-    file_arrow_schema: &Schema,
     needed_table_indices: &mut Vec<usize>,
-) -> DFResult<ClassifiedFilters> {
-    let mut classified = ClassifiedFilters {
+) -> DFResult<SplitPredicates> {
+    let mut split = SplitPredicates {
         static_row_filters: Vec::new(),
-        static_batch_exprs: Vec::new(),
-        dynamic_filters: Vec::new(),
-        raw_static_post_filters: Vec::new(),
-        raw_dynamic_post_filters: Vec::new(),
+        candidate_static_exprs: Vec::new(),
+        candidate_dynamic_exprs: Vec::new(),
     };
 
     let (static_exprs, dyn_exprs) = split_static_and_dynamic_filters(predicate);
@@ -592,15 +595,11 @@ fn classify_predicates(
         let is_exact = translate_phys_expr_to_column_filters(
             &expr,
             leaf_resolver,
-            &mut classified.static_row_filters,
+            &mut split.static_row_filters,
         );
         if !is_exact {
             append_missing_columns(&expr, needed_table_indices);
-            if expr_columns_present_and_typed(&expr, file_schema, file_arrow_schema) {
-                classified.static_batch_exprs.push(expr);
-            } else {
-                classified.raw_static_post_filters.push(expr);
-            }
+            split.candidate_static_exprs.push(expr);
         }
     }
 
@@ -613,48 +612,85 @@ fn classify_predicates(
             )));
         }
         append_missing_columns(&dyn_as_phys, needed_table_indices);
-        if expr_columns_present_and_typed(&dyn_as_phys, file_schema, file_arrow_schema) {
-            classified.dynamic_filters.push(dyn_expr);
+        split.candidate_dynamic_exprs.push(dyn_expr);
+    }
+
+    Ok(split)
+}
+
+fn classify_projected_predicates(
+    split: SplitPredicates,
+    file_schema: &Schema,
+    projected_stream_schema: &Schema,
+    table_to_stream_pos: &HashMap<usize, usize>,
+) -> ClassifiedFilters {
+    let mut static_batch_exprs = Vec::new();
+    let mut raw_static_post_filters = Vec::new();
+    for expr in split.candidate_static_exprs {
+        if expr_columns_present_and_typed(
+            &expr,
+            file_schema,
+            projected_stream_schema,
+            table_to_stream_pos,
+        ) {
+            static_batch_exprs.push(expr);
         } else {
-            classified.raw_dynamic_post_filters.push(dyn_expr);
+            raw_static_post_filters.push(expr);
         }
     }
 
-    Ok(classified)
+    let mut dynamic_filters = Vec::new();
+    let mut raw_dynamic_post_filters = Vec::new();
+    for dyn_expr in split.candidate_dynamic_exprs {
+        let cloned = Arc::clone(&dyn_expr);
+        let dyn_as_phys: Arc<dyn PhysicalExpr> = cloned;
+        if expr_columns_present_and_typed(
+            &dyn_as_phys,
+            file_schema,
+            projected_stream_schema,
+            table_to_stream_pos,
+        ) {
+            dynamic_filters.push(dyn_expr);
+        } else {
+            raw_dynamic_post_filters.push(dyn_expr);
+        }
+    }
+
+    ClassifiedFilters {
+        static_row_filters: split.static_row_filters,
+        static_batch_exprs,
+        dynamic_filters,
+        raw_static_post_filters,
+        raw_dynamic_post_filters,
+    }
 }
 
 struct FileColumnProjection {
     present_table_indices: Vec<usize>,
     per_file_indices: Vec<usize>,
     table_to_stream_pos: HashMap<usize, usize>,
-    needs_schema_adapt: bool,
+    has_missing_columns: bool,
 }
 
 fn map_present_file_columns(
     needed_table_indices: &[usize],
     file_schema: &Schema,
-    file_arrow_schema: &Schema,
+    lookup_index: impl Fn(&str) -> Option<usize>,
 ) -> FileColumnProjection {
     let mut present_table_indices = Vec::with_capacity(needed_table_indices.len());
     let mut per_file_indices = Vec::with_capacity(needed_table_indices.len());
     let mut table_to_stream_pos = HashMap::with_capacity(needed_table_indices.len());
-    let mut needs_schema_adapt = false;
+    let mut has_missing_columns = false;
 
     for &table_idx in needed_table_indices {
         let table_field = file_schema.field(table_idx);
-        if let Ok(file_col_idx) = file_arrow_schema.index_of(table_field.name()) {
-            let file_field = file_arrow_schema.field(file_col_idx);
-            if file_field.data_type() != table_field.data_type()
-                || file_field.is_nullable() != table_field.is_nullable()
-            {
-                needs_schema_adapt = true;
-            }
+        if let Some(file_col_idx) = lookup_index(table_field.name()) {
             let stream_pos = present_table_indices.len();
             present_table_indices.push(table_idx);
             per_file_indices.push(file_col_idx);
             table_to_stream_pos.insert(table_idx, stream_pos);
         } else {
-            needs_schema_adapt = true;
+            has_missing_columns = true;
         }
     }
 
@@ -662,8 +698,26 @@ fn map_present_file_columns(
         present_table_indices,
         per_file_indices,
         table_to_stream_pos,
-        needs_schema_adapt,
+        has_missing_columns,
     }
+}
+
+fn projected_schema_needs_adapt(
+    has_missing_columns: bool,
+    present_table_indices: &[usize],
+    file_schema: &Schema,
+    projected_stream_schema: &Schema,
+) -> bool {
+    has_missing_columns
+        || present_table_indices
+            .iter()
+            .enumerate()
+            .any(|(src_idx, &table_idx)| {
+                let table_field = file_schema.field(table_idx);
+                let stream_field = projected_stream_schema.field(src_idx);
+                stream_field.data_type() != table_field.data_type()
+                    || stream_field.is_nullable() != table_field.is_nullable()
+            })
 }
 
 fn configure_builder_filters(
@@ -685,42 +739,66 @@ fn configure_builder_filters(
         }
     }
 
-    let file_arrow_schema = Arc::clone(builder.arrow_schema());
-    let leaf_resolver =
-        LeafResolver::from_plan(Arc::clone(builder.parquet_schema_arc()), builder.plan());
+    // Resolve leaf mappings only for predicate-referenced columns before `with_projection`,
+    // avoiding full-schema dictionary inspection on wide tables.
+    let pred_cols = predicate.map_or_default(collect_columns);
+    let leaf_resolver = LeafResolver::from_columns(
+        Arc::clone(builder.parquet_schema_arc()),
+        pred_cols.iter().map(Column::name),
+        |name| {
+            let leaf_idx = builder.flat_leaf_column(name)?;
+            let value_type = builder.flat_leaf_value_type(name)?;
+            Some((leaf_idx, value_type.clone()))
+        },
+    );
     let mut needed_table_indices = output_file_indices.to_vec();
 
-    let mut classified = if options.pushdown_filters()
+    let split = if options.pushdown_filters()
         && let Some(pred) = predicate
     {
-        classify_predicates(
+        split_and_translate_predicates(
             pred,
             &leaf_resolver,
             file_schema,
-            &file_arrow_schema,
             &mut needed_table_indices,
         )?
     } else {
-        ClassifiedFilters {
+        SplitPredicates {
             static_row_filters: Vec::new(),
-            static_batch_exprs: Vec::new(),
-            dynamic_filters: Vec::new(),
-            raw_static_post_filters: Vec::new(),
-            raw_dynamic_post_filters: Vec::new(),
+            candidate_static_exprs: Vec::new(),
+            candidate_dynamic_exprs: Vec::new(),
         }
     };
 
     // Disable row-group prefetch when dynamic filters are active so per-row-group
     // threshold tightening takes effect immediately.
-    let has_dynamic_filters =
-        !classified.dynamic_filters.is_empty() || !classified.raw_dynamic_post_filters.is_empty();
+    let has_dynamic_filters = !split.candidate_dynamic_exprs.is_empty();
     let prefetch = options.prefetch_row_groups() && !has_dynamic_filters;
     builder = builder.with_prefetch_row_groups(prefetch);
 
-    let proj = map_present_file_columns(&needed_table_indices, file_schema, &file_arrow_schema);
+    let proj = map_present_file_columns(&needed_table_indices, file_schema, |name| {
+        builder.field_index(name)
+    });
     builder = builder
         .with_projection(&Projection::Columns(proj.per_file_indices))
         .map_err(parkay_err_to_df)?;
+
+    // `builder.arrow_schema()` is now projected and dictionary-resolved for only the
+    // needed columns (`O(projected)`).
+    let projected_stream_schema = Arc::clone(builder.arrow_schema());
+    let needs_schema_adapt = projected_schema_needs_adapt(
+        proj.has_missing_columns,
+        &proj.present_table_indices,
+        file_schema,
+        &projected_stream_schema,
+    );
+
+    let mut classified = classify_projected_predicates(
+        split,
+        file_schema,
+        &projected_stream_schema,
+        &proj.table_to_stream_pos,
+    );
 
     if !classified.static_row_filters.is_empty() {
         let row_filter = RowFilter::new(classified.static_row_filters);
@@ -760,13 +838,12 @@ fn configure_builder_filters(
     }
 
     let batch_transform = build_batch_transform(
-        builder.arrow_schema(),
+        &projected_stream_schema,
         file_schema,
-        &file_arrow_schema,
         output_file_indices,
         &needed_table_indices,
         &proj.table_to_stream_pos,
-        proj.needs_schema_adapt,
+        needs_schema_adapt,
         classified.raw_static_post_filters,
         classified.raw_dynamic_post_filters,
     )?;
@@ -781,7 +858,6 @@ fn configure_builder_filters(
 fn build_batch_transform(
     projected_stream_schema: &SchemaRef,
     file_schema: &SchemaRef,
-    file_arrow_schema: &Schema,
     output_file_indices: &[usize],
     needed_table_indices: &[usize],
     table_to_stream_pos: &HashMap<usize, usize>,
@@ -828,8 +904,7 @@ fn build_batch_transform(
         table_to_eval.insert(table_idx, eval_pos);
 
         if let Some(&src_idx) = table_to_stream_pos.get(&table_idx) {
-            let file_col_idx = file_arrow_schema.index_of(table_field.name())?;
-            if file_arrow_schema.field(file_col_idx).data_type() == table_field.data_type() {
+            if projected_stream_schema.field(src_idx).data_type() == table_field.data_type() {
                 sources.push(ColumnSource::Direct { src_idx });
             } else {
                 sources.push(ColumnSource::Cast {
@@ -893,7 +968,8 @@ fn expr_columns_in_schema(expr: &Arc<dyn PhysicalExpr>, file_schema: &Schema) ->
 fn expr_columns_present_and_typed(
     expr: &Arc<dyn PhysicalExpr>,
     file_schema: &Schema,
-    file_arrow_schema: &Schema,
+    projected_stream_schema: &Schema,
+    table_to_stream_pos: &HashMap<usize, usize>,
 ) -> bool {
     let cols = collect_columns(expr);
     if cols.is_empty() {
@@ -903,10 +979,10 @@ fn expr_columns_present_and_typed(
         let Some(table_field) = file_schema.fields().get(col.index()) else {
             return false;
         };
-        let Ok(file_col_idx) = file_arrow_schema.index_of(table_field.name()) else {
+        let Some(&src_idx) = table_to_stream_pos.get(&col.index()) else {
             return false;
         };
-        file_arrow_schema.field(file_col_idx).data_type() == table_field.data_type()
+        projected_stream_schema.field(src_idx).data_type() == table_field.data_type()
     })
 }
 

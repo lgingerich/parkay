@@ -424,6 +424,7 @@ pub struct ArrowSchemaPlan {
     leaves: Vec<LeafPlan>,
     leaf_columns: Vec<u32>,
     ancestor_count: usize,
+    pending_dictionary_preserve: bool,
 }
 
 impl ArrowSchemaPlan {
@@ -439,21 +440,34 @@ impl ArrowSchemaPlan {
         parquet_schema: &ParquetSchema,
         options: ArrowSchemaOptions,
     ) -> Result<Self, ArrowError> {
+        let mut plan = Self::try_new_deferred(metadata, parquet_schema, options)?;
+        plan.resolve_dictionary_preservation(metadata, parquet_schema)?;
+        Ok(plan)
+    }
+
+    /// Compiles the Arrow schema and read plan without eagerly scanning per-row-group
+    /// column encodings for [`DictionaryPolicy::Preserve`].
+    ///
+    /// Callers must call [`Self::resolve_dictionary_preservation`] (typically after
+    /// [`Self::project`]) before relying on dictionary-promoted [`DataType::Dictionary`]
+    /// types, so wide tables inspect only projected columns (`O(projected)`).
+    pub(crate) fn try_new_deferred(
+        metadata: &Metadata,
+        parquet_schema: &ParquetSchema,
+        options: ArrowSchemaOptions,
+    ) -> Result<Self, ArrowError> {
         let embedded = if options.use_arrow_schema() {
             decode_arrow_schema(metadata)?
         } else {
             None
         };
-        let all_dict_columns = if options.dictionary_policy() == DictionaryPolicy::Preserve {
-            Some(detect_all_dictionary_columns(metadata, parquet_schema)?)
-        } else {
-            None
-        };
+        let pending_dictionary_preserve = options.dictionary_policy() == DictionaryPolicy::Preserve
+            && metadata.row_group_count() > 0;
         Self::from_parts(
             parquet_schema,
             embedded,
             options,
-            all_dict_columns.as_deref(),
+            pending_dictionary_preserve,
         )
     }
 
@@ -470,14 +484,14 @@ impl ArrowSchemaPlan {
         parquet_schema: &ParquetSchema,
         options: ArrowSchemaOptions,
     ) -> Result<Self, ArrowError> {
-        Self::from_parts(parquet_schema, None, options, None)
+        Self::from_parts(parquet_schema, None, options, false)
     }
 
     fn from_parts(
         parquet_schema: &ParquetSchema,
         embedded: Option<ArrowSchema>,
         options: ArrowSchemaOptions,
-        all_dict_columns: Option<&[bool]>,
+        pending_dictionary_preserve: bool,
     ) -> Result<Self, ArrowError> {
         let (embedded, effective_options) = if options.force_view_types {
             (
@@ -488,15 +502,21 @@ impl ArrowSchemaPlan {
             (embedded, options)
         };
         let tree = ParquetTree::new(parquet_schema);
-        let compiler = PlanCompiler::new(&tree, effective_options, all_dict_columns);
+        let compiler = PlanCompiler::new(&tree, effective_options);
         let (schema, fields, leaves) = compiler.compile(embedded)?;
-        Self::finalize(Arc::new(schema), fields, leaves)
+        Self::finalize(
+            Arc::new(schema),
+            fields,
+            leaves,
+            pending_dictionary_preserve,
+        )
     }
 
     fn finalize(
         arrow_schema: SchemaRef,
         mut fields: Vec<FieldPlan>,
         mut leaves: Vec<LeafPlan>,
+        pending_dictionary_preserve: bool,
     ) -> Result<Self, ArrowError> {
         let ancestor_count = wire_ancestors(&mut fields, &mut leaves)?;
         let mut leaf_columns: Vec<u32> = leaves.iter().map(|l| l.column_index).collect();
@@ -508,7 +528,69 @@ impl ArrowSchemaPlan {
             leaves,
             leaf_columns,
             ancestor_count,
+            pending_dictionary_preserve,
         })
+    }
+
+    /// Returns `true` if [`DictionaryPolicy::Preserve`] encoding inspection has not yet
+    /// been resolved for this plan's leaves.
+    pub(crate) const fn has_pending_dictionary_preserve(&self) -> bool {
+        self.pending_dictionary_preserve
+    }
+
+    /// Resolves deferred [`DictionaryPolicy::Preserve`] promotion for only the leaves
+    /// present in this plan (`O(projected)` on projected plans).
+    pub(crate) fn resolve_dictionary_preservation(
+        &mut self,
+        metadata: &Metadata,
+        parquet_schema: &ParquetSchema,
+    ) -> Result<(), ArrowError> {
+        if !self.pending_dictionary_preserve {
+            return Ok(());
+        }
+        let candidate_cols: Vec<u32> = self
+            .leaves
+            .iter()
+            .filter(|leaf| {
+                !matches!(
+                    leaf.data_type,
+                    DataType::Dictionary(_, _) | DataType::Boolean | DataType::Null
+                )
+            })
+            .map(|leaf| leaf.column_index)
+            .collect();
+        let dict_cols =
+            detect_dictionary_columns_for_leaves(metadata, parquet_schema, &candidate_cols)?;
+        if !dict_cols.is_empty() {
+            let mut promoted = vec![false; self.leaves.len()];
+            let mut any_promoted = false;
+            for (leaf_id, leaf) in self.leaves.iter_mut().enumerate() {
+                if !matches!(
+                    leaf.data_type,
+                    DataType::Dictionary(_, _) | DataType::Boolean | DataType::Null
+                ) && dict_cols.contains(&leaf.column_index)
+                {
+                    let inner = leaf.data_type.clone();
+                    leaf.data_type =
+                        DataType::Dictionary(Box::new(DataType::Int32), Box::new(inner));
+                    promoted[leaf_id] = true;
+                    any_promoted = true;
+                }
+            }
+            if any_promoted {
+                for field_plan in &mut self.fields {
+                    promote_field_plan_dictionaries(field_plan, &self.leaves, &promoted);
+                }
+                let new_fields: Fields =
+                    self.fields.iter().map(|p| Arc::clone(p.field())).collect();
+                self.arrow_schema = Arc::new(ArrowSchema::new_with_metadata(
+                    new_fields,
+                    self.arrow_schema.metadata().clone(),
+                ));
+            }
+        }
+        self.pending_dictionary_preserve = false;
+        Ok(())
     }
 
     /// The resolved Apache Arrow [`SchemaRef`].
@@ -545,6 +627,29 @@ impl ArrowSchemaPlan {
             | FieldPlan::FixedSizeList { .. }
             | FieldPlan::Map { .. } => None,
         })
+    }
+
+    /// Returns the underlying value [`DataType`] (unwrapping any `Dictionary(_, V)`) for a
+    /// top-level scalar Arrow field named `arrow_field_name`.
+    #[must_use]
+    pub fn flat_leaf_value_type(&self, arrow_field_name: &str) -> Option<&DataType> {
+        self.fields.iter().find_map(|plan| match plan {
+            FieldPlan::Leaf { field, leaf_id } if field.name() == arrow_field_name => {
+                Some(self.leaves[*leaf_id].value_type())
+            }
+            FieldPlan::Leaf { .. }
+            | FieldPlan::Null { .. }
+            | FieldPlan::Struct { .. }
+            | FieldPlan::List { .. }
+            | FieldPlan::FixedSizeList { .. }
+            | FieldPlan::Map { .. } => None,
+        })
+    }
+
+    /// Returns the top-level Arrow field index matching `arrow_field_name`, if present.
+    #[must_use]
+    pub fn field_index(&self, arrow_field_name: &str) -> Option<usize> {
+        self.arrow_schema.index_of(arrow_field_name).ok()
     }
 
     /// Returns a projected copy of this plan reading only the columns selected by
@@ -633,7 +738,12 @@ impl ArrowSchemaPlan {
             new_fields,
             self.arrow_schema.metadata().clone(),
         ));
-        Self::finalize(new_schema, plans, new_leaves)
+        Self::finalize(
+            new_schema,
+            plans,
+            new_leaves,
+            self.pending_dictionary_preserve,
+        )
     }
 
     pub(crate) fn fields(&self) -> &[FieldPlan] {
@@ -656,45 +766,162 @@ pub(super) fn with_data_type(field: &Field, data_type: DataType) -> FieldRef {
     )
 }
 
-/// Inspects footer `encoding_stats` across every row group to find leaf columns that are
-/// 100% dictionary-encoded throughout the file.
-fn detect_all_dictionary_columns(
+fn is_chunk_dictionary_encoded(
+    facts: &ChunkFacts,
+    parquet_schema: &ParquetSchema,
+    slot: ChunkSlot,
+    column: u32,
+) -> bool {
+    let Some(node) = parquet_schema.column(column) else {
+        return false;
+    };
+    facts
+        .location(slot)
+        .and_then(|loc| Chunk::new(node, loc).ok())
+        .is_some_and(|chunk| chunk.is_dictionary_encoded())
+}
+
+/// Inspects footer `encoding_stats` across row groups for `columns` to find which leaf
+/// columns are 100% dictionary-encoded throughout the file.
+///
+/// Checks row group 0 first so non-dictionary columns are eliminated immediately without
+/// scanning remaining row groups.
+fn detect_dictionary_columns_for_leaves(
     metadata: &Metadata,
     parquet_schema: &ParquetSchema,
-) -> Result<Vec<bool>, ArrowError> {
+    columns: &[u32],
+) -> Result<HashSet<u32>, ArrowError> {
     let rg_count = metadata.row_group_count();
-    let col_count = parquet_schema.column_count();
-    if rg_count == 0 || col_count == 0 {
-        return Ok(vec![false; col_count as usize]);
+    if rg_count == 0 || columns.is_empty() {
+        return Ok(HashSet::new());
     }
+
+    let mut survivors: Vec<u32> = columns
+        .iter()
+        .copied()
+        .filter(|&col| parquet_schema.column(col).is_some())
+        .collect();
+    survivors.sort_unstable();
+    survivors.dedup();
+    if survivors.is_empty() {
+        return Ok(HashSet::new());
+    }
+
     let mut facts = ChunkFacts::new();
-    let request = Request::new(Columns::All, 0..rg_count)
+    let rg0_request = Request::new(Columns::Indices(&survivors), 0..1)
         .with_location()
         .with_data_page_encodings();
-    metadata.extract(&request, &mut facts)?;
+    metadata.extract(&rg0_request, &mut facts)?;
 
-    let mut all_dict = vec![true; col_count as usize];
-    for col in 0..col_count {
-        let Some(node) = parquet_schema.column(col) else {
-            all_dict[col as usize] = false;
-            continue;
+    let mut next_survivors = Vec::with_capacity(survivors.len());
+    for (pos, &col) in survivors.iter().enumerate() {
+        let slot = ChunkSlot {
+            row_group: 0,
+            column: pos as u32,
         };
-        for rg in 0..rg_count {
+        if is_chunk_dictionary_encoded(&facts, parquet_schema, slot, col) {
+            next_survivors.push(col);
+        }
+    }
+    survivors = next_survivors;
+    if survivors.is_empty() || rg_count == 1 {
+        return Ok(survivors.into_iter().collect());
+    }
+
+    let rest_request = Request::new(Columns::Indices(&survivors), 1..rg_count)
+        .with_location()
+        .with_data_page_encodings();
+    metadata.extract(&rest_request, &mut facts)?;
+
+    let rest_rgs = rg_count - 1;
+    let mut all_dict = HashSet::with_capacity(survivors.len());
+    for (pos, &col) in survivors.iter().enumerate() {
+        if (0..rest_rgs).all(|rel_rg| {
             let slot = ChunkSlot {
-                row_group: rg,
-                column: col,
+                row_group: rel_rg,
+                column: pos as u32,
             };
-            let is_dict = facts
-                .location(slot)
-                .and_then(|loc| Chunk::new(node, loc).ok())
-                .is_some_and(|chunk| chunk.is_dictionary_encoded());
-            if !is_dict {
-                all_dict[col as usize] = false;
-                break;
-            }
+            is_chunk_dictionary_encoded(&facts, parquet_schema, slot, col)
+        }) {
+            all_dict.insert(col);
         }
     }
     Ok(all_dict)
+}
+
+/// Updates [`FieldPlan`] Arrow [`Field`]s in place after promoting one or more leaves to
+/// `DataType::Dictionary(Int32, V)`. Recursion depth is bounded by `SCHEMA_DEPTH_MAX`.
+fn promote_field_plan_dictionaries(
+    plan: &mut FieldPlan,
+    leaves: &[LeafPlan],
+    promoted: &[bool],
+) -> bool {
+    match plan {
+        FieldPlan::Leaf { field, leaf_id } => {
+            if promoted[*leaf_id] {
+                *field = with_data_type(field, leaves[*leaf_id].data_type.clone());
+                true
+            } else {
+                false
+            }
+        }
+        FieldPlan::Null { .. } => false,
+        FieldPlan::Struct {
+            field, children, ..
+        } => {
+            let mut changed = false;
+            for child in children.iter_mut() {
+                changed |= promote_field_plan_dictionaries(child, leaves, promoted);
+            }
+            if changed {
+                let sub: Fields = children.iter().map(|c| Arc::clone(c.field())).collect();
+                *field = with_data_type(field, DataType::Struct(sub));
+            }
+            changed
+        }
+        FieldPlan::List {
+            field, item, kind, ..
+        } => {
+            if promote_field_plan_dictionaries(item, leaves, promoted) {
+                let dt = kind.data_type(Arc::clone(item.field()));
+                *field = with_data_type(field, dt);
+                true
+            } else {
+                false
+            }
+        }
+        FieldPlan::FixedSizeList {
+            field, item, size, ..
+        } => {
+            if promote_field_plan_dictionaries(item, leaves, promoted) {
+                let dt = DataType::FixedSizeList(Arc::clone(item.field()), *size);
+                *field = with_data_type(field, dt);
+                true
+            } else {
+                false
+            }
+        }
+        FieldPlan::Map {
+            field,
+            entries_field,
+            key,
+            value,
+            ordered,
+            ..
+        } => {
+            let key_changed = promote_field_plan_dictionaries(key, leaves, promoted);
+            let value_changed = promote_field_plan_dictionaries(value, leaves, promoted);
+            if key_changed || value_changed {
+                let entry_fields =
+                    Fields::from(vec![Arc::clone(key.field()), Arc::clone(value.field())]);
+                *entries_field = with_data_type(entries_field, DataType::Struct(entry_fields));
+                *field = with_data_type(field, DataType::Map(Arc::clone(entries_field), *ordered));
+                true
+            } else {
+                false
+            }
+        }
+    }
 }
 
 fn prune_plan_by_leaves(

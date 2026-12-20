@@ -740,3 +740,153 @@ fn dictionary_preserved_zero_copy_width_all_key_types_and_cardinalities() {
         );
     }
 }
+
+fn build_wide_dict_preserve_fixture(rows_per_rg: usize) -> Bytes {
+    use arrow_array::StructArray;
+    use arrow_schema::Fields;
+
+    let struct_fields = Fields::from(vec![
+        Field::new("nested_dict", DataType::Utf8, false),
+        Field::new("nested_plain", DataType::Int32, false),
+    ]);
+    let mut schema_fields = vec![
+        Field::new("all_dict", DataType::Utf8, false),
+        Field::new("rg1_fallback", DataType::Utf8, false),
+        Field::new("all_plain", DataType::Int32, false),
+        Field::new("nested", DataType::Struct(struct_fields.clone()), false),
+    ];
+    for idx in 0..40 {
+        schema_fields.push(Field::new(format!("extra_{idx}"), DataType::Utf8, false));
+    }
+    let schema = Arc::new(Schema::new(schema_fields));
+
+    let make_batch = |rg: usize| {
+        let vocab = ["alpha", "beta", "gamma", "delta"];
+        let all_dict = StringArray::from_iter_values((0..rows_per_rg).map(|i| vocab[i % 4]));
+        // RG 0 is dictionary-friendly (4 values); RG 1 forces fallback to PLAIN via huge unique strings.
+        let rg1_fallback = StringArray::from_iter_values((0..rows_per_rg).map(|i| {
+            if rg == 0 {
+                vocab[i % 4].to_owned()
+            } else {
+                format!("unique-fallback-row-{i:04}-{}", "z".repeat(48))
+            }
+        }));
+        let all_plain = Int32Array::from_iter_values(
+            (0..rows_per_rg).map(|i| i32::try_from(rg * 100 + i).unwrap()),
+        );
+        let nested_dict = StringArray::from_iter_values((0..rows_per_rg).map(|i| vocab[i % 4]));
+        let nested_plain =
+            Int32Array::from_iter_values((0..rows_per_rg).map(|i| i32::try_from(i).unwrap()));
+        let nested = StructArray::new(
+            struct_fields.clone(),
+            vec![Arc::new(nested_dict), Arc::new(nested_plain)],
+            None,
+        );
+        let mut cols: Vec<ArrayRef> = vec![
+            Arc::new(all_dict),
+            Arc::new(rg1_fallback),
+            Arc::new(all_plain),
+            Arc::new(nested),
+        ];
+        for idx in 0..40 {
+            let extra = StringArray::from_iter_values(
+                (0..rows_per_rg).map(|i| format!("c{idx}-{}", i % 3)),
+            );
+            cols.push(Arc::new(extra));
+        }
+        RecordBatch::try_new(Arc::clone(&schema), cols).unwrap()
+    };
+
+    let mut buf = Vec::new();
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(rows_per_rg))
+        .set_dictionary_page_size_limit(512)
+        .set_dictionary_enabled(true)
+        .set_column_dictionary_enabled("all_plain".into(), false)
+        .set_column_dictionary_enabled(
+            parquet::schema::types::ColumnPath::new(vec![
+                "nested".to_string(),
+                "nested_plain".to_string(),
+            ]),
+            false,
+        )
+        .build();
+    let writer_opts = parquet::arrow::arrow_writer::ArrowWriterOptions::new()
+        .with_properties(props)
+        .with_skip_arrow_metadata(true);
+    let mut writer =
+        ArrowWriter::try_new_with_options(&mut buf, Arc::clone(&schema), writer_opts).unwrap();
+    writer.write(&make_batch(0)).unwrap();
+    writer.write(&make_batch(1)).unwrap();
+    writer.close().unwrap();
+    Bytes::from(buf)
+}
+
+#[test]
+fn lazy_dictionary_preserve_matches_eager_on_wide_multi_rg_and_nested_projection() {
+    use parkay_arrow::{ArrowReaderOptions, ParquetFile, Projection};
+
+    let rows_per_rg = 64_usize;
+    let bytes = build_wide_dict_preserve_fixture(rows_per_rg);
+
+    let preserve_opts = ArrowReaderOptions::new().with_schema_options(
+        ArrowSchemaOptions::new().with_dictionary_policy(DictionaryPolicy::Preserve),
+    );
+    let file = ParquetFile::open(&bytes, &preserve_opts).unwrap();
+    assert_eq!(file.field_index("all_dict"), Some(0));
+    assert_eq!(file.flat_leaf_column("all_dict"), Some(0));
+    assert_eq!(file.flat_leaf_value_type("all_dict"), Some(&DataType::Utf8));
+
+    let proj = Projection::names([
+        "all_dict",
+        "rg1_fallback",
+        "all_plain",
+        "nested",
+        "extra_39",
+    ]);
+    let builder = ParquetRecordBatchReaderBuilder::from_file(bytes, file.clone())
+        .with_projection(&proj)
+        .unwrap();
+    let proj_schema = Arc::clone(builder.arrow_schema());
+
+    // `all_dict`, `nested.nested_dict`, and non-contiguous `extra_39` are 100% dict -> promoted.
+    assert_eq!(
+        proj_schema.field(0).data_type(),
+        &DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8))
+    );
+    // `rg1_fallback` falls back in RG 1 -> stays materialized Utf8.
+    assert_eq!(proj_schema.field(1).data_type(), &DataType::Utf8);
+    // `all_plain` is never dict-encoded -> stays materialized Int32.
+    assert_eq!(proj_schema.field(2).data_type(), &DataType::Int32);
+    // Nested struct promotes only its 100% dict child leaf.
+    let DataType::Struct(nested_fields) = proj_schema.field(3).data_type() else {
+        panic!("expected Struct for nested");
+    };
+    assert_eq!(
+        nested_fields[0].data_type(),
+        &DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8))
+    );
+    assert_eq!(nested_fields[1].data_type(), &DataType::Int32);
+    // Non-contiguous trailing column `extra_39` (leaf 44) is also 100% dict -> promoted.
+    assert_eq!(
+        proj_schema.field(4).data_type(),
+        &DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8))
+    );
+
+    // Must match eager `ParquetFile::arrow_schema()` projected to the same fields.
+    let eager_full = file.arrow_schema();
+    for field in proj_schema.fields() {
+        let eager_field = eager_full.field_with_name(field.name()).unwrap();
+        assert_eq!(field.data_type(), eager_field.data_type());
+    }
+
+    let batches: Vec<RecordBatch> = builder
+        .with_batch_size(32)
+        .build()
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let out = concat_batches(&batches);
+    assert_eq!(out.num_rows(), rows_per_rg * 2);
+    assert_eq!(out.schema(), proj_schema);
+}
