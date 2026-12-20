@@ -222,6 +222,9 @@ pub(crate) struct RowGroupFilterMachine {
     scratch: FilterScratch,
     read_options: ReadOptions,
     metrics: Option<Arc<ArrowReaderMetrics>>,
+    /// Whether caller-supplied [`BatchPredicate`](crate::BatchPredicate)s will also run in
+    /// Stage 4b (so Stage 4a must not double-count `rows_matched_pushdown`).
+    has_batch_predicates: bool,
 }
 
 fn compute_deferred_flags(
@@ -259,6 +262,7 @@ pub(crate) enum RowGroupFilterController {
         last_generation: Option<u64>,
         read_options: ReadOptions,
         metrics: Option<Arc<ArrowReaderMetrics>>,
+        has_batch_predicates: bool,
     },
 }
 
@@ -270,6 +274,7 @@ impl RowGroupFilterController {
         parquet_schema: &ParquetSchema,
         read_options: ReadOptions,
         metrics: Option<Arc<ArrowReaderMetrics>>,
+        has_batch_predicates: bool,
     ) -> Self {
         let (static_rf, machine) = match static_filter {
             Some((rf, compiled)) => (
@@ -280,6 +285,7 @@ impl RowGroupFilterController {
                     parquet_schema,
                     read_options,
                     metrics.clone(),
+                    has_batch_predicates,
                 )),
             ),
             None => (None, None),
@@ -293,6 +299,7 @@ impl RowGroupFilterController {
                 last_generation: None,
                 read_options,
                 metrics,
+                has_batch_predicates,
             },
         }
     }
@@ -305,25 +312,34 @@ impl RowGroupFilterController {
         parquet_schema: &ParquetSchema,
         plan: &ArrowSchemaPlan,
     ) -> Result<Option<&mut RowGroupFilterMachine>, ArrowError> {
-        let (machine, static_filter, dynamic_filter, last_generation, read_options, metrics) =
-            match self {
-                Self::Static(machine) => return Ok(machine.as_mut()),
-                Self::Dynamic {
-                    machine,
-                    static_filter,
-                    dynamic_filter,
-                    last_generation,
-                    read_options,
-                    metrics,
-                } => (
-                    machine,
-                    static_filter,
-                    dynamic_filter,
-                    last_generation,
-                    read_options,
-                    metrics,
-                ),
-            };
+        let (
+            machine,
+            static_filter,
+            dynamic_filter,
+            last_generation,
+            read_options,
+            metrics,
+            has_batch_predicates,
+        ) = match self {
+            Self::Static(machine) => return Ok(machine.as_mut()),
+            Self::Dynamic {
+                machine,
+                static_filter,
+                dynamic_filter,
+                last_generation,
+                read_options,
+                metrics,
+                has_batch_predicates,
+            } => (
+                machine,
+                static_filter,
+                dynamic_filter,
+                last_generation,
+                read_options,
+                metrics,
+                *has_batch_predicates,
+            ),
+        };
 
         let generation = dynamic_filter.generation();
         if *last_generation == Some(generation) {
@@ -351,6 +367,7 @@ impl RowGroupFilterController {
                         parquet_schema,
                         *read_options,
                         metrics.clone(),
+                        has_batch_predicates,
                     ));
                 }
             }
@@ -395,6 +412,7 @@ impl RowGroupFilterMachine {
         parquet_schema: &ParquetSchema,
         read_options: ReadOptions,
         metrics: Option<Arc<ArrowReaderMetrics>>,
+        has_batch_predicates: bool,
     ) -> Self {
         let deferred = compute_deferred_flags(&compiled, plan, parquet_schema);
         Self {
@@ -403,6 +421,7 @@ impl RowGroupFilterMachine {
             scratch: FilterScratch::new(),
             read_options,
             metrics,
+            has_batch_predicates,
         }
     }
 
@@ -1032,6 +1051,7 @@ impl RowGroupFilterMachine {
         let final_sel = RowSelectionMut::new(&mut rg.selection_bytes, rg.rg_rows_u32)?;
         if rg.stage4a_ran
             && deferred_filters.is_empty()
+            && !self.has_batch_predicates
             && let Some(ref metrics) = self.metrics
         {
             metrics.record_rows_pushdown(u64::from(final_sel.selected_count()), 0);

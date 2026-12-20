@@ -123,6 +123,14 @@ impl ArrowReaderMetrics {
     }
 
     #[inline]
+    pub(crate) fn record_row_groups_pruned_statistics(&self, count: u64) {
+        if count > 0 {
+            self.row_groups_pruned_statistics
+                .fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
     pub(crate) fn record_row_group_matched_bloom_filter(&self) {
         self.row_groups_matched_bloom_filter
             .fetch_add(1, Ordering::Relaxed);

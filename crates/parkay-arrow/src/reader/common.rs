@@ -182,6 +182,23 @@ impl ReaderBuilderState {
         self.row_selection = RowGroupSelection::Morsels {
             morsels: morsels.into_iter().collect(),
             preloaded_offset_indexes: HashMap::new(),
+            pruned_row_groups_statistics: 0,
+            offset_index_bytes: 0,
+        };
+    }
+
+    pub(crate) fn set_byte_range_morsels(
+        &mut self,
+        morsels: Vec<RowGroupMorsel>,
+        preloaded_offset_indexes: HashMap<(u32, u32), OffsetIndex>,
+        pruned_row_groups_statistics: u64,
+        offset_index_bytes: u64,
+    ) {
+        self.row_selection = RowGroupSelection::Morsels {
+            morsels,
+            preloaded_offset_indexes,
+            pruned_row_groups_statistics,
+            offset_index_bytes,
         };
     }
 
@@ -278,7 +295,7 @@ impl ReaderBuilderState {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let (mut morsels, preloaded_offset_indexes) =
-            resolve_morsels(self.row_selection, &self.metadata)?;
+            resolve_morsels(self.row_selection, &self.metadata, self.metrics.as_deref())?;
         let is_unfiltered =
             self.filter.is_none() && self.dynamic_filter.is_none() && batch_predicates.is_empty();
         let window = if self.limit == Some(0) {
@@ -298,6 +315,7 @@ impl ReaderBuilderState {
             &self.parquet_schema,
             self.read_options,
             self.metrics.clone(),
+            !batch_predicates.is_empty(),
         );
         Ok(RowGroupScanState {
             metadata: self.metadata,
@@ -559,6 +577,8 @@ pub(crate) enum RowGroupSelection {
     Morsels {
         morsels: Vec<RowGroupMorsel>,
         preloaded_offset_indexes: HashMap<(u32, u32), OffsetIndex>,
+        pruned_row_groups_statistics: u64,
+        offset_index_bytes: u64,
     },
 }
 
@@ -785,6 +805,7 @@ pub(crate) fn validate_row_ranges_u32(
 pub(crate) fn resolve_morsels(
     selection: RowGroupSelection,
     metadata: &Metadata,
+    metrics: Option<&ArrowReaderMetrics>,
 ) -> Result<(Vec<ResolvedMorsel>, HashMap<(u32, u32), OffsetIndex>), ArrowError> {
     let rg_count = metadata.row_group_count();
     match selection {
@@ -816,7 +837,13 @@ pub(crate) fn resolve_morsels(
         RowGroupSelection::Morsels {
             morsels,
             preloaded_offset_indexes,
+            pruned_row_groups_statistics,
+            offset_index_bytes,
         } => {
+            if let Some(metrics) = metrics {
+                metrics.record_row_groups_pruned_statistics(pruned_row_groups_statistics);
+                metrics.record_bytes_scanned(offset_index_bytes);
+            }
             let mut out = Vec::with_capacity(morsels.len());
             for morsel in morsels {
                 let row_group = morsel.row_group();
@@ -1048,13 +1075,47 @@ fn take_cached_slice(entry: &(u64, Bytes), start: u64, end: u64) -> Option<Bytes
     }
 }
 
-/// Inserts `(start, bytes)` slices into `target` while maintaining ascending `start` order.
+/// Sorts `(start, bytes)` slices by ascending `start` (longest first on ties) and drops
+/// any slice subsumed by an earlier slice's end offset.
+///
+/// Maintaining strictly increasing `end` across non-empty slices guarantees that
+/// `partition_point(|(start, _)| *start <= offset) - 1` covers any cached offset.
+pub(crate) fn compact_sorted_slices(slices: &mut Vec<(u64, Bytes)>) {
+    if slices.len() <= 1 {
+        return;
+    }
+    slices.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.len().cmp(&a.1.len())));
+    let mut write = 0_usize;
+    let mut max_end = 0_u64;
+    for read in 0..slices.len() {
+        let (start, ref bytes) = slices[read];
+        let end = start.saturating_add(bytes.len() as u64);
+        let keep = if write == 0 {
+            true
+        } else if bytes.is_empty() {
+            start > max_end
+        } else {
+            end > max_end
+        };
+        if keep {
+            if write != read {
+                slices.swap(write, read);
+            }
+            max_end = max_end.max(end);
+            write += 1;
+        }
+    }
+    slices.truncate(write);
+}
+
+/// Inserts `(start, bytes)` slices into `target` while maintaining ascending `start` and
+/// non-subsumed `end` order for binary-search lookups.
 pub(crate) fn insert_sorted_slices(
     target: &mut Vec<(u64, Bytes)>,
     new_slices: impl IntoIterator<Item = (u64, Bytes)>,
 ) {
     target.extend(new_slices);
-    target.sort_by_key(|(start, _)| *start);
+    compact_sorted_slices(target);
 }
 
 /// Partitions `ranges` into already-cached column slices (from `prefetched_chunks` and an
@@ -1111,7 +1172,7 @@ pub(crate) fn partition_required_ranges_with_cache(
     }
 
     for slices in chunks.values_mut() {
-        slices.sort_by_key(|(start, _)| *start);
+        compact_sorted_slices(slices);
     }
 
     (chunks, to_fetch)
@@ -1158,10 +1219,12 @@ pub(crate) struct FetchedChunks {
 impl FetchedChunks {
     pub(crate) fn new(chunks: HashMap<u32, Vec<(u64, Bytes)>>) -> Self {
         debug_assert!(
-            chunks
-                .values()
-                .all(|slices| slices.windows(2).all(|w| w[0].0 <= w[1].0)),
-            "FetchedChunks column slices must be sorted by ascending start offset"
+            chunks.values().all(|slices| slices.windows(2).all(|w| {
+                let end0 = w[0].0.saturating_add(w[0].1.len() as u64);
+                let end1 = w[1].0.saturating_add(w[1].1.len() as u64);
+                w[0].0 <= w[1].0 && (w[1].1.is_empty() || end0 < end1)
+            })),
+            "FetchedChunks column slices must be sorted by ascending start with strictly increasing non-empty ends"
         );
         Self { chunks }
     }
@@ -1284,5 +1347,31 @@ mod tests {
             let expected = u8::from((10..20).contains(&row));
             assert_eq!(bit, expected, "mismatch at row {row}");
         }
+    }
+
+    #[test]
+    fn compact_sorted_slices_eliminates_subsumed_intervals_for_binary_search() {
+        use bytes::Bytes;
+
+        let mut slices = vec![
+            (100, Bytes::from(vec![1_u8; 100])),
+            (200, Bytes::from(vec![2_u8; 100])),
+        ];
+        super::insert_sorted_slices(&mut slices, [(100, Bytes::from(vec![3_u8; 300]))]);
+        assert_eq!(slices.len(), 1);
+        assert_eq!(slices[0].0, 100);
+        assert_eq!(slices[0].1.len(), 300);
+        assert!(super::slice_at(&slices, 100).is_some());
+        assert!(super::slice_at(&slices, 200).is_some());
+        assert!(super::slice_at(&slices, 300).is_some());
+        assert!(super::find_prefix_slice(&slices, 300).is_some());
+        assert!(super::slice_at(&slices, 400).is_none());
+
+        // Partially overlapping non-subsumed slices keep strictly increasing ends.
+        super::insert_sorted_slices(&mut slices, [(250, Bytes::from(vec![4_u8; 250]))]);
+        assert_eq!(slices.len(), 2);
+        assert!(super::slice_at(&slices, 150).is_some());
+        assert!(super::slice_at(&slices, 350).is_some());
+        assert!(super::slice_at(&slices, 450).is_some());
     }
 }

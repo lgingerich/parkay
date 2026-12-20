@@ -323,13 +323,11 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
     /// `OffsetIndex` fails.
     pub async fn with_byte_range(mut self, range: Range<u64>) -> Result<Self, ArrowError> {
         if range.end <= range.start {
-            self.state.row_selection = common::RowGroupSelection::Morsels {
-                morsels: Vec::new(),
-                preloaded_offset_indexes: HashMap::new(),
-            };
+            self.state
+                .set_byte_range_morsels(Vec::new(), HashMap::new(), 0, 0);
             return Ok(self);
         }
-        let (planned, pending_ranges) = morsel::classify_row_groups_in_range(
+        let classified = morsel::classify_row_groups_in_range(
             &self.state.metadata,
             self.state.plan.leaf_columns(),
             range.start,
@@ -338,19 +336,25 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
             &self.state.limits,
             self.state.filter.as_ref().map(|(_, compiled)| compiled),
         )?;
-        let fetched = fetch_coalesced(&mut self.reader, &pending_ranges, self.coalesce).await?;
+        let fetched =
+            fetch_coalesced(&mut self.reader, &classified.pending_ranges, self.coalesce).await?;
+        let oi_bytes: u64 = fetched
+            .iter()
+            .fold(0_u64, |acc, buf| acc.saturating_add(buf.len() as u64));
         let (morsels, preloaded_offset_indexes) = morsel::finish_byte_range_plan(
-            planned,
+            classified.planned,
             fetched,
             range.start,
             range.end,
             &self.state.limits,
             &self.state.metadata,
         )?;
-        self.state.row_selection = common::RowGroupSelection::Morsels {
+        self.state.set_byte_range_morsels(
             morsels,
             preloaded_offset_indexes,
-        };
+            classified.pruned_row_groups_statistics,
+            oi_bytes,
+        );
         Ok(self)
     }
 
@@ -1183,7 +1187,7 @@ async fn fetch_ranges_with_cache_async<R: AsyncFileReader>(
             chunks.entry(col).or_default().push((range.start, bytes));
         }
         for slices in chunks.values_mut() {
-            slices.sort_by_key(|(start, _)| *start);
+            common::compact_sorted_slices(slices);
         }
     }
 

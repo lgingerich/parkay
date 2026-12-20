@@ -2901,3 +2901,207 @@ fn float_total_order_eager_and_deferred_pushdown_f32_f64_f16() {
         );
     }
 }
+
+#[test]
+fn stage4a_overlapping_page_slices_on_same_column_do_not_fail_missing_bytes() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("x", DataType::Int32, false),
+    ]));
+    // Three distinct pages on `x`:
+    // Page 0: [10, 20] (contains 15 in min/max -> EvalMasked for `x != 15`)
+    // Page 1: [50, 60] (contains 55 in min/max -> EvalMasked for `x != 55`)
+    // Page 2: [80, 90] (all 3 pages match `x IN [10, 20, 50, 60, 80]` -> coalesced wider slice)
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(vec![0, 1, 2, 3, 4, 5])),
+            Arc::new(Int32Array::from(vec![10, 20, 50, 60, 80, 90])),
+        ],
+    )
+    .unwrap();
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(6))
+        .set_write_batch_size(2)
+        .set_data_page_row_count_limit(2)
+        .set_dictionary_enabled(false)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .build();
+    let file_bytes = write_batches(std::slice::from_ref(&batch), props);
+
+    let rf = RowFilter::new(vec![
+        ColumnFilter::not_eq("x", 15_i32),
+        ColumnFilter::not_eq("x", 55_i32),
+        ColumnFilter::new(
+            "x",
+            FilterPredicate::In(vec![
+                FilterValue::Int32(10),
+                FilterValue::Int32(20),
+                FilterValue::Int32(50),
+                FilterValue::Int32(60),
+                FilterValue::Int32(80),
+            ]),
+        ),
+    ]);
+    let got = read_matching_ids(file_bytes, &rf, &Projection::names(["id"]), false);
+    assert_eq!(got, vec![0, 1, 2, 3, 4]);
+}
+
+#[test]
+fn plan_morsels_preserves_disjoint_ranges_and_validates_middle_ranges() {
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int32Array::from_iter_values(0..100))],
+    )
+    .unwrap();
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(100))
+        .set_write_batch_size(10)
+        .set_data_page_row_count_limit(10)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .build();
+    let file_bytes = write_batches(std::slice::from_ref(&batch), props);
+
+    let planned = ParquetRecordBatchReaderBuilder::try_new(file_bytes.clone())
+        .unwrap()
+        .with_morsels([RowGroupMorsel::from_ranges(0, vec![0..20, 80..100])])
+        .plan_morsels(10)
+        .unwrap();
+    assert!(!planned.is_empty());
+    let mut covered_rows = Vec::new();
+    for morsel in &planned {
+        for range in morsel.row_ranges() {
+            assert!(
+                range.end <= 20 || range.start >= 80,
+                "planned morsel unexpectedly covers excluded gap 20..80: {range:?}"
+            );
+            covered_rows.extend(range.start..range.end);
+        }
+    }
+    let expected: Vec<u64> = (0..20).chain(80..100).collect();
+    assert_eq!(covered_rows, expected);
+
+    // Invalid middle ranges (inverted, out-of-bounds, out-of-order) must be rejected.
+    for bad_ranges in [
+        vec![0..10, 50..20, 60..70],
+        vec![0..10, 999..1000, 20..30],
+        vec![0..10, 50..60, 20..30, 80..90],
+    ] {
+        let err = ParquetRecordBatchReaderBuilder::try_new(file_bytes.clone())
+            .unwrap()
+            .with_morsels([RowGroupMorsel::from_ranges(0, bad_ranges)])
+            .plan_morsels(10)
+            .unwrap_err();
+        assert!(matches!(err, ArrowError::InvalidRowSelection { .. }));
+    }
+}
+
+#[derive(Debug)]
+struct Mod4BatchPredicate {
+    col_idx: usize,
+}
+
+impl BatchPredicate for Mod4BatchPredicate {
+    fn projected_field_indices(&self) -> &[usize] {
+        std::slice::from_ref(&self.col_idx)
+    }
+
+    fn evaluate(&self, batch: &RecordBatch) -> Result<BooleanArray, ArrowError> {
+        let vals = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        Ok(BooleanArray::from_iter(
+            vals.values().iter().map(|&v| Some(v % 2 == 0)),
+        ))
+    }
+}
+
+#[test]
+fn metrics_do_not_double_count_stage4a_plus_batch_predicate_and_byte_range_pruning() {
+    use parkay_arrow::ArrowReaderMetrics;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Int32, false),
+    ]));
+    // RG 0: a in 0..100 (50 pass `a >= 50`, then 25 pass `b % 2 == 0`)
+    // RG 1: a in -100..0 (pruned at Stage 1 by `a >= 50`)
+    let rg0 = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..100)),
+            Arc::new(Int32Array::from_iter_values(0..100)),
+        ],
+    )
+    .unwrap();
+    let rg1 = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from_iter_values(-100..0)),
+            Arc::new(Int32Array::from_iter_values(0..100)),
+        ],
+    )
+    .unwrap();
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(100))
+        .set_write_batch_size(25)
+        .set_data_page_row_count_limit(25)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .build();
+    let file_bytes = write_batches(&[rg0, rg1], props);
+
+    // Stage 4a (`a >= 40` on unprojected `a`, splitting page 1 [25..50] so Stage 4a runs
+    // and prunes 15 rows while passing 60 rows) + Stage 4b `BatchPredicate` (`b % 2 == 0`
+    // keeping 30 of those 60 and pruning 30):
+    let metrics = Arc::new(ArrowReaderMetrics::new());
+    let rf = RowFilter::single(ColumnFilter::gt_eq("a", 40_i32));
+    let batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(file_bytes.clone())
+        .unwrap()
+        .with_projection(&Projection::names(["b"]))
+        .unwrap()
+        .with_filter(&rf)
+        .unwrap()
+        .add_batch_predicate(Arc::new(Mod4BatchPredicate { col_idx: 0 }))
+        .with_metrics(Arc::clone(&metrics))
+        .build()
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(total_rows, 30);
+    assert_eq!(metrics.row_groups_pruned_statistics(), 1);
+    assert_eq!(metrics.rows_matched_pushdown(), 30);
+    assert_eq!(metrics.rows_pruned_pushdown(), 45);
+
+    // Tiled `with_byte_range` with filter must count the pruned RG exactly once across
+    // partitions, regardless of whether `with_metrics` is called before or after `with_byte_range`.
+    let mid = file_bytes.len() as u64 / 2;
+    let tiled_metrics = Arc::new(ArrowReaderMetrics::new());
+    let mut tiled_rows = 0_usize;
+    for byte_range in [0..mid, mid..file_bytes.len() as u64] {
+        let part_batches: Vec<RecordBatch> =
+            ParquetRecordBatchReaderBuilder::try_new(file_bytes.clone())
+                .unwrap()
+                .with_projection(&Projection::names(["b"]))
+                .unwrap()
+                .with_filter(&rf)
+                .unwrap()
+                .with_byte_range(byte_range)
+                .unwrap()
+                .with_metrics(Arc::clone(&tiled_metrics))
+                .build()
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+        tiled_rows += part_batches
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum::<usize>();
+    }
+    assert_eq!(tiled_rows, 60);
+    assert_eq!(tiled_metrics.row_groups_pruned_statistics(), 1);
+    assert!(tiled_metrics.bytes_scanned() > 0);
+}

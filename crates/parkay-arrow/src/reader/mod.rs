@@ -438,13 +438,11 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
     /// `OffsetIndex` fails.
     pub fn with_byte_range(mut self, range: Range<u64>) -> Result<Self, ArrowError> {
         if range.end <= range.start {
-            self.state.row_selection = common::RowGroupSelection::Morsels {
-                morsels: Vec::new(),
-                preloaded_offset_indexes: HashMap::new(),
-            };
+            self.state
+                .set_byte_range_morsels(Vec::new(), HashMap::new(), 0, 0);
             return Ok(self);
         }
-        let (planned, pending_ranges) = morsel::classify_row_groups_in_range(
+        let classified = morsel::classify_row_groups_in_range(
             &self.state.metadata,
             self.state.plan.leaf_columns(),
             range.start,
@@ -453,22 +451,27 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
             &self.state.limits,
             self.state.filter.as_ref().map(|(_, compiled)| compiled),
         )?;
-        let mut fetched = Vec::with_capacity(pending_ranges.len());
-        for oi_range in pending_ranges {
-            fetched.push(self.reader.get_bytes(oi_range)?);
+        let mut fetched = Vec::with_capacity(classified.pending_ranges.len());
+        let mut oi_bytes = 0_u64;
+        for oi_range in classified.pending_ranges {
+            let bytes = self.reader.get_bytes(oi_range)?;
+            oi_bytes = oi_bytes.saturating_add(bytes.len() as u64);
+            fetched.push(bytes);
         }
         let (morsels, preloaded_offset_indexes) = morsel::finish_byte_range_plan(
-            planned,
+            classified.planned,
             fetched,
             range.start,
             range.end,
             &self.state.limits,
             &self.state.metadata,
         )?;
-        self.state.row_selection = common::RowGroupSelection::Morsels {
+        self.state.set_byte_range_morsels(
             morsels,
             preloaded_offset_indexes,
-        };
+            classified.pruned_row_groups_statistics,
+            oi_bytes,
+        );
         Ok(self)
     }
 
@@ -695,7 +698,7 @@ impl LazyColumn {
             metrics.record_bytes_scanned(fetched_bytes);
         }
         if !self.prefetched.is_empty() {
-            slices.sort_by_key(|(start, _)| *start);
+            common::compact_sorted_slices(&mut slices);
         }
         drop(self.loaded.set(slices));
         self.loaded.get().map(Vec::as_slice)

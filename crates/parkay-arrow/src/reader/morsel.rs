@@ -253,6 +253,13 @@ pub(crate) enum PlannedRowGroup {
     },
 }
 
+/// Sans-I/O classification of row groups intersecting a byte range.
+pub(crate) struct ByteRangeClassification {
+    pub(crate) planned: Vec<PlannedRowGroup>,
+    pub(crate) pending_ranges: Vec<Range<u64>>,
+    pub(crate) pruned_row_groups_statistics: u64,
+}
+
 /// Classifies row groups in `metadata` against the half-open byte range
 /// `[range_start, range_end)`.
 ///
@@ -268,10 +275,14 @@ pub(crate) fn classify_row_groups_in_range(
     file_size: u64,
     limits: &Limits,
     filter: Option<&CompiledFilter>,
-) -> Result<(Vec<PlannedRowGroup>, Vec<Range<u64>>), ArrowError> {
+) -> Result<ByteRangeClassification, ArrowError> {
     let rg_count = metadata.row_group_count();
     if rg_count == 0 || range_end <= range_start {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(ByteRangeClassification {
+            planned: Vec::new(),
+            pending_ranges: Vec::new(),
+            pruned_row_groups_statistics: 0,
+        });
     }
 
     let needs_fallback_locations =
@@ -308,6 +319,7 @@ pub(crate) fn classify_row_groups_in_range(
     let mut filter_stats_facts = ChunkFacts::new();
     let mut planned = Vec::new();
     let mut pending_ranges = Vec::new();
+    let mut pruned_row_groups_statistics = 0_u64;
 
     for rg in 0..rg_count {
         let rg_rows = metadata.row_group_row_count(rg).unwrap_or(0);
@@ -332,10 +344,14 @@ pub(crate) fn classify_row_groups_in_range(
         }
 
         // Skip row groups already proven empty by an attached static filter's Stage 1
-        // statistics before issuing any driving `OffsetIndex` I/O.
+        // statistics before issuing any driving `OffsetIndex` I/O. Attribute the pruned
+        // row group to the single partition owning its midpoint so tiled scans count it once.
         if let Some(compiled) = filter
             && row_group_pruned_by_stats(compiled, metadata, rg, rg_rows, &mut filter_stats_facts)?
         {
+            if midpoint_in_range(rg_start, rg_bytes, range_start, range_end) {
+                pruned_row_groups_statistics = pruned_row_groups_statistics.saturating_add(1);
+            }
             continue;
         }
 
@@ -369,7 +385,11 @@ pub(crate) fn classify_row_groups_in_range(
         }
     }
 
-    Ok((planned, pending_ranges))
+    Ok(ByteRangeClassification {
+        planned,
+        pending_ranges,
+        pruned_row_groups_statistics,
+    })
 }
 
 fn row_group_byte_span(
@@ -605,6 +625,7 @@ fn collect_selection_entries<'a>(
         RowGroupSelection::Morsels {
             morsels,
             preloaded_offset_indexes,
+            ..
         } => {
             let mut out = Vec::with_capacity(morsels.len());
             for morsel in morsels {
@@ -615,27 +636,38 @@ fn collect_selection_entries<'a>(
                         row_group_count: rg_count,
                     });
                 };
-                let rows = morsel.rows();
-                if rows.start > rows.end {
-                    return Err(ArrowError::InvalidRowSelection {
-                        reason: format!(
-                            "morsel row range {}..{} is inverted for row group {rg}",
-                            rows.start, rows.end
-                        ),
-                    });
+                let mut prev_end = 0_u64;
+                for range in morsel.row_ranges() {
+                    if range.start > range.end {
+                        return Err(ArrowError::InvalidRowSelection {
+                            reason: format!(
+                                "morsel row range {}..{} is inverted for row group {rg}",
+                                range.start, range.end
+                            ),
+                        });
+                    }
+                    if range.end > rg_rows {
+                        return Err(ArrowError::InvalidRowSelection {
+                            reason: format!(
+                                "morsel row range {}..{} exceeds row group {rg} row count {rg_rows}",
+                                range.start, range.end
+                            ),
+                        });
+                    }
+                    if range.start < prev_end {
+                        return Err(ArrowError::InvalidRowSelection {
+                            reason: format!(
+                                "morsel row range {}..{} overlaps or is out of order after {prev_end} for row group {rg}",
+                                range.start, range.end
+                            ),
+                        });
+                    }
+                    prev_end = range.end;
+                    if range.start == range.end {
+                        continue;
+                    }
+                    out.push((rg, range.clone()));
                 }
-                if rows.end > rg_rows {
-                    return Err(ArrowError::InvalidRowSelection {
-                        reason: format!(
-                            "morsel row range {}..{} exceeds row group {rg} row count {rg_rows}",
-                            rows.start, rows.end
-                        ),
-                    });
-                }
-                if rows.start == rows.end {
-                    continue;
-                }
-                out.push((rg, rows));
             }
             Ok((out, Some(preloaded_offset_indexes)))
         }

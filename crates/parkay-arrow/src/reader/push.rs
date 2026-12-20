@@ -1282,7 +1282,7 @@ fn insert_fetched_chunks(
         chunks.entry(col).or_default().push((range.start, bytes));
     }
     for slices in chunks.values_mut() {
-        slices.sort_by_key(|(start, _)| *start);
+        common::compact_sorted_slices(slices);
     }
 }
 
