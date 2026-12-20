@@ -5,7 +5,7 @@ pub(crate) mod common;
 mod file;
 pub(crate) mod morsel;
 mod options;
-mod push;
+pub(crate) mod push;
 
 pub use self::file::ParquetFile;
 pub use self::morsel::plan_row_group_morsels;
@@ -232,7 +232,7 @@ fn read_exact_at_platform(
 /// Mirrors the ergonomics of `arrow-rs`'s `ParquetRecordBatchReaderBuilder`: opens the
 /// footer once with a speculative tail read, exposes the resolved Arrow schema and
 /// Parquet metadata before reading any data pages, and lets callers configure batch size,
-/// column projection, row-group selection, and [`RowFilter`] predicate pushdown.
+/// column projection, row-group selection, and [`RowFilter`](crate::RowFilter) predicate pushdown.
 pub struct ParquetRecordBatchReaderBuilder<R> {
     reader: R,
     state: common::ReaderBuilderState,
@@ -403,13 +403,14 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
     /// Returns [`ArrowError::InvalidBatchSize`] if `batch_size` is `0`,
     /// [`ArrowError::InvalidRowGroup`] if any requested row group index is out of range,
     /// [`ArrowError::InvalidRowSelection`] if any [`RowGroupMorsel`] row range is inverted
-    /// or out of bounds, or [`ArrowError::InvalidFilter`] if any attached [`BatchPredicate`]
-    /// is invalid for the final projection.
+    /// or out of bounds, or [`ArrowError::InvalidFilter`] if any attached
+    /// [`BatchPredicate`](crate::BatchPredicate) is invalid for the final projection.
     pub fn build(self) -> Result<ParquetRecordBatchReader<R>, ArrowError> {
-        let scan = self.state.into_scan_state()?;
+        let (scan, window) = self.state.into_scan_state()?;
         Ok(ParquetRecordBatchReader {
             reader: self.reader,
             scan,
+            window,
             active: None,
         })
     }
@@ -584,6 +585,7 @@ impl<R: ChunkReader> ChunkDataSource for LazyRowGroupSource<'_, R> {
 pub struct ParquetRecordBatchReader<R> {
     reader: R,
     scan: common::RowGroupScanState,
+    window: common::RowWindow,
     active: Option<SyncActiveRowGroup>,
 }
 
@@ -726,7 +728,7 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
     #[inline(never)]
     fn next_batch_inner(&mut self) -> Result<Option<RecordBatch>, ArrowError> {
         loop {
-            if self.scan.window.is_exhausted() {
+            if self.window.is_exhausted() {
                 self.finish_scan();
                 return Ok(None);
             }
@@ -737,14 +739,14 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
                     error: Cell::new(None),
                     metrics: self.scan.metrics.as_deref(),
                 };
-                let max_rows = self.scan.window.next_batch_size(self.scan.batch_size);
+                let max_rows = self.window.next_batch_size(self.scan.batch_size);
                 let result = active.decoder.next_batch(&source, max_rows);
                 if let Some(io_err) = source.error.take() {
                     return Err(io_err);
                 }
                 if let Some(batch) = result? {
-                    if let Some(out) = self.scan.window.apply(batch) {
-                        if self.scan.window.is_exhausted() {
+                    if let Some(out) = self.window.apply(batch) {
+                        if self.window.is_exhausted() {
                             self.finish_scan();
                         }
                         return Ok(Some(out));

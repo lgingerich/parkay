@@ -265,7 +265,7 @@ impl ReaderBuilderState {
             .field("read_options", &self.read_options);
     }
 
-    pub(crate) fn into_scan_state(self) -> Result<RowGroupScanState, ArrowError> {
+    pub(crate) fn into_scan_state(self) -> Result<(RowGroupScanState, RowWindow), ArrowError> {
         if self.batch_size == 0 {
             return Err(ArrowError::InvalidBatchSize {
                 batch_size: self.batch_size,
@@ -304,23 +304,25 @@ impl ReaderBuilderState {
             self.metrics.clone(),
             !batch_predicates.is_empty(),
         );
-        Ok(RowGroupScanState {
-            metadata: self.metadata,
-            parquet_schema: self.parquet_schema,
-            plan,
-            limits: self.limits,
-            batch_size: self.batch_size,
-            read_options: self.read_options,
+        Ok((
+            RowGroupScanState {
+                metadata: self.metadata,
+                parquet_schema: self.parquet_schema,
+                plan,
+                limits: self.limits,
+                batch_size: self.batch_size,
+                read_options: self.read_options,
+                morsels,
+                next_morsel_pos: 0,
+                preloaded_offset_indexes,
+                filter,
+                batch_predicates,
+                decoder_reuse: None,
+                facts: ChunkFacts::new(),
+                metrics: self.metrics,
+            },
             window,
-            morsels,
-            next_morsel_pos: 0,
-            preloaded_offset_indexes,
-            filter,
-            batch_predicates,
-            decoder_reuse: None,
-            facts: ChunkFacts::new(),
-            metrics: self.metrics,
-        })
+        ))
     }
 }
 
@@ -576,7 +578,6 @@ pub(crate) struct RowGroupScanState {
     pub(crate) limits: Limits,
     pub(crate) batch_size: usize,
     pub(crate) read_options: ReadOptions,
-    pub(crate) window: RowWindow,
     pub(crate) morsels: Vec<ResolvedMorsel>,
     pub(crate) next_morsel_pos: usize,
     pub(crate) preloaded_offset_indexes: HashMap<(u32, u32), OffsetIndex>,
@@ -609,9 +610,23 @@ impl RowGroupScanState {
     }
 
     pub(crate) fn next_morsel(&mut self) -> Option<ResolvedMorsel> {
-        let morsel = self.morsels.get(self.next_morsel_pos).cloned()?;
-        self.next_morsel_pos += 1;
-        Some(morsel)
+        while let Some(morsel) = self.morsels.get(self.next_morsel_pos).cloned() {
+            self.next_morsel_pos += 1;
+            if self.metadata.row_group_row_count(morsel.row_group) == Some(0)
+                || morsel.sub_selection.is_empty()
+            {
+                // Empty row groups and empty morsels have zero rows to emit and may carry
+                // zero-length column chunks; skip them before running filters or I/O.
+                continue;
+            }
+            return Some(morsel);
+        }
+        None
+    }
+
+    #[cfg(feature = "async")]
+    pub(crate) fn has_more_morsels(&self) -> bool {
+        self.next_morsel_pos < self.morsels.len()
     }
 
     pub(crate) fn exhaust(&mut self) {

@@ -2968,7 +2968,7 @@ fn plan_morsels_preserves_disjoint_ranges_and_validates_middle_ranges() {
         .with_morsels([RowGroupMorsel::from_ranges(0, vec![0..20, 80..100])])
         .plan_morsels(10)
         .unwrap();
-    assert!(!planned.is_empty());
+    assert_ne!(planned.len(), 0);
     let mut covered_rows = Vec::new();
     for morsel in &planned {
         for range in morsel.row_ranges() {
@@ -2984,7 +2984,7 @@ fn plan_morsels_preserves_disjoint_ranges_and_validates_middle_ranges() {
 
     // Invalid middle ranges (inverted, out-of-bounds, out-of-order) must be rejected.
     for bad_ranges in [
-        vec![0..10, 50..20, 60..70],
+        vec![0..10, Range { start: 50, end: 20 }, 60..70],
         vec![0..10, 999..1000, 20..30],
         vec![0..10, 50..60, 20..30, 80..90],
     ] {

@@ -20,14 +20,13 @@ use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use bytes::Bytes;
 use futures_core::Stream;
-use parkay::pruning::OffsetIndex;
 
 pub use self::coalesce::CoalesceConfig;
 use self::coalesce::coalesce_ranges;
 use crate::ArrowError;
 use crate::decoder::{DecoderReuse, DeferredSpan, RowGroupDecoder};
-use crate::filter::pipeline::{FilterStep, RowGroupFilterPlan};
 use crate::metrics::ArrowReaderMetrics;
+use crate::reader::push::{ActiveRowGroup, DeferredContinuation, FetchStep, RowGroupFetchMachine};
 use crate::reader::{ArrowReaderOptions, ChunkReader, ParquetFile, common, morsel};
 use crate::schema::ArrowSchemaPlan;
 use crate::selection::RowGroupMorsel;
@@ -127,7 +126,7 @@ impl_async_reader_from_chunk_reader!(Bytes, Vec<u8>, Arc<[u8]>);
 /// Mirrors [`ParquetRecordBatchReaderBuilder`](crate::ParquetRecordBatchReaderBuilder):
 /// opens the footer once with a speculative tail read, exposes the resolved Arrow schema
 /// and Parquet metadata before reading any data pages, and lets callers configure batch
-/// size, column projection, row-group selection, [`RowFilter`] pushdown, byte-range
+/// size, column projection, row-group selection, [`RowFilter`](crate::RowFilter) pushdown, byte-range
 /// coalescing, and pipelined row-group prefetching.
 pub struct ParquetRecordBatchStreamBuilder<R> {
     reader: R,
@@ -292,90 +291,33 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
     /// Returns [`ArrowError::InvalidBatchSize`] if `batch_size` is `0`,
     /// [`ArrowError::InvalidRowGroup`] if any requested row group index is out of range,
     /// [`ArrowError::InvalidRowSelection`] if any [`RowGroupMorsel`] row range is inverted
-    /// or out of bounds, or [`ArrowError::InvalidFilter`] if any attached [`BatchPredicate`]
-    /// is invalid for the final projection.
+    /// or out of bounds, or [`ArrowError::InvalidFilter`] if any attached
+    /// [`BatchPredicate`](crate::BatchPredicate) is invalid for the final projection.
     pub fn build(self) -> Result<ParquetRecordBatchStream<R>, ArrowError>
     where
         R: 'static,
     {
-        let scan = self.state.into_scan_state()?;
+        let (scan, window) = self.state.into_scan_state()?;
         let plan = Arc::clone(&scan.plan);
         let batch_size = scan.batch_size;
-        let window = scan.window;
-        let fetch_state = if window.is_exhausted() {
-            FetchState::Done
+        let state = if window.is_exhausted() {
+            StreamState::Done
         } else {
-            FetchState::Idle(Box::new(RgFetcher {
+            let file_len = self.reader.len();
+            StreamState::Fetching(FetchState::Idle(Box::new(RgFetcher {
                 reader: self.reader,
-                scan,
+                machine: RowGroupFetchMachine::new(scan, file_len),
                 coalesce: self.coalesce,
-            }))
+            })))
         };
         Ok(ParquetRecordBatchStream {
             plan,
             batch_size,
             window,
             prefetch_row_groups: self.prefetch_row_groups,
-            active: None,
             recycled_decoder: None,
-            fetch_state,
+            state,
         })
-    }
-}
-
-/// Filter bytes and Stage 4a prefetched chunks retained while a large deferred row group
-/// streams across multiple bounded payload chunks.
-struct DeferredContinuation {
-    filter_fetched: common::FetchedChunks,
-    prefetched_chunks: HashMap<u32, Vec<(u64, Bytes)>>,
-}
-
-/// Active row-group decoder paired with its fetched column chunk bytes.
-enum ActiveRowGroup {
-    Direct {
-        decoder: RowGroupDecoder,
-        fetched: common::FetchedChunks,
-    },
-    Deferred {
-        decoder: RowGroupDecoder,
-        fetched: common::FetchedChunks,
-        spans: VecDeque<DeferredSpan>,
-        continuation: Option<DeferredContinuation>,
-    },
-}
-
-impl ActiveRowGroup {
-    const fn has_continuation(&self) -> bool {
-        matches!(
-            self,
-            Self::Deferred {
-                continuation: Some(_),
-                ..
-            }
-        )
-    }
-
-    fn into_decoder(self) -> RowGroupDecoder {
-        match self {
-            Self::Direct { decoder, .. } | Self::Deferred { decoder, .. } => decoder,
-        }
-    }
-
-    fn next_batch(&mut self, batch_size: usize) -> Result<Option<RecordBatch>, ArrowError> {
-        match self {
-            Self::Direct { decoder, fetched } => decoder.next_batch(fetched, batch_size),
-            Self::Deferred {
-                decoder,
-                fetched,
-                spans,
-                ..
-            } => {
-                let Some(span) = spans.pop_front() else {
-                    return Ok(None);
-                };
-                decoder.finish_deferred_span(fetched, span).map(Some)
-            }
-        }
     }
 }
 
@@ -383,7 +325,7 @@ impl ActiveRowGroup {
 /// can overlap with CPU decoding of row group `i`.
 struct RgFetcher<R> {
     reader: R,
-    scan: common::RowGroupScanState,
+    machine: RowGroupFetchMachine,
     coalesce: CoalesceConfig,
 }
 
@@ -395,10 +337,50 @@ enum FetchState<R> {
     Idle(Box<RgFetcher<R>>),
     /// Row group fetch is currently in flight.
     InFlight(FetchFuture<R>),
-    /// Prefetched row group (or EOF / error) completed while `active` was still yielding.
+    /// Prefetched row group (or EOF / error) completed while decoding the current row group.
     Prefetched(FetchOutput<R>),
+}
+
+struct DeferredStreamingState<R> {
+    decoder: RowGroupDecoder,
+    fetched: common::FetchedChunks,
+    spans: VecDeque<DeferredSpan>,
+    continuation: DeferredContinuation,
+    fetcher: Box<RgFetcher<R>>,
+}
+
+/// Explicit lifecycle state of [`ParquetRecordBatchStream`].
+///
+/// Encoding mid-chunk deferred streaming as [`Self::DecodingDeferredStreaming`] (owning
+/// `fetcher` directly) makes overlapping row-group `i + 1` prefetch during a deferred
+/// continuation unrepresentable at compile time.
+enum StreamState<R> {
+    /// Fetching or ready to fetch the next row group / deferred continuation chunk.
+    Fetching(FetchState<R>),
+    /// Decoding a complete row group (direct or final deferred chunk) while optionally
+    /// prefetching row group `i + 1` in `fetch`.
+    DecodingPipelined {
+        active: Box<ActiveRowGroup>,
+        fetch: FetchState<R>,
+    },
+    /// Decoding an intermediate chunk of a streaming deferred row group; owns `fetcher`
+    /// directly so the next chunk resumes immediately when `spans` drains.
+    DecodingDeferredStreaming(Box<DeferredStreamingState<R>>),
     /// Stream has reached EOF or terminated after an error.
     Done,
+}
+
+impl<R> StreamState<R> {
+    const fn label(&self) -> &'static str {
+        match self {
+            Self::Fetching(FetchState::Idle(_)) => "Fetching(Idle)",
+            Self::Fetching(FetchState::InFlight(_)) => "Fetching(InFlight)",
+            Self::Fetching(FetchState::Prefetched(_)) => "Fetching(Prefetched)",
+            Self::DecodingPipelined { .. } => "DecodingPipelined",
+            Self::DecodingDeferredStreaming(_) => "DecodingDeferredStreaming",
+            Self::Done => "Done",
+        }
+    }
 }
 
 /// Runtime-agnostic asynchronous Parquet reader implementing [`futures_core::Stream`].
@@ -407,24 +389,16 @@ pub struct ParquetRecordBatchStream<R: AsyncFileReader + 'static> {
     batch_size: usize,
     window: common::RowWindow,
     prefetch_row_groups: bool,
-    active: Option<Box<ActiveRowGroup>>,
     recycled_decoder: Option<DecoderReuse>,
-    fetch_state: FetchState<R>,
+    state: StreamState<R>,
 }
 
 impl<R: AsyncFileReader + 'static> std::fmt::Debug for ParquetRecordBatchStream<R> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let state = match &self.fetch_state {
-            FetchState::Idle(_) => "Idle",
-            FetchState::InFlight(_) => "InFlight",
-            FetchState::Prefetched(_) => "Prefetched",
-            FetchState::Done => "Done",
-        };
         f.debug_struct("ParquetRecordBatchStream")
             .field("batch_size", &self.batch_size)
             .field("prefetch_row_groups", &self.prefetch_row_groups)
-            .field("has_active_row_group", &self.active.is_some())
-            .field("fetch_state", &state)
+            .field("state", &self.state.label())
             .finish_non_exhaustive()
     }
 }
@@ -438,60 +412,107 @@ impl<R: AsyncFileReader + 'static> ParquetRecordBatchStream<R> {
 
     /// Starts and non-blockingly polls the next row-group fetch while `active` is still
     /// yielding batches, overlapping I/O for row group `i + 1` with CPU decoding of `i`.
-    fn drive_prefetch_nonblocking(&mut self, cx: &mut Context<'_>) {
-        let mut fut = match std::mem::replace(&mut self.fetch_state, FetchState::Done) {
+    fn drive_prefetch_nonblocking(
+        recycled_decoder: &mut Option<DecoderReuse>,
+        fetch: FetchState<R>,
+        cx: &mut Context<'_>,
+    ) -> FetchState<R> {
+        let mut fut = match fetch {
             FetchState::Idle(mut fetcher) => {
-                if fetcher.scan.next_morsel_pos >= fetcher.scan.morsels.len() {
-                    return;
+                if !fetcher.machine.has_more_morsels() {
+                    return FetchState::Idle(fetcher);
                 }
-                if let Some(reuse) = self.recycled_decoder.take() {
-                    fetcher.scan.give_decoder_reuse(reuse);
+                if let Some(reuse) = recycled_decoder.take() {
+                    fetcher.machine.give_decoder_reuse(reuse);
                 }
-                Box::pin(fetch_next_row_group(fetcher, None))
+                Box::pin(drive_fetch_machine(fetcher, None))
             }
             FetchState::InFlight(fut) => fut,
-            other @ (FetchState::Prefetched(_) | FetchState::Done) => {
-                self.fetch_state = other;
-                return;
-            }
+            prefetched @ FetchState::Prefetched(_) => return prefetched,
         };
         match fut.as_mut().poll(cx) {
-            Poll::Ready(output) => {
-                self.fetch_state = FetchState::Prefetched(output);
-            }
-            Poll::Pending => {
-                self.fetch_state = FetchState::InFlight(fut);
-            }
+            Poll::Ready(output) => FetchState::Prefetched(output),
+            Poll::Pending => FetchState::InFlight(fut),
         }
     }
 
-    /// Transitions the stream to a permanently stopped state after an error.
-    fn fail(&mut self) {
-        self.active = None;
+    fn finish(&mut self) {
         self.recycled_decoder = None;
-        self.fetch_state = FetchState::Done;
+        self.state = StreamState::Done;
     }
 
-    /// Applies a completed row-group fetch output when `self.active` is `None`.
+    /// Applies a completed row-group fetch output into the next [`StreamState`].
     fn apply_fetch_output(
         &mut self,
         output: FetchOutput<R>,
     ) -> Option<Poll<Option<Result<RecordBatch, arrow_schema::ArrowError>>>> {
         match output {
             Ok((fetcher, Some(next_active))) => {
-                self.active = Some(next_active);
-                self.fetch_state = FetchState::Idle(fetcher);
+                self.state = match *next_active {
+                    ActiveRowGroup::Deferred {
+                        decoder,
+                        fetched,
+                        spans,
+                        continuation: Some(continuation),
+                    } => StreamState::DecodingDeferredStreaming(Box::new(DeferredStreamingState {
+                        decoder,
+                        fetched,
+                        spans,
+                        continuation,
+                        fetcher,
+                    })),
+                    other => StreamState::DecodingPipelined {
+                        active: Box::new(other),
+                        fetch: FetchState::Idle(fetcher),
+                    },
+                };
                 None
             }
             Ok((_fetcher, None)) => {
-                self.fetch_state = FetchState::Done;
+                self.finish();
                 Some(Poll::Ready(None))
             }
             Err(err) => {
-                self.fail();
+                self.finish();
                 Some(Poll::Ready(Some(Err(err.into()))))
             }
         }
+    }
+    fn poll_deferred_streaming(
+        &mut self,
+        mut streaming: Box<DeferredStreamingState<R>>,
+        row_budget: Option<usize>,
+    ) -> Option<Poll<Option<Result<RecordBatch, arrow_schema::ArrowError>>>> {
+        if let Some(span) = streaming.spans.pop_front() {
+            match streaming
+                .decoder
+                .finish_deferred_span(&streaming.fetched, span)
+            {
+                Ok(batch) => {
+                    let emitted = self.window.apply(batch);
+                    if self.window.is_exhausted() {
+                        self.finish();
+                    } else {
+                        self.state = StreamState::DecodingDeferredStreaming(streaming);
+                    }
+                    return emitted.map(|out| Poll::Ready(Some(Ok(out))));
+                }
+                Err(err) => {
+                    self.finish();
+                    return Some(Poll::Ready(Some(Err(err.into()))));
+                }
+            }
+        }
+        streaming.fetcher.machine.start_deferred_continuation(
+            streaming.decoder,
+            streaming.fetched,
+            streaming.continuation,
+        );
+        self.state = StreamState::Fetching(FetchState::InFlight(Box::pin(drive_fetch_machine(
+            streaming.fetcher,
+            row_budget,
+        ))));
+        None
     }
 }
 
@@ -502,96 +523,71 @@ impl<R: AsyncFileReader + 'static> Stream for ParquetRecordBatchStream<R> {
         let this = self.get_mut();
         loop {
             if this.window.is_exhausted() {
-                this.fail();
+                this.finish();
                 return Poll::Ready(None);
             }
             let row_budget = this.window.remaining_rows_needed();
-            if this
-                .active
-                .as_ref()
-                .is_some_and(|active| !active.has_continuation())
-                && this.prefetch_row_groups
-                && row_budget.is_none()
-            {
-                this.drive_prefetch_nonblocking(cx);
-            }
-
-            if let Some(ref mut active) = this.active {
-                let max_rows = this.window.next_batch_size(this.batch_size);
-                match active.next_batch(max_rows) {
-                    Ok(Some(batch)) => {
-                        if let Some(out) = this.window.apply(batch) {
+            match std::mem::replace(&mut this.state, StreamState::Done) {
+                StreamState::Done => return Poll::Ready(None),
+                StreamState::DecodingPipelined { mut active, fetch } => {
+                    let fetch = if this.prefetch_row_groups && row_budget.is_none() {
+                        Self::drive_prefetch_nonblocking(&mut this.recycled_decoder, fetch, cx)
+                    } else {
+                        fetch
+                    };
+                    let max_rows = this.window.next_batch_size(this.batch_size);
+                    match active.next_batch(max_rows) {
+                        Ok(Some(batch)) => {
+                            let emitted = this.window.apply(batch);
                             if this.window.is_exhausted() {
-                                this.fail();
+                                this.finish();
+                            } else {
+                                this.state = StreamState::DecodingPipelined { active, fetch };
                             }
-                            return Poll::Ready(Some(Ok(out)));
-                        }
-                        continue;
-                    }
-                    Ok(None) => {
-                        if let Some(finished) = this.active.take() {
-                            match *finished {
-                                ActiveRowGroup::Deferred {
-                                    decoder,
-                                    fetched,
-                                    continuation: Some(cont),
-                                    ..
-                                } => {
-                                    match std::mem::replace(&mut this.fetch_state, FetchState::Done)
-                                    {
-                                        FetchState::Idle(fetcher) => {
-                                            this.fetch_state = FetchState::InFlight(Box::pin(
-                                                continue_deferred_row_group(
-                                                    fetcher, decoder, fetched, cont, row_budget,
-                                                ),
-                                            ));
-                                        }
-                                        other => {
-                                            debug_assert!(
-                                                false,
-                                                "deferred continuation requires Idle fetch_state"
-                                            );
-                                            this.fetch_state = other;
-                                        }
-                                    }
-                                }
-                                other => {
-                                    this.recycled_decoder = Some(other.into_decoder().into_reuse());
-                                }
+                            if let Some(out) = emitted {
+                                return Poll::Ready(Some(Ok(out)));
                             }
                         }
-                    }
-                    Err(err) => {
-                        this.fail();
-                        return Poll::Ready(Some(Err(err.into())));
+                        Ok(None) => {
+                            this.recycled_decoder = Some(active.into_decoder().into_reuse());
+                            this.state = StreamState::Fetching(fetch);
+                        }
+                        Err(err) => {
+                            this.finish();
+                            return Poll::Ready(Some(Err(err.into())));
+                        }
                     }
                 }
-            }
-
-            match std::mem::replace(&mut this.fetch_state, FetchState::Done) {
-                FetchState::Done => return Poll::Ready(None),
-                FetchState::Idle(mut fetcher) => {
-                    if let Some(reuse) = this.recycled_decoder.take() {
-                        fetcher.scan.give_decoder_reuse(reuse);
-                    }
-                    this.fetch_state =
-                        FetchState::InFlight(Box::pin(fetch_next_row_group(fetcher, row_budget)));
-                }
-                FetchState::Prefetched(output) => {
-                    if let Some(poll) = this.apply_fetch_output(output) {
+                StreamState::DecodingDeferredStreaming(streaming) => {
+                    if let Some(poll) = this.poll_deferred_streaming(streaming, row_budget) {
                         return poll;
                     }
                 }
-                FetchState::InFlight(mut fut) => match fut.as_mut().poll(cx) {
-                    Poll::Pending => {
-                        this.fetch_state = FetchState::InFlight(fut);
-                        return Poll::Pending;
+                StreamState::Fetching(fetch) => match fetch {
+                    FetchState::Idle(mut fetcher) => {
+                        if let Some(reuse) = this.recycled_decoder.take() {
+                            fetcher.machine.give_decoder_reuse(reuse);
+                        }
+                        this.state = StreamState::Fetching(FetchState::InFlight(Box::pin(
+                            drive_fetch_machine(fetcher, row_budget),
+                        )));
                     }
-                    Poll::Ready(output) => {
+                    FetchState::Prefetched(output) => {
                         if let Some(poll) = this.apply_fetch_output(output) {
                             return poll;
                         }
                     }
+                    FetchState::InFlight(mut fut) => match fut.as_mut().poll(cx) {
+                        Poll::Pending => {
+                            this.state = StreamState::Fetching(FetchState::InFlight(fut));
+                            return Poll::Pending;
+                        }
+                        Poll::Ready(output) => {
+                            if let Some(poll) = this.apply_fetch_output(output) {
+                                return poll;
+                            }
+                        }
+                    },
                 },
             }
         }
@@ -677,301 +673,26 @@ async fn fetch_coalesced_metered<R: AsyncFileReader>(
     Ok(out)
 }
 
-async fn fetch_next_row_group<R: AsyncFileReader>(
+async fn drive_fetch_machine<R: AsyncFileReader>(
     mut fetcher: Box<RgFetcher<R>>,
     row_budget: Option<usize>,
 ) -> FetchOutput<R> {
-    'rg: loop {
-        let Some(morsel) = fetcher.scan.next_morsel() else {
-            return Ok((fetcher, None));
-        };
-        let rg_idx = morsel.row_group;
-        if fetcher.scan.metadata.row_group_row_count(rg_idx) == Some(0) {
-            // Empty row groups have zero rows to emit and may carry zero-length column
-            // chunks; skip them before running filters or issuing any I/O.
-            continue 'rg;
-        }
-        if morsel.sub_selection.is_empty() {
-            continue 'rg;
-        }
-
-        let Some(RowGroupFilterPlan {
-            selection,
-            prefetched_chunks,
-            mut offset_indexes,
-            deferred_filters,
-        }) = run_filter_machine(&mut fetcher, rg_idx, &morsel.sub_selection).await?
-        else {
-            continue 'rg;
-        };
-
-        let mut decoder = fetcher.scan.prepare_decoder(
-            rg_idx,
-            selection,
-            deferred_filters,
-            &mut offset_indexes,
-        )?;
-        if decoder.has_deferred_filters() {
-            if let Some(active) = fetch_two_phase_deferred_row_group(
-                &mut fetcher,
-                rg_idx,
-                decoder,
-                offset_indexes,
-                prefetched_chunks,
-                row_budget,
-            )
-            .await?
-            {
-                return Ok((fetcher, Some(active)));
-            }
-            continue 'rg;
-        }
-
-        if decoder.has_selection() {
-            let plan = Arc::clone(&fetcher.scan.plan);
-            load_offset_indexes_async(
-                &mut fetcher,
-                plan.leaf_columns(),
-                rg_idx,
-                decoder.row_group_rows(),
-                &mut offset_indexes,
-            )
-            .await?;
-            if !offset_indexes.is_empty() {
-                decoder = decoder.with_offset_indexes(offset_indexes);
-            }
-        }
-
-        let ranges = decoder.required_byte_ranges()?;
-        let chunk_data = fetch_ranges_async(&mut fetcher, ranges, &prefetched_chunks).await?;
-        return Ok((
-            fetcher,
-            Some(Box::new(ActiveRowGroup::Direct {
-                decoder,
-                fetched: chunk_data,
-            })),
-        ));
-    }
-}
-
-async fn fetch_two_phase_deferred_row_group<R: AsyncFileReader>(
-    fetcher: &mut RgFetcher<R>,
-    rg_idx: u32,
-    mut decoder: RowGroupDecoder,
-    mut offset_indexes: HashMap<u32, OffsetIndex>,
-    prefetched_chunks: HashMap<u32, Vec<(u64, Bytes)>>,
-    row_budget: Option<usize>,
-) -> Result<Option<Box<ActiveRowGroup>>, ArrowError> {
-    // Phase 1: fetch Stage 4b filter columns only (and their OffsetIndexes if Stage 4a
-    // produced a selection bitmask), then evaluate the first bounded chunk of deferred
-    // windows so large row groups start yielding batches without buffering the full RG.
-    let filter_cols = decoder.filter_columns();
-    if decoder.has_selection() {
-        load_offset_indexes_async(
-            fetcher,
-            &filter_cols,
-            rg_idx,
-            decoder.row_group_rows(),
-            &mut offset_indexes,
-        )
-        .await?;
-    }
-    let mut filter_ois = HashMap::new();
-    for &col in &filter_cols {
-        if let Some(oi) = offset_indexes.remove(&col) {
-            filter_ois.insert(col, oi);
-        }
-    }
-    if !filter_ois.is_empty() {
-        decoder.extend_offset_indexes(filter_ois);
-    }
-
-    let filter_ranges = decoder.required_byte_ranges_for_columns(&filter_cols)?;
-    let filter_fetched = fetch_ranges_async(fetcher, filter_ranges, &prefetched_chunks).await?;
-
-    let chunk = common::collect_deferred_chunk(
-        &mut decoder,
-        &filter_fetched,
-        fetcher.scan.batch_size,
-        row_budget,
-    )?;
-
-    if chunk.spans.is_empty() {
-        fetcher.scan.recycle_decoder(decoder);
-        return Ok(None);
-    }
-
-    // Phase 2: fetch payload OffsetIndexes once per row group and only the payload pages
-    // needed by this chunk in one coalesced `get_byte_ranges` call.
-    let payload_cols = decoder.payload_columns();
-    load_offset_indexes_async(
-        fetcher,
-        &payload_cols,
-        rg_idx,
-        decoder.row_group_rows(),
-        &mut offset_indexes,
-    )
-    .await?;
-    if !offset_indexes.is_empty() {
-        decoder.extend_offset_indexes(offset_indexes);
-    }
-
-    let payload_ranges = decoder.required_payload_byte_ranges(&chunk.spans)?;
-    let payload_fetched = fetch_ranges_async(fetcher, payload_ranges, &prefetched_chunks).await?;
-    let continuation = (!chunk.exhausted).then_some(DeferredContinuation {
-        filter_fetched,
-        prefetched_chunks,
-    });
-    Ok(Some(Box::new(ActiveRowGroup::Deferred {
-        decoder,
-        fetched: payload_fetched,
-        spans: VecDeque::from(chunk.spans),
-        continuation,
-    })))
-}
-
-async fn continue_deferred_row_group<R: AsyncFileReader>(
-    mut fetcher: Box<RgFetcher<R>>,
-    mut decoder: RowGroupDecoder,
-    prev_payload: common::FetchedChunks,
-    cont: DeferredContinuation,
-    row_budget: Option<usize>,
-) -> FetchOutput<R> {
-    let chunk = common::collect_deferred_chunk(
-        &mut decoder,
-        &cont.filter_fetched,
-        fetcher.scan.batch_size,
-        row_budget,
-    )?;
-    if chunk.spans.is_empty() {
-        drop(prev_payload);
-        drop(cont);
-        fetcher.scan.recycle_decoder(decoder);
-        return fetch_next_row_group(fetcher, row_budget).await;
-    }
-
-    let payload_ranges = decoder.required_payload_byte_ranges(&chunk.spans)?;
-    let payload_fetched = fetch_ranges_with_cache_async(
-        &mut fetcher,
-        payload_ranges,
-        &cont.prefetched_chunks,
-        Some(&prev_payload),
-    )
-    .await?;
-    drop(prev_payload);
-    let continuation = (!chunk.exhausted).then_some(cont);
-    Ok((
-        fetcher,
-        Some(Box::new(ActiveRowGroup::Deferred {
-            decoder,
-            fetched: payload_fetched,
-            spans: VecDeque::from(chunk.spans),
-            continuation,
-        })),
-    ))
-}
-
-async fn run_filter_machine<R: AsyncFileReader>(
-    fetcher: &mut RgFetcher<R>,
-    rg_idx: u32,
-    sub_selection: &common::MorselSelection,
-) -> Result<Option<RowGroupFilterPlan>, ArrowError> {
-    let file_len = fetcher.reader.len();
-    let metrics = fetcher.scan.metrics.clone();
-    let mut step = fetcher.scan.start_filter(rg_idx, sub_selection, file_len)?;
     loop {
-        match step {
-            FilterStep::NeedBytes(pending) => {
+        match fetcher.machine.step(row_budget)? {
+            FetchStep::NeedBytes(ranges) => {
                 let buffers = fetch_coalesced_metered(
                     &mut fetcher.reader,
-                    pending.ranges(),
+                    &ranges,
                     fetcher.coalesce,
-                    metrics.as_deref(),
+                    fetcher.machine.metrics(),
                 )
                 .await?;
-                step = fetcher.scan.feed_filter(pending, buffers)?;
+                fetcher.machine.feed(buffers, false)?;
             }
-            FilterStep::Skip => return Ok(None),
-            FilterStep::Done(plan) => return Ok(Some(plan)),
+            FetchStep::Ready(active) => return Ok((fetcher, Some(active))),
+            FetchStep::Finished => return Ok((fetcher, None)),
         }
     }
-}
-
-async fn load_offset_indexes_async<R: AsyncFileReader>(
-    fetcher: &mut RgFetcher<R>,
-    cols: &[u32],
-    row_group_index: u32,
-    row_group_rows: u64,
-    offset_indexes: &mut HashMap<u32, OffsetIndex>,
-) -> Result<(), ArrowError> {
-    let to_fetch = common::plan_offset_index_fetches(
-        &fetcher.scan.metadata,
-        cols,
-        row_group_index,
-        &fetcher.scan.limits,
-        offset_indexes,
-    )?;
-    if to_fetch.is_empty() {
-        return Ok(());
-    }
-    let (fetch_cols, fetch_ranges): (Vec<u32>, Vec<Range<u64>>) = to_fetch.into_iter().unzip();
-    let buffers = fetch_coalesced_metered(
-        &mut fetcher.reader,
-        &fetch_ranges,
-        fetcher.coalesce,
-        fetcher.scan.metrics.as_deref(),
-    )
-    .await?;
-    common::decode_projected_offset_indexes(
-        &fetch_cols,
-        buffers,
-        row_group_index,
-        row_group_rows,
-        &fetcher.scan.limits,
-        &fetcher.scan.metadata,
-        offset_indexes,
-    )
-}
-
-async fn fetch_ranges_async<R: AsyncFileReader>(
-    fetcher: &mut RgFetcher<R>,
-    ranges: Vec<(u32, Range<u64>)>,
-    prefetched_chunks: &HashMap<u32, Vec<(u64, Bytes)>>,
-) -> Result<common::FetchedChunks, ArrowError> {
-    fetch_ranges_with_cache_async(fetcher, ranges, prefetched_chunks, None).await
-}
-
-async fn fetch_ranges_with_cache_async<R: AsyncFileReader>(
-    fetcher: &mut RgFetcher<R>,
-    ranges: Vec<(u32, Range<u64>)>,
-    prefetched_chunks: &HashMap<u32, Vec<(u64, Bytes)>>,
-    prev_payload: Option<&common::FetchedChunks>,
-) -> Result<common::FetchedChunks, ArrowError> {
-    let (mut chunks, to_fetch) = common::partition_required_ranges_with_cache(
-        ranges,
-        prefetched_chunks,
-        prev_payload.map(|prev| &prev.chunks),
-    );
-
-    if !to_fetch.is_empty() {
-        let fetch_ranges: Vec<Range<u64>> =
-            to_fetch.iter().map(|(_, range)| range.clone()).collect();
-        let buffers = fetch_coalesced_metered(
-            &mut fetcher.reader,
-            &fetch_ranges,
-            fetcher.coalesce,
-            fetcher.scan.metrics.as_deref(),
-        )
-        .await?;
-        for ((col, range), bytes) in to_fetch.into_iter().zip(buffers) {
-            chunks.entry(col).or_default().push((range.start, bytes));
-        }
-        for slices in chunks.values_mut() {
-            common::compact_sorted_slices(slices);
-        }
-    }
-
-    Ok(common::FetchedChunks::new(chunks))
 }
 
 #[cfg(test)]
