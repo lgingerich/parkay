@@ -13,6 +13,7 @@ mod column;
 mod dictionary;
 mod file;
 mod input;
+mod levels;
 mod options;
 mod selector;
 mod stats;

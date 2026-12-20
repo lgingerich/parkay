@@ -59,6 +59,8 @@ pub(crate) struct ColumnIndexData {
     pub(crate) max_values: Vec<Vec<u8>>,
     pub(crate) boundary_order: BoundaryOrder,
     pub(crate) null_counts: Vec<u64>,
+    pub(crate) repetition_level_histograms: Option<Vec<u64>>,
+    pub(crate) definition_level_histograms: Option<Vec<u64>>,
     pub(crate) nan_counts: Option<Vec<u64>>,
 }
 
@@ -865,6 +867,8 @@ impl StatsAccumulator {
             max_values,
             boundary_order,
             null_counts,
+            repetition_level_histograms: None,
+            definition_level_histograms: None,
             nan_counts,
         })
     }

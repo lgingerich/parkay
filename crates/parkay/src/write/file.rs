@@ -6,6 +6,7 @@ use crate::schema::{Schema, schema_encode_elements};
 use crate::thrift::{CompactWriter, ElementType};
 
 use super::column::FinishedChunkMeta;
+use super::levels::ChunkSizeStatistics;
 use super::options::{SortingColumn, WriterOptions};
 use super::stats::{ChunkStatistics, GeospatialStatsData};
 
@@ -225,8 +226,8 @@ impl FileWriter {
                         max_values: &max_views,
                         boundary_order: ci.boundary_order,
                         null_counts: Some(&ci.null_counts),
-                        repetition_level_histograms: None,
-                        definition_level_histograms: None,
+                        repetition_level_histograms: ci.repetition_level_histograms.as_deref(),
+                        definition_level_histograms: ci.definition_level_histograms.as_deref(),
                         nan_counts: ci.nan_counts.as_deref(),
                     },
                     tail,
@@ -439,6 +440,10 @@ fn encode_column_chunk(col: &RecordedColumnChunk, path: &[String], w: &mut Compa
             if let Some(bloom_len) = col.bloom_filter_length {
                 m.field_i32(15, bloom_len);
             }
+            // Field 16: size_statistics (optional).
+            if let Some(size_stats) = &meta.size_statistics {
+                encode_size_statistics(size_stats, m);
+            }
             // Field 17: geospatial_statistics (optional).
             if let Some(geo) = &meta.geospatial_statistics {
                 encode_geospatial_statistics(geo, m);
@@ -485,6 +490,31 @@ fn encode_statistics(stats: &ChunkStatistics, m: &mut crate::thrift::StructWrite
         }
         if let Some(nan_count) = stats.nan_count {
             st.field_i64(9, nan_count.cast_signed());
+        }
+    });
+}
+
+fn encode_size_statistics(
+    size_stats: &ChunkSizeStatistics,
+    m: &mut crate::thrift::StructWriter<'_, '_>,
+) {
+    m.field_struct(16, |ss| {
+        if let Some(bytes) = size_stats.unencoded_byte_array_data_bytes {
+            ss.field_i64(1, bytes.cast_signed());
+        }
+        if let Some(rep_hist) = &size_stats.repetition_level_histogram {
+            ss.field_list(2, ElementType::I64, rep_hist.len(), |w| {
+                for &count in rep_hist {
+                    w.write_i64(count.cast_signed());
+                }
+            });
+        }
+        if let Some(def_hist) = &size_stats.definition_level_histogram {
+            ss.field_list(3, ElementType::I64, def_hist.len(), |w| {
+                for &count in def_hist {
+                    w.write_i64(count.cast_signed());
+                }
+            });
         }
     });
 }

@@ -356,8 +356,16 @@ impl DictionaryTable {
     }
 
     /// Inserts a 4-byte physical value (little-endian `u32` bits).
+    ///
+    /// When `allow_soft_overflow` is `true` (mid-record on a repeated column), bypasses the
+    /// soft byte/entry caps so the current record can finish before switching off dictionary
+    /// encoding at the next `rep == 0` boundary.
     #[inline]
-    pub(crate) fn insert_u32(&mut self, value: u32) -> DictInsertOutcome {
+    pub(crate) fn insert_u32_with_overflow(
+        &mut self,
+        value: u32,
+        allow_soft_overflow: bool,
+    ) -> DictInsertOutcome {
         let DictStorage::Fixed4 {
             table,
             values,
@@ -380,7 +388,12 @@ impl DictionaryTable {
         }
         let next_id = values.len() as u32;
         let next_bytes = self.plain_bytes + 4;
-        if next_id >= self.entry_limit || next_bytes > u64::from(self.size_limit) {
+        if !allow_soft_overflow
+            && (next_id >= self.entry_limit || next_bytes > u64::from(self.size_limit))
+        {
+            return DictInsertOutcome::LimitReached;
+        }
+        if next_bytes > i32::MAX as u64 || next_id == u32::MAX {
             return DictInsertOutcome::LimitReached;
         }
         let hasher = &self.hasher;
@@ -392,9 +405,20 @@ impl DictionaryTable {
         DictInsertOutcome::Id(next_id)
     }
 
-    /// Inserts an 8-byte physical value (little-endian `u64` bits).
+    /// Inserts a 4-byte physical value (little-endian `u32` bits).
     #[inline]
-    pub(crate) fn insert_u64(&mut self, value: u64) -> DictInsertOutcome {
+    pub(crate) fn insert_u32(&mut self, value: u32) -> DictInsertOutcome {
+        self.insert_u32_with_overflow(value, false)
+    }
+
+    /// Inserts an 8-byte physical value (little-endian `u64` bits) with optional mid-record
+    /// soft cap bypass.
+    #[inline]
+    pub(crate) fn insert_u64_with_overflow(
+        &mut self,
+        value: u64,
+        allow_soft_overflow: bool,
+    ) -> DictInsertOutcome {
         let DictStorage::Fixed8 {
             table,
             values,
@@ -417,7 +441,12 @@ impl DictionaryTable {
         }
         let next_id = values.len() as u32;
         let next_bytes = self.plain_bytes + 8;
-        if next_id >= self.entry_limit || next_bytes > u64::from(self.size_limit) {
+        if !allow_soft_overflow
+            && (next_id >= self.entry_limit || next_bytes > u64::from(self.size_limit))
+        {
+            return DictInsertOutcome::LimitReached;
+        }
+        if next_bytes > i32::MAX as u64 || next_id == u32::MAX {
             return DictInsertOutcome::LimitReached;
         }
         let hasher = &self.hasher;
@@ -429,9 +458,20 @@ impl DictionaryTable {
         DictInsertOutcome::Id(next_id)
     }
 
-    /// Inserts a variable-length `BYTE_ARRAY` or arbitrary-width `FLBA`/`INT96` slice.
+    /// Inserts an 8-byte physical value (little-endian `u64` bits).
     #[inline]
-    pub(crate) fn insert_bytes(&mut self, bytes: &[u8]) -> DictInsertOutcome {
+    pub(crate) fn insert_u64(&mut self, value: u64) -> DictInsertOutcome {
+        self.insert_u64_with_overflow(value, false)
+    }
+
+    /// Inserts a variable-length `BYTE_ARRAY` or arbitrary-width `FLBA`/`INT96` slice with
+    /// optional mid-record soft cap bypass.
+    #[inline]
+    pub(crate) fn insert_bytes_with_overflow(
+        &mut self,
+        bytes: &[u8],
+        allow_soft_overflow: bool,
+    ) -> DictInsertOutcome {
         let DictStorage::Bytes {
             table,
             refs,
@@ -465,7 +505,12 @@ impl DictionaryTable {
             bytes.len() as u64
         };
         let next_bytes = self.plain_bytes.saturating_add(entry_wire_len);
-        if next_id >= self.entry_limit || next_bytes > u64::from(self.size_limit) {
+        if !allow_soft_overflow
+            && (next_id >= self.entry_limit || next_bytes > u64::from(self.size_limit))
+        {
+            return DictInsertOutcome::LimitReached;
+        }
+        if next_bytes > i32::MAX as u64 || next_id == u32::MAX {
             return DictInsertOutcome::LimitReached;
         }
         let slab_ref = slabs.alloc(bytes);
@@ -477,6 +522,19 @@ impl DictionaryTable {
         *last_id = next_id;
         *has_last = true;
         DictInsertOutcome::Id(next_id)
+    }
+
+    /// Inserts a variable-length `BYTE_ARRAY` or arbitrary-width `FLBA`/`INT96` slice.
+    #[inline]
+    pub(crate) fn insert_bytes(&mut self, bytes: &[u8]) -> DictInsertOutcome {
+        self.insert_bytes_with_overflow(bytes, false)
+    }
+
+    /// Returns `true` if this dictionary has reached or exceeded its configured soft caps.
+    #[must_use]
+    #[inline]
+    pub(crate) fn is_at_or_above_soft_cap(&self) -> bool {
+        self.len() >= self.entry_limit || self.plain_bytes >= u64::from(self.size_limit)
     }
 
     /// Serializes all dictionary entries in `PLAIN` encoding into `out`.
