@@ -1,5 +1,5 @@
 //! Shared atomic reader metrics ([`ArrowReaderMetrics`]) for observing pruning, pushdown,
-//! and I/O behavior across synchronous and asynchronous `parkay-arrow` scans.
+//! and I/O behavior across synchronous, asynchronous, and sans-I/O push `parkay-arrow` scans.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// filtering, and byte I/O across a Parquet scan.
 ///
 /// Pass an `Arc<ArrowReaderMetrics>` to
-/// [`ParquetRecordBatchReaderBuilder::with_metrics`](super::ParquetRecordBatchReaderBuilder::with_metrics)
+/// [`ParquetRecordBatchReaderBuilder::with_metrics`](crate::ParquetRecordBatchReaderBuilder::with_metrics),
+/// [`ParquetPushDecoderBuilder::with_metrics`](crate::ParquetPushDecoderBuilder::with_metrics),
 /// or `ParquetRecordBatchStreamBuilder::with_metrics`. All updates use `Ordering::Relaxed`
 /// at row-group, page-index, batch, or I/O-call granularity (never inside inner value loops).
 #[derive(Debug, Default)]

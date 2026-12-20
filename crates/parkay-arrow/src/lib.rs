@@ -47,8 +47,10 @@ mod async_reader;
 mod decoder;
 mod error;
 mod filter;
+mod metrics;
 mod reader;
 mod schema;
+mod selection;
 pub(crate) mod unchecked;
 mod variant;
 
@@ -63,14 +65,16 @@ pub use filter::{
     BatchPredicate, ColumnFilter, DynamicRowFilter, FilterPredicate, FilterValue, FloatOrder,
     RowFilter,
 };
+pub use metrics::ArrowReaderMetrics;
 #[cfg(feature = "encryption")]
 pub use parkay::crypto::{AesKey, CryptoError, FileDecryptionProperties, KeyRetriever};
 pub use reader::{
-    ArrowReaderMetrics, ArrowReaderOptions, ChunkReader, FileChunkReader, ParquetFile,
-    ParquetPushDecoder, ParquetPushDecoderBuilder, ParquetRecordBatchReader,
-    ParquetRecordBatchReaderBuilder, ReadStep, RowGroupMorsel, plan_row_group_morsels,
+    ArrowReaderOptions, ChunkReader, FileChunkReader, ParquetFile, ParquetPushDecoder,
+    ParquetPushDecoderBuilder, ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder, ReadStep,
+    plan_row_group_morsels,
 };
 pub use schema::{ArrowSchemaOptions, ArrowSchemaPlan, DictionaryPolicy, Projection};
+pub use selection::RowGroupMorsel;
 pub use variant::unshred_variant_array;
 
 // Keep public types Send + Sync so callers can move readers/errors freely across threads.

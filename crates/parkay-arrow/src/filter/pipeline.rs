@@ -33,12 +33,12 @@ use super::{CompiledFilter, DeferredPredicate, DynamicRowFilter, FilterPredicate
 use crate::ArrowError;
 use crate::array::eval::supports_arrow_eval;
 use crate::decoder::collect_chunk_page_ranges;
-use crate::reader::ArrowReaderMetrics;
-use crate::reader::common::{
+use crate::metrics::ArrowReaderMetrics;
+use crate::schema::ArrowSchemaPlan;
+use crate::selection::{
     MorselSelection, find_covering_slice, insert_sorted_slices, row_selection_bitmask_limit,
     slice_at, slice_first,
 };
-use crate::schema::ArrowSchemaPlan;
 
 /// Initial prefix bytes fetched when probing a pre-Parquet-2.10 Bloom filter that omits
 /// `bloom_filter_length` in column metadata.

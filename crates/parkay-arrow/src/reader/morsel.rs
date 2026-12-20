@@ -18,6 +18,7 @@ use super::common::RowGroupSelection;
 use crate::ArrowError;
 use crate::filter::CompiledFilter;
 use crate::filter::pipeline::row_group_pruned_by_stats;
+use crate::selection::RowGroupMorsel;
 
 /// Maximum uniform morsels emitted for a single row group (~1.5 MiB ceiling).
 ///
@@ -28,103 +29,6 @@ const MAX_UNIFORM_MORSELS_PER_ROW_GROUP: u64 = 65_536;
 /// Maximum cumulative uniform morsels planned across all row groups in a single
 /// `plan_morsels` call (~24 MiB ceiling).
 const MAX_UNIFORM_MORSELS_TOTAL: u64 = 1_048_576;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum MorselRows {
-    Range(Range<u64>),
-    Ranges(Vec<Range<u64>>),
-}
-
-/// Row selection within a single Parquet row group: either a single contiguous half-open
-/// range (`start..end`) or an arbitrary sorted, non-overlapping list of ranges.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RowGroupMorsel {
-    row_group: u32,
-    rows: MorselRows,
-}
-
-impl RowGroupMorsel {
-    /// Creates a morsel targeting `rows` (`start..end`) within `row_group`.
-    #[must_use]
-    pub const fn new(row_group: u32, rows: Range<u64>) -> Self {
-        Self {
-            row_group,
-            rows: MorselRows::Range(rows),
-        }
-    }
-
-    /// Creates a morsel covering the entire `row_group` (`0..row_group_rows`).
-    #[must_use]
-    pub const fn whole(row_group: u32, row_group_rows: u64) -> Self {
-        Self {
-            row_group,
-            rows: MorselRows::Range(0..row_group_rows),
-        }
-    }
-
-    /// Creates a morsel targeting an arbitrary sorted, non-overlapping sequence of half-open
-    /// row ranges within `row_group` (e.g. from a `ParquetAccessPlan` or deletion vector).
-    #[must_use]
-    pub fn from_ranges(row_group: u32, ranges: impl IntoIterator<Item = Range<u64>>) -> Self {
-        let mut collected: Vec<Range<u64>> = ranges.into_iter().collect();
-        if collected.len() == 1 {
-            Self {
-                row_group,
-                rows: MorselRows::Range(collected.remove(0)),
-            }
-        } else {
-            Self {
-                row_group,
-                rows: MorselRows::Ranges(collected),
-            }
-        }
-    }
-
-    /// Zero-based index of the target row group.
-    #[must_use]
-    pub const fn row_group(&self) -> u32 {
-        self.row_group
-    }
-
-    /// Bounding half-open row range (`start..end`) within [`Self::row_group`].
-    ///
-    /// For multi-range morsels constructed via [`Self::from_ranges`], returns the span from
-    /// the first range's start to the last range's end (or `0..0` when empty). Use
-    /// [`Self::row_ranges`] to inspect individual disjoint ranges.
-    #[must_use]
-    pub fn rows(&self) -> Range<u64> {
-        match &self.rows {
-            MorselRows::Range(range) => range.clone(),
-            MorselRows::Ranges(ranges) => match (ranges.first(), ranges.last()) {
-                (Some(first), Some(last)) => first.start..last.end,
-                _ => 0..0,
-            },
-        }
-    }
-
-    /// Individual half-open row ranges targeted within [`Self::row_group`].
-    #[must_use]
-    pub fn row_ranges(&self) -> &[Range<u64>] {
-        match &self.rows {
-            MorselRows::Range(range) => std::slice::from_ref(range),
-            MorselRows::Ranges(ranges) => ranges.as_slice(),
-        }
-    }
-
-    /// Total number of rows covered by this morsel (`0` if empty or inverted).
-    #[must_use]
-    pub fn row_count(&self) -> u64 {
-        self.row_ranges().iter().fold(0_u64, |acc, r| {
-            acc.saturating_add(r.end.saturating_sub(r.start))
-        })
-    }
-
-    /// Returns `true` if this morsel covers zero rows.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.row_ranges().iter().all(|r| r.start >= r.end)
-    }
-}
 
 /// Splits a row group of `row_group_rows` rows into contiguous [`RowGroupMorsel`]s targeting
 /// approximately `target_rows` rows each.

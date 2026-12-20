@@ -1,6 +1,6 @@
-//! Shared sans-I/O row-group preparation helpers used by both synchronous
-//! [`ParquetRecordBatchReader`](super::ParquetRecordBatchReader) and asynchronous
-//! `ParquetRecordBatchStream`.
+//! Shared sans-I/O row-group preparation helpers used across synchronous
+//! [`ParquetRecordBatchReader`](super::ParquetRecordBatchReader), asynchronous
+//! `ParquetRecordBatchStream`, and sans-I/O [`ParquetPushDecoder`](super::ParquetPushDecoder).
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -10,28 +10,30 @@ use arrow_array::RecordBatch;
 use arrow_schema::{DataType, SchemaRef};
 use bytes::Bytes;
 use parkay::Limits;
-use parkay::column::{ChunkBytes, ReadOptions, RowSelectionMut};
+use parkay::column::{ChunkBytes, ReadOptions};
 use parkay::metadata::{
     ChunkFacts, ChunkSlot, Columns, Metadata, PageIndexLocations, Request, Schema as ParquetSchema,
 };
 use parkay::pruning::OffsetIndex;
 
-use super::metrics::ArrowReaderMetrics;
-use super::morsel::RowGroupMorsel;
 use super::{DEFAULT_BATCH_SIZE, ParquetFile};
 use crate::ArrowError;
 use crate::decoder::{
     ChunkDataSource, CompiledBatchPredicate, DecoderReuse, DeferredSpan, RowGroupDecoder,
 };
 use crate::filter::pipeline::{
-    FilterStep, PendingFilter, RowGroupFilterController, RowGroupFilterPlan,
+    FilterStep, PendingFilter, RowGroupFilterController, RowGroupFilterPlan, check_page_index_limit,
 };
 use crate::filter::{
     BatchPredicate, CompiledFilter, DeferredPredicate, DynamicRowFilter, RowFilter,
 };
+use crate::metrics::ArrowReaderMetrics;
 use crate::schema::{ArrowSchemaPlan, LazySchemaPlan, Projection};
-
-use crate::filter::pipeline::check_page_index_limit;
+pub(crate) use crate::selection::{
+    MorselSelection, RowGroupMorsel, compact_sorted_slices, partition_required_ranges,
+    partition_required_ranges_with_cache, selection_for_morsel, slice_at, slice_first,
+    slice_owned_at, validate_row_ranges_u32,
+};
 
 /// Runtime row-offset and row-limit state applied to emitted [`RecordBatch`]es.
 #[derive(Debug, Clone, Copy, Default)]
@@ -199,7 +201,6 @@ impl ReaderBuilderState {
         };
     }
 
-    #[cfg(feature = "async")]
     pub(crate) fn reorder_row_groups_by(
         &mut self,
         mut cmp: impl FnMut(u32, u32) -> std::cmp::Ordering,
@@ -322,6 +323,249 @@ impl ReaderBuilderState {
         })
     }
 }
+
+/// Emits the shared builder configuration setters and metadata/schema accessors for
+/// builders wrapping `state: common::ReaderBuilderState`.
+macro_rules! impl_reader_builder_common {
+    () => {
+        /// Sets the maximum number of rows per emitted [`arrow_array::RecordBatch`]
+        /// (default: `8192`).
+        ///
+        /// Must be at least `1`; [`Self::build`] returns [`crate::ArrowError::InvalidBatchSize`]
+        /// if set to `0`.
+        #[must_use]
+        pub const fn with_batch_size(mut self, batch_size: usize) -> Self {
+            self.state.batch_size = batch_size;
+            self
+        }
+
+        /// Overrides whether Parquet page CRC-32 checksums are verified when present.
+        #[must_use]
+        pub const fn with_verify_checksums(mut self, verify: bool) -> Self {
+            self.state.read_options = self.state.read_options.with_verify_checksums(verify);
+            self
+        }
+
+        /// Overrides whether encoded pushdown is enabled during filtering and selective reads.
+        #[must_use]
+        pub const fn with_encoded_pushdown(mut self, encoded_pushdown: bool) -> Self {
+            self.state.read_options = self
+                .state
+                .read_options
+                .with_encoded_pushdown(encoded_pushdown);
+            self
+        }
+
+        /// Skips the first `offset` output rows (after any attached filters).
+        ///
+        /// For unfiltered scans, leading row groups and pages before `offset` are skipped
+        /// without reading or decoding their column chunks.
+        #[must_use]
+        pub const fn with_offset(mut self, offset: usize) -> Self {
+            self.state.offset = offset;
+            self
+        }
+
+        /// Stops after emitting at most `limit` output rows (after any [`Self::with_offset`]
+        /// and attached filters).
+        ///
+        /// Trailing row groups past `limit` are never fetched or decoded. Passing `0` yields
+        /// zero rows without performing any row-group I/O.
+        #[must_use]
+        pub const fn with_limit(mut self, limit: usize) -> Self {
+            self.state.limit = Some(limit);
+            self
+        }
+
+        /// Applies a column [`crate::Projection`], updating [`Self::arrow_schema`] immediately.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`crate::ArrowError::InvalidProjection`] if the projection is invalid.
+        pub fn with_projection(
+            mut self,
+            projection: &crate::Projection,
+        ) -> Result<Self, crate::ArrowError> {
+            self.state.apply_projection(projection)?;
+            Ok(self)
+        }
+
+        /// Restricts reading to the specified row group indices (in the given order).
+        ///
+        /// Supersedes any previous row-group, morsel, or byte-range selection.
+        #[must_use]
+        pub fn with_row_groups(mut self, row_groups: impl IntoIterator<Item = u32>) -> Self {
+            self.state.set_row_groups(row_groups);
+            self
+        }
+
+        /// Restricts reading to the specified sub-row-group [`crate::RowGroupMorsel`]s (in
+        /// the given order).
+        ///
+        /// Supersedes any previous row-group, morsel, or byte-range selection.
+        #[must_use]
+        pub fn with_morsels(
+            mut self,
+            morsels: impl IntoIterator<Item = crate::RowGroupMorsel>,
+        ) -> Self {
+            self.state.set_morsels(morsels);
+            self
+        }
+
+        /// Reorders the currently selected row groups (or sub-row-group morsels) according to
+        /// `cmp` (for example, ordering row groups by a sort column's min/max statistics to
+        /// accelerate `TopK` dynamic filter convergence).
+        #[must_use]
+        pub fn reorder_row_groups_by(
+            mut self,
+            cmp: impl FnMut(u32, u32) -> std::cmp::Ordering,
+        ) -> Self {
+            self.state.reorder_row_groups_by(cmp);
+            self
+        }
+
+        /// Attaches a [`crate::RowFilter`] enabling row-group statistics pruning,
+        /// Bloom-filter pruning, page-index pruning, and late-materialization row-level
+        /// filtering.
+        ///
+        /// Filter columns do not need to be included in the active [`crate::Projection`].
+        ///
+        /// # Errors
+        ///
+        /// Returns [`crate::ArrowError::InvalidFilter`] if any filter references an unknown
+        /// or repeated column.
+        pub fn with_filter(mut self, filter: &crate::RowFilter) -> Result<Self, crate::ArrowError> {
+            self.state.set_filter(filter)?;
+            Ok(self)
+        }
+
+        /// Attaches a [`crate::DynamicRowFilter`] queried before each row group to tighten
+        /// pruning and late-materialization predicates as execution progresses (for example,
+        /// `DataFusion` `TopK` or hash-join dynamic filter pushdown).
+        ///
+        /// Combined conjunctively (`AND`) with any static [`crate::RowFilter`] attached via
+        /// [`Self::with_filter`].
+        #[must_use]
+        pub fn with_dynamic_filter(
+            mut self,
+            filter: std::sync::Arc<dyn crate::DynamicRowFilter>,
+        ) -> Self {
+            self.state.dynamic_filter = Some(filter);
+            self
+        }
+
+        /// Appends an arbitrary [`crate::BatchPredicate`] evaluated during
+        /// late-materialization filtering on the active projected [`Self::arrow_schema`].
+        ///
+        /// Multiple calls accumulate conjunctive (`AND`) predicates in registration order.
+        /// Predicates are validated against the final projection when [`Self::build`] is
+        /// called, so [`Self::add_batch_predicate`] and [`Self::with_projection`] may be
+        /// called in any order.
+        #[must_use]
+        pub fn add_batch_predicate(
+            mut self,
+            predicate: std::sync::Arc<dyn crate::BatchPredicate>,
+        ) -> Self {
+            self.state.batch_predicates.push(predicate);
+            self
+        }
+
+        /// Attaches a shared [`crate::ArrowReaderMetrics`] collector to record
+        /// row-group/page pruning, pushdown row counts, and bytes scanned.
+        #[must_use]
+        pub fn with_metrics(mut self, metrics: std::sync::Arc<crate::ArrowReaderMetrics>) -> Self {
+            self.state.set_metrics(metrics);
+            self
+        }
+
+        /// Appends a virtual non-null `Int64` column reporting each surviving row's 0-based
+        /// file-wide row index (`0..file_rows`).
+        ///
+        /// # Errors
+        ///
+        /// Returns [`crate::ArrowError::InvalidProjection`] if `name` collides with an
+        /// existing field.
+        pub fn with_row_index_column(
+            mut self,
+            name: impl Into<String>,
+        ) -> Result<Self, crate::ArrowError> {
+            self.state.apply_row_index_column(name)?;
+            Ok(self)
+        }
+
+        /// Appends a virtual non-null `Int32` column reporting each surviving row's 0-based
+        /// Parquet row group index (`0..row_group_count`).
+        ///
+        /// # Errors
+        ///
+        /// Returns [`crate::ArrowError::InvalidProjection`] if `name` collides with an
+        /// existing field.
+        pub fn with_row_group_index_column(
+            mut self,
+            name: impl Into<String>,
+        ) -> Result<Self, crate::ArrowError> {
+            self.state.apply_row_group_index_column(name)?;
+            Ok(self)
+        }
+
+        /// The resolved Arrow [`arrow_schema::SchemaRef`] (reflecting any projection already
+        /// applied).
+        #[must_use]
+        pub fn arrow_schema(&self) -> &arrow_schema::SchemaRef {
+            self.state.arrow_schema()
+        }
+
+        /// The opened Parquet [`parkay::metadata::Metadata`].
+        #[must_use]
+        pub fn metadata(&self) -> &parkay::metadata::Metadata {
+            &self.state.metadata
+        }
+
+        /// The opened Parquet [`parkay::metadata::Schema`].
+        #[must_use]
+        pub fn parquet_schema(&self) -> &parkay::metadata::Schema {
+            &self.state.parquet_schema
+        }
+
+        /// Shared [`std::sync::Arc`] handle to the opened Parquet [`parkay::metadata::Schema`].
+        #[must_use]
+        pub const fn parquet_schema_arc(&self) -> &std::sync::Arc<parkay::metadata::Schema> {
+            &self.state.parquet_schema
+        }
+
+        /// The compiled [`crate::ArrowSchemaPlan`].
+        #[must_use]
+        pub fn plan(&self) -> &crate::ArrowSchemaPlan {
+            self.state.resolved_plan()
+        }
+
+        /// Returns the top-level Arrow field index matching `arrow_field_name`, without
+        /// triggering full-schema dictionary inspection.
+        #[must_use]
+        pub fn field_index(&self, arrow_field_name: &str) -> Option<usize> {
+            self.state.field_index(arrow_field_name)
+        }
+
+        /// Returns the Parquet leaf column index for a top-level scalar Arrow field named
+        /// `arrow_field_name`, without triggering full-schema dictionary inspection.
+        #[must_use]
+        pub fn flat_leaf_column(&self, arrow_field_name: &str) -> Option<u32> {
+            self.state.flat_leaf_column(arrow_field_name)
+        }
+
+        /// Returns the underlying value [`arrow_schema::DataType`] (unwrapping any
+        /// `Dictionary(_, V)`) for a top-level scalar Arrow field named `arrow_field_name`,
+        /// without triggering full-schema dictionary inspection.
+        #[must_use]
+        pub fn flat_leaf_value_type(
+            &self,
+            arrow_field_name: &str,
+        ) -> Option<&arrow_schema::DataType> {
+            self.state.flat_leaf_value_type(arrow_field_name)
+        }
+    };
+}
+pub(crate) use impl_reader_builder_common;
 
 /// Shared row-group iteration and filter-planning state for synchronous
 /// [`ParquetRecordBatchReader`], asynchronous `RgFetcher`, and sans-I/O `ParquetPushDecoder`.
@@ -568,43 +812,6 @@ pub(crate) enum RowGroupSelection {
     },
 }
 
-/// Validated sub-row-group row selection for a [`ResolvedMorsel`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum MorselSelection {
-    /// Every row in the row group (`0..rg_rows`).
-    All,
-    /// Single contiguous sub-range within `0..rg_rows`.
-    Range(Range<u32>),
-    /// Arbitrary sorted, non-overlapping non-empty ranges within `0..rg_rows`.
-    Ranges(Vec<Range<u32>>),
-}
-
-impl MorselSelection {
-    pub(crate) fn is_empty(&self) -> bool {
-        match self {
-            Self::All => false,
-            Self::Range(range) => range.is_empty(),
-            Self::Ranges(ranges) => ranges.iter().all(Range::is_empty),
-        }
-    }
-
-    pub(crate) fn build_bitmask(
-        &self,
-        rg_rows_u32: u32,
-        max_bytes: usize,
-    ) -> Result<Option<Vec<u8>>, ArrowError> {
-        match self {
-            Self::All => Ok(None),
-            Self::Range(range) => {
-                build_range_bitmask_capped(rg_rows_u32, range.clone(), max_bytes).map(Some)
-            }
-            Self::Ranges(ranges) => {
-                build_ranges_bitmask_capped(rg_rows_u32, ranges, max_bytes).map(Some)
-            }
-        }
-    }
-}
-
 /// Validated row-group work unit with an optional sub-row-group row selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedMorsel {
@@ -738,55 +945,6 @@ fn trim_unfiltered_morsels(
     0
 }
 
-/// Validates a sorted, non-overlapping slice of row ranges against `rg_rows` and converts
-/// non-empty ranges to `u32`.
-pub(crate) fn validate_row_ranges_u32(
-    ranges: &[Range<u64>],
-    rg_rows: u64,
-) -> Result<Vec<Range<u32>>, ArrowError> {
-    let mut prev_end = 0_u64;
-    let mut out = Vec::with_capacity(ranges.len());
-    for range in ranges {
-        if range.start > range.end {
-            return Err(ArrowError::InvalidRowSelection {
-                reason: format!("row range {}..{} is inverted", range.start, range.end),
-            });
-        }
-        if range.end > rg_rows {
-            return Err(ArrowError::InvalidRowSelection {
-                reason: format!(
-                    "row range {}..{} exceeds row group row count {rg_rows}",
-                    range.start, range.end
-                ),
-            });
-        }
-        if range.start < prev_end {
-            return Err(ArrowError::InvalidRowSelection {
-                reason: format!(
-                    "row range {}..{} overlaps or is out of order after {prev_end}",
-                    range.start, range.end
-                ),
-            });
-        }
-        prev_end = range.end;
-        if range.start == range.end {
-            continue;
-        }
-        let Ok(start_u32) = u32::try_from(range.start) else {
-            return Err(ArrowError::InvalidRowSelection {
-                reason: format!("row group row count {rg_rows} exceeds u32::MAX"),
-            });
-        };
-        let Ok(end_u32) = u32::try_from(range.end) else {
-            return Err(ArrowError::InvalidRowSelection {
-                reason: format!("row group row count {rg_rows} exceeds u32::MAX"),
-            });
-        };
-        out.push(start_u32..end_u32);
-    }
-    Ok(out)
-}
-
 /// Validates and resolves caller-supplied row-group or morsel selection against `metadata`.
 pub(crate) fn resolve_morsels(
     selection: RowGroupSelection,
@@ -882,106 +1040,6 @@ pub(crate) fn resolve_morsels(
     }
 }
 
-/// Upper bound on a row-selection bitmask allocation (64 MiB = 536,870,912 rows/RG).
-///
-/// Prevents forged row-group row counts (for example, `num_rows = u32::MAX`) in tiny
-/// untrusted files from triggering a 512 MiB bitmask allocation.
-const MAX_RANGE_BITMASK_BYTES: usize = 64 * 1024 * 1024;
-
-/// Lower floor for the bitmask size cap when callers configure very small `page_size_max`.
-const MIN_RANGE_BITMASK_BYTES: usize = 16 * 1024;
-
-/// Maximum permitted row-selection bitmask allocation in bytes derived from `limits`.
-#[inline]
-pub(crate) fn row_selection_bitmask_limit(limits: &Limits) -> usize {
-    usize::try_from(limits.page_size_max())
-        .unwrap_or(usize::MAX)
-        .clamp(MIN_RANGE_BITMASK_BYTES, MAX_RANGE_BITMASK_BYTES)
-}
-
-fn build_ranges_bitmask_capped(
-    rg_rows_u32: u32,
-    ranges: &[Range<u32>],
-    max_bytes: usize,
-) -> Result<Vec<u8>, ArrowError> {
-    for range in ranges {
-        if range.start > range.end || range.end > rg_rows_u32 {
-            return Err(ArrowError::InvalidRowSelection {
-                reason: format!(
-                    "morsel row range {}..{} out of bounds for row group with {rg_rows_u32} rows",
-                    range.start, range.end
-                ),
-            });
-        }
-    }
-    let byte_len = (rg_rows_u32 as usize).div_ceil(8);
-    if byte_len > max_bytes {
-        return Err(ArrowError::InvalidRowSelection {
-            reason: format!(
-                "row selection bitmask of {byte_len} bytes for {rg_rows_u32} rows exceeds \
-                 limit of {max_bytes} bytes"
-            ),
-        });
-    }
-    let mut bitmask = vec![0_u8; byte_len];
-    {
-        let mut sel = RowSelectionMut::new(&mut bitmask, rg_rows_u32)?;
-        for range in ranges {
-            if let Some(mut slice) = sel.slice_mut(range.start, range.end - range.start) {
-                slice.fill(true);
-            }
-        }
-    }
-    Ok(bitmask)
-}
-
-fn build_range_bitmask_capped(
-    rg_rows_u32: u32,
-    range: Range<u32>,
-    max_bytes: usize,
-) -> Result<Vec<u8>, ArrowError> {
-    build_ranges_bitmask_capped(rg_rows_u32, std::slice::from_ref(&range), max_bytes)
-}
-
-/// Builds an LSB-first row-selection bitmask for a row group of `rg_rows_u32` rows with
-/// only bits in `range` (`start..end`) set to `1`.
-pub(crate) fn build_range_bitmask(
-    rg_rows_u32: u32,
-    range: Range<u32>,
-) -> Result<Vec<u8>, ArrowError> {
-    build_range_bitmask_capped(rg_rows_u32, range, MAX_RANGE_BITMASK_BYTES)
-}
-
-/// Builds an LSB-first row-selection bitmask for a row group of `rg_rows_u32` rows with
-/// only bits in `ranges` set to `1`.
-pub(crate) fn build_ranges_bitmask(
-    rg_rows_u32: u32,
-    ranges: &[Range<u32>],
-) -> Result<Vec<u8>, ArrowError> {
-    build_ranges_bitmask_capped(rg_rows_u32, ranges, MAX_RANGE_BITMASK_BYTES)
-}
-
-/// Builds an optional row-selection bitmask for an unfiltered morsel `sub_selection`,
-/// enforcing both `limits.page_size_max()` and the 64 MiB hard ceiling before allocating.
-pub(crate) fn selection_for_morsel(
-    metadata: &Metadata,
-    rg_idx: u32,
-    sub_selection: &MorselSelection,
-    limits: &Limits,
-) -> Result<Option<Vec<u8>>, ArrowError> {
-    if matches!(sub_selection, MorselSelection::All) {
-        return Ok(None);
-    }
-    let rg_rows = metadata.row_group_row_count(rg_idx).unwrap_or(0);
-    let Ok(rg_rows_u32) = u32::try_from(rg_rows) else {
-        return Err(ArrowError::InvalidRowSelection {
-            reason: format!("row group {rg_idx} row count {rg_rows} exceeds u32::MAX"),
-        });
-    };
-    let max_bytes = row_selection_bitmask_limit(limits);
-    sub_selection.build_bitmask(rg_rows_u32, max_bytes)
-}
-
 /// Filter and selection configuration attached to a [`RowGroupDecoder`].
 pub(crate) struct RowGroupDecodeConfig<'a> {
     pub(crate) selection: Option<Vec<u8>>,
@@ -1026,180 +1084,6 @@ pub(crate) fn prepare_row_group_decoder(
         decoder = decoder.with_compiled_batch_predicates(config.batch_predicates);
     }
     Ok(decoder)
-}
-
-/// Returns `Some((start, bytes))` from `slices` (sorted by ascending start offset) if a
-/// single slice completely covers `range`.
-#[inline]
-pub(crate) fn find_covering_slice<'a>(
-    slices: &'a [(u64, Bytes)],
-    range: &Range<u64>,
-) -> Option<&'a (u64, Bytes)> {
-    let entry = find_prefix_slice(slices, range.start)?;
-    let end = entry.0.saturating_add(entry.1.len() as u64);
-    (range.end <= end).then_some(entry)
-}
-
-/// Returns `Some((start, bytes))` from `slices` (sorted by ascending start offset) if a
-/// slice covers `offset` (`start <= offset < start + bytes.len()`).
-#[inline]
-fn find_prefix_slice(slices: &[(u64, Bytes)], offset: u64) -> Option<&(u64, Bytes)> {
-    let idx = slices.partition_point(|(start, _)| *start <= offset);
-    let entry = slices.get(idx.checked_sub(1)?)?;
-    let end = entry.0.saturating_add(entry.1.len() as u64);
-    (offset < end).then_some(entry)
-}
-
-/// Extracts `start..end` from `entry`, detaching small slices when they would otherwise pin
-/// a much larger backing buffer in memory across streaming chunks.
-fn take_cached_slice(entry: &(u64, Bytes), start: u64, end: u64) -> Option<Bytes> {
-    const DETACH_WASTE_BYTES: usize = 64 * 1024;
-    let rel_start = usize::try_from(start.checked_sub(entry.0)?).ok()?;
-    let rel_end = usize::try_from(end.checked_sub(entry.0)?).ok()?;
-    if rel_end > entry.1.len() || rel_start >= rel_end {
-        return None;
-    }
-    let take_len = rel_end - rel_start;
-    if entry.1.len().saturating_sub(take_len) >= DETACH_WASTE_BYTES {
-        Some(Bytes::copy_from_slice(&entry.1[rel_start..rel_end]))
-    } else {
-        Some(entry.1.slice(rel_start..rel_end))
-    }
-}
-
-/// Sorts `(start, bytes)` slices by ascending `start` (longest first on ties) and drops
-/// any slice subsumed by an earlier slice's end offset.
-///
-/// Maintaining strictly increasing `end` across non-empty slices guarantees that
-/// `partition_point(|(start, _)| *start <= offset) - 1` covers any cached offset.
-pub(crate) fn compact_sorted_slices(slices: &mut Vec<(u64, Bytes)>) {
-    if slices.len() <= 1 {
-        return;
-    }
-    slices.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.len().cmp(&a.1.len())));
-    let mut write = 0_usize;
-    let mut max_end = 0_u64;
-    for read in 0..slices.len() {
-        let (start, ref bytes) = slices[read];
-        let end = start.saturating_add(bytes.len() as u64);
-        let keep = if write == 0 {
-            true
-        } else if bytes.is_empty() {
-            start > max_end
-        } else {
-            end > max_end
-        };
-        if keep {
-            if write != read {
-                slices.swap(write, read);
-            }
-            max_end = max_end.max(end);
-            write += 1;
-        }
-    }
-    slices.truncate(write);
-}
-
-/// Inserts `(start, bytes)` slices into `target` while maintaining ascending `start` and
-/// non-subsumed `end` order for binary-search lookups.
-pub(crate) fn insert_sorted_slices(
-    target: &mut Vec<(u64, Bytes)>,
-    new_slices: impl IntoIterator<Item = (u64, Bytes)>,
-) {
-    target.extend(new_slices);
-    compact_sorted_slices(target);
-}
-
-/// Partitions `ranges` into already-cached column slices (from `prefetched_chunks` and an
-/// optional `secondary_cache`) and remaining `(column_index, byte_range)` pairs to fetch.
-///
-/// Supports prefix reuse along page boundaries so streaming deferred chunks never re-fetch
-/// dictionary pages, straddling boundary pages, or full unindexed column chunks.
-pub(crate) fn partition_required_ranges_with_cache(
-    ranges: Vec<(u32, Range<u64>)>,
-    prefetched_chunks: &HashMap<u32, Vec<(u64, Bytes)>>,
-    secondary_cache: Option<&HashMap<u32, Vec<(u64, Bytes)>>>,
-) -> (HashMap<u32, Vec<(u64, Bytes)>>, Vec<(u32, Range<u64>)>) {
-    let mut chunks: HashMap<u32, Vec<(u64, Bytes)>> = HashMap::new();
-    let mut to_fetch: Vec<(u32, Range<u64>)> = Vec::new();
-
-    for (col, mut remaining) in ranges {
-        if remaining.start == remaining.end {
-            chunks
-                .entry(col)
-                .or_default()
-                .push((remaining.start, Bytes::new()));
-            continue;
-        }
-        while remaining.start < remaining.end {
-            let cached = prefetched_chunks
-                .get(&col)
-                .and_then(|slices| find_prefix_slice(slices, remaining.start))
-                .or_else(|| {
-                    secondary_cache
-                        .and_then(|cache| cache.get(&col))
-                        .and_then(|slices| find_prefix_slice(slices, remaining.start))
-                });
-            let Some(entry) = cached else {
-                break;
-            };
-            let entry_end = entry.0.saturating_add(entry.1.len() as u64);
-            let take_end = remaining.end.min(entry_end);
-            debug_assert!(take_end > remaining.start);
-            let Some(bytes) = take_cached_slice(entry, remaining.start, take_end) else {
-                break;
-            };
-            let col_slices = chunks.entry(col).or_default();
-            if !col_slices
-                .iter()
-                .any(|(s, b)| *s == remaining.start && b.len() == bytes.len())
-            {
-                col_slices.push((remaining.start, bytes));
-            }
-            remaining.start = take_end;
-        }
-        if remaining.start < remaining.end {
-            to_fetch.push((col, remaining));
-        }
-    }
-
-    for slices in chunks.values_mut() {
-        compact_sorted_slices(slices);
-    }
-
-    (chunks, to_fetch)
-}
-
-/// Partitions `ranges` into already-prefetched column slices and remaining
-/// `(column_index, byte_range)` pairs to fetch from I/O.
-pub(crate) fn partition_required_ranges(
-    ranges: Vec<(u32, Range<u64>)>,
-    prefetched_chunks: &HashMap<u32, Vec<(u64, Bytes)>>,
-) -> (HashMap<u32, Vec<(u64, Bytes)>>, Vec<(u32, Range<u64>)>) {
-    partition_required_ranges_with_cache(ranges, prefetched_chunks, None)
-}
-
-#[inline]
-pub(crate) fn slice_first(slices: &[(u64, Bytes)]) -> Option<ChunkBytes<'_>> {
-    let (offset, bytes) = slices.first()?;
-    Some(ChunkBytes::new(bytes.as_ref(), *offset))
-}
-
-#[inline]
-pub(crate) fn slice_at(slices: &[(u64, Bytes)], offset: u64) -> Option<ChunkBytes<'_>> {
-    let idx = slices.partition_point(|(start, _)| *start <= offset);
-    let (start, bytes) = slices.get(idx.checked_sub(1)?)?;
-    let end = start.saturating_add(bytes.len() as u64);
-    (offset < end).then(|| ChunkBytes::new(bytes.as_ref(), *start))
-}
-
-#[inline]
-pub(crate) fn slice_owned_at(slices: &[(u64, Bytes)], offset: u64, len: usize) -> Option<Bytes> {
-    let idx = slices.partition_point(|(start, _)| *start <= offset);
-    let (start, bytes) = slices.get(idx.checked_sub(1)?)?;
-    let rel_start = usize::try_from(offset.checked_sub(*start)?).ok()?;
-    let rel_end = rel_start.checked_add(len)?;
-    (rel_end <= bytes.len()).then(|| bytes.slice(rel_start..rel_end))
 }
 
 /// Fetched column chunks (contiguous or sparse page ranges) for a single row group,
@@ -1290,80 +1174,4 @@ pub(crate) fn collect_deferred_chunk(
         exhausted = true;
     }
     Ok(DeferredChunk { spans, exhausted })
-}
-
-#[cfg(test)]
-mod tests {
-    use parkay::Limits;
-
-    use super::{
-        MAX_RANGE_BITMASK_BYTES, MIN_RANGE_BITMASK_BYTES, build_range_bitmask,
-        build_range_bitmask_capped,
-    };
-    use crate::ArrowError;
-
-    #[test]
-    fn build_range_bitmask_rejects_forged_u32_max_without_allocating() {
-        let err = build_range_bitmask(u32::MAX, 0..1).unwrap_err();
-        assert!(
-            matches!(err, ArrowError::InvalidRowSelection { .. }),
-            "expected InvalidRowSelection, got {err:?}"
-        );
-
-        // Just above the 64 MiB cap (536,870,913 rows -> 64 MiB + 1 byte) must also fail.
-        let over_cap_rows = u32::try_from(MAX_RANGE_BITMASK_BYTES * 8).unwrap() + 1;
-        let over_cap_err = build_range_bitmask(over_cap_rows, 0..1).unwrap_err();
-        assert!(matches!(
-            over_cap_err,
-            ArrowError::InvalidRowSelection { .. }
-        ));
-    }
-
-    #[test]
-    fn build_range_bitmask_respects_tight_limit_cap() {
-        let tight = Limits::new().with_page_size_max(16 * 1024);
-        let cap = usize::try_from(tight.page_size_max())
-            .unwrap()
-            .clamp(MIN_RANGE_BITMASK_BYTES, MAX_RANGE_BITMASK_BYTES);
-        assert_eq!(cap, 16 * 1024);
-
-        // 200,000 rows requires 25,000 bytes > 16,384 bytes -> rejected.
-        let err = build_range_bitmask_capped(200_000, 0..100, cap).unwrap_err();
-        assert!(matches!(err, ArrowError::InvalidRowSelection { .. }));
-
-        // 100 rows sets only bits 10..20.
-        let mask = build_range_bitmask_capped(100, 10..20, cap).unwrap();
-        assert_eq!(mask.len(), 13);
-        for row in 0_usize..100 {
-            let bit = (mask[row / 8] >> (row % 8)) & 1;
-            let expected = u8::from((10..20).contains(&row));
-            assert_eq!(bit, expected, "mismatch at row {row}");
-        }
-    }
-
-    #[test]
-    fn compact_sorted_slices_eliminates_subsumed_intervals_for_binary_search() {
-        use bytes::Bytes;
-
-        let mut slices = vec![
-            (100, Bytes::from(vec![1_u8; 100])),
-            (200, Bytes::from(vec![2_u8; 100])),
-        ];
-        super::insert_sorted_slices(&mut slices, [(100, Bytes::from(vec![3_u8; 300]))]);
-        assert_eq!(slices.len(), 1);
-        assert_eq!(slices[0].0, 100);
-        assert_eq!(slices[0].1.len(), 300);
-        assert!(super::slice_at(&slices, 100).is_some());
-        assert!(super::slice_at(&slices, 200).is_some());
-        assert!(super::slice_at(&slices, 300).is_some());
-        assert!(super::find_prefix_slice(&slices, 300).is_some());
-        assert!(super::slice_at(&slices, 400).is_none());
-
-        // Partially overlapping non-subsumed slices keep strictly increasing ends.
-        super::insert_sorted_slices(&mut slices, [(250, Bytes::from(vec![4_u8; 250]))]);
-        assert_eq!(slices.len(), 2);
-        assert!(super::slice_at(&slices, 150).is_some());
-        assert!(super::slice_at(&slices, 350).is_some());
-        assert!(super::slice_at(&slices, 450).is_some());
-    }
 }

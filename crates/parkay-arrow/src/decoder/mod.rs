@@ -30,8 +30,11 @@ use crate::array::dict::{
 use crate::array::eval::CompiledLeafFilter;
 use crate::array::leaf::{BatchSizing, BatchWindow, DecodedLeaf, LeafInput, decode_leaf_batch};
 use crate::filter::{BatchPredicate, DeferredPredicate};
-use crate::reader::{ArrowReaderMetrics, RowGroupMorsel, common};
+use crate::metrics::ArrowReaderMetrics;
 use crate::schema::{ArrowSchemaPlan, FieldPlan, LeafPlan};
+use crate::selection::{
+    RowGroupMorsel, build_range_bitmask, build_ranges_bitmask, validate_row_ranges_u32,
+};
 use crate::unchecked;
 
 /// Supplies already-fetched Parquet column chunk bytes to a [`RowGroupDecoder`].
@@ -623,8 +626,7 @@ impl RowGroupDecoder {
                 ),
             });
         };
-        let bitmask =
-            common::build_range_bitmask(rows_u32, (rows.start as u32)..(rows.end as u32))?;
+        let bitmask = build_range_bitmask(rows_u32, (rows.start as u32)..(rows.end as u32))?;
         self.with_row_selection(bitmask)
     }
 
@@ -647,8 +649,8 @@ impl RowGroupDecoder {
                 ),
             });
         };
-        let validated = common::validate_row_ranges_u32(ranges, self.row_group_rows)?;
-        let bitmask = common::build_ranges_bitmask(rows_u32, &validated)?;
+        let validated = validate_row_ranges_u32(ranges, self.row_group_rows)?;
+        let bitmask = build_ranges_bitmask(rows_u32, &validated)?;
         self.with_row_selection(bitmask)
     }
 

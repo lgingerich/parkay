@@ -3,14 +3,12 @@
 
 pub(crate) mod common;
 mod file;
-mod metrics;
 pub(crate) mod morsel;
 mod options;
 mod push;
 
 pub use self::file::ParquetFile;
-pub use self::metrics::ArrowReaderMetrics;
-pub use self::morsel::{RowGroupMorsel, plan_row_group_morsels};
+pub use self::morsel::plan_row_group_morsels;
 pub use self::options::ArrowReaderOptions;
 pub use self::push::{ParquetPushDecoder, ParquetPushDecoderBuilder, ReadStep};
 
@@ -26,14 +24,14 @@ use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::SchemaRef;
 use bytes::Bytes;
 use parkay::column::ChunkBytes;
-use parkay::metadata::{Metadata, Schema as ParquetSchema};
 use parkay::pruning::OffsetIndex;
 
 use crate::ArrowError;
 use crate::decoder::{ChunkDataSource, RowGroupDecoder};
+use crate::filter::DeferredPredicate;
 use crate::filter::pipeline::{FilterStep, RowGroupFilterPlan};
-use crate::filter::{BatchPredicate, DeferredPredicate, DynamicRowFilter, RowFilter};
-use crate::schema::{ArrowSchemaPlan, Projection};
+use crate::metrics::ArrowReaderMetrics;
+use crate::selection::RowGroupMorsel;
 
 /// Default rows per emitted [`RecordBatch`] (matches `arrow-rs`).
 pub(crate) const DEFAULT_BATCH_SIZE: usize = 8192;
@@ -310,84 +308,7 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
         }
     }
 
-    /// Sets the maximum number of rows per emitted [`RecordBatch`] (default: `8192`).
-    ///
-    /// Must be at least `1`; [`Self::build`] returns [`ArrowError::InvalidBatchSize`] if
-    /// set to `0`.
-    #[must_use]
-    pub const fn with_batch_size(mut self, batch_size: usize) -> Self {
-        self.state.batch_size = batch_size;
-        self
-    }
-
-    /// Overrides whether Parquet page CRC-32 checksums are verified when present.
-    #[must_use]
-    pub const fn with_verify_checksums(mut self, verify: bool) -> Self {
-        self.state.read_options = self.state.read_options.with_verify_checksums(verify);
-        self
-    }
-
-    /// Overrides whether encoded pushdown is enabled during filtering and selective reads.
-    #[must_use]
-    pub const fn with_encoded_pushdown(mut self, encoded_pushdown: bool) -> Self {
-        self.state.read_options = self
-            .state
-            .read_options
-            .with_encoded_pushdown(encoded_pushdown);
-        self
-    }
-
-    /// Skips the first `offset` output rows (after any attached filters).
-    ///
-    /// For unfiltered scans, leading row groups and pages before `offset` are skipped
-    /// without reading or decoding their column chunks.
-    #[must_use]
-    pub const fn with_offset(mut self, offset: usize) -> Self {
-        self.state.offset = offset;
-        self
-    }
-
-    /// Stops after emitting at most `limit` output rows (after any [`Self::with_offset`]
-    /// and attached filters).
-    ///
-    /// Trailing row groups past `limit` are never fetched or decoded. Passing `0` yields
-    /// an empty iterator without performing any row-group I/O.
-    #[must_use]
-    pub const fn with_limit(mut self, limit: usize) -> Self {
-        self.state.limit = Some(limit);
-        self
-    }
-
-    /// Applies a column [`Projection`], updating [`Self::arrow_schema`] immediately.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ArrowError::InvalidProjection`] if the projection is invalid.
-    pub fn with_projection(mut self, projection: &Projection) -> Result<Self, ArrowError> {
-        self.state.apply_projection(projection)?;
-        Ok(self)
-    }
-
-    /// Restricts reading to the specified row group indices (in the given order).
-    ///
-    /// Supersedes any previous [`Self::with_row_groups`], [`Self::with_morsels`], or
-    /// [`Self::with_byte_range`] call.
-    #[must_use]
-    pub fn with_row_groups(mut self, row_groups: impl IntoIterator<Item = u32>) -> Self {
-        self.state.set_row_groups(row_groups);
-        self
-    }
-
-    /// Restricts reading to the specified sub-row-group [`RowGroupMorsel`]s (in the given
-    /// order).
-    ///
-    /// Supersedes any previous [`Self::with_row_groups`], [`Self::with_morsels`], or
-    /// [`Self::with_byte_range`] call.
-    #[must_use]
-    pub fn with_morsels(mut self, morsels: impl IntoIterator<Item = RowGroupMorsel>) -> Self {
-        self.state.set_morsels(morsels);
-        self
-    }
+    common::impl_reader_builder_common!();
 
     /// Plans page-aligned [`RowGroupMorsel`]s targeting approximately `target_rows` rows
     /// each across the currently selected row groups.
@@ -473,131 +394,6 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
             oi_bytes,
         );
         Ok(self)
-    }
-
-    /// Attaches a [`RowFilter`] enabling row-group statistics pruning, Bloom-filter
-    /// pruning, page-index pruning, and late-materialization row-level filtering.
-    ///
-    /// Filter columns do not need to be included in the active [`Projection`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ArrowError::InvalidFilter`] if any filter references an unknown or
-    /// repeated column.
-    pub fn with_filter(mut self, filter: &RowFilter) -> Result<Self, ArrowError> {
-        self.state.set_filter(filter)?;
-        Ok(self)
-    }
-
-    /// Attaches a [`DynamicRowFilter`] queried before each row group to tighten
-    /// row-group statistics, Bloom-filter, page-index, and late-materialization
-    /// predicates as execution progresses (for example, `DataFusion` `TopK` or hash-join
-    /// dynamic filter pushdown).
-    ///
-    /// Combined conjunctively (`AND`) with any static [`RowFilter`] attached via
-    /// [`Self::with_filter`].
-    #[must_use]
-    pub fn with_dynamic_filter(mut self, filter: Arc<dyn DynamicRowFilter>) -> Self {
-        self.state.dynamic_filter = Some(filter);
-        self
-    }
-
-    /// Appends an arbitrary [`BatchPredicate`] evaluated during late-materialization
-    /// filtering on the active projected [`Self::arrow_schema`].
-    ///
-    /// Multiple calls accumulate conjunctive (`AND`) predicates in registration order.
-    /// Predicates are validated against the final projection when [`Self::build`] is called,
-    /// so [`Self::add_batch_predicate`] and [`Self::with_projection`] may be called in any
-    /// order.
-    #[must_use]
-    pub fn add_batch_predicate(mut self, predicate: Arc<dyn BatchPredicate>) -> Self {
-        self.state.batch_predicates.push(predicate);
-        self
-    }
-
-    /// Attaches a shared [`ArrowReaderMetrics`] collector to record row-group/page pruning,
-    /// pushdown row counts, and bytes scanned.
-    #[must_use]
-    pub fn with_metrics(mut self, metrics: Arc<ArrowReaderMetrics>) -> Self {
-        self.state.set_metrics(metrics);
-        self
-    }
-
-    /// Appends a virtual non-null `Int64` column reporting each surviving row's 0-based
-    /// file-wide row index (`0..file_rows`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ArrowError::InvalidProjection`] if `name` collides with an existing field.
-    pub fn with_row_index_column(mut self, name: impl Into<String>) -> Result<Self, ArrowError> {
-        self.state.apply_row_index_column(name)?;
-        Ok(self)
-    }
-
-    /// Appends a virtual non-null `Int32` column reporting each surviving row's 0-based
-    /// Parquet row group index (`0..row_group_count`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ArrowError::InvalidProjection`] if `name` collides with an existing field.
-    pub fn with_row_group_index_column(
-        mut self,
-        name: impl Into<String>,
-    ) -> Result<Self, ArrowError> {
-        self.state.apply_row_group_index_column(name)?;
-        Ok(self)
-    }
-
-    /// The resolved Arrow [`SchemaRef`] (reflecting any projection already applied).
-    #[must_use]
-    pub fn arrow_schema(&self) -> &SchemaRef {
-        self.state.arrow_schema()
-    }
-
-    /// The opened Parquet [`Metadata`].
-    #[must_use]
-    pub fn metadata(&self) -> &Metadata {
-        &self.state.metadata
-    }
-
-    /// The opened Parquet [`ParquetSchema`].
-    #[must_use]
-    pub fn parquet_schema(&self) -> &ParquetSchema {
-        &self.state.parquet_schema
-    }
-
-    /// Shared [`Arc`] handle to the opened Parquet [`ParquetSchema`].
-    #[must_use]
-    pub const fn parquet_schema_arc(&self) -> &Arc<ParquetSchema> {
-        &self.state.parquet_schema
-    }
-
-    /// The compiled [`ArrowSchemaPlan`].
-    #[must_use]
-    pub fn plan(&self) -> &ArrowSchemaPlan {
-        self.state.resolved_plan()
-    }
-
-    /// Returns the top-level Arrow field index matching `arrow_field_name`, without
-    /// triggering full-schema dictionary inspection.
-    #[must_use]
-    pub fn field_index(&self, arrow_field_name: &str) -> Option<usize> {
-        self.state.field_index(arrow_field_name)
-    }
-
-    /// Returns the Parquet leaf column index for a top-level scalar Arrow field named
-    /// `arrow_field_name`, without triggering full-schema dictionary inspection.
-    #[must_use]
-    pub fn flat_leaf_column(&self, arrow_field_name: &str) -> Option<u32> {
-        self.state.flat_leaf_column(arrow_field_name)
-    }
-
-    /// Returns the underlying value [`arrow_schema::DataType`] (unwrapping any
-    /// `Dictionary(_, V)`) for a top-level scalar Arrow field named `arrow_field_name`,
-    /// without triggering full-schema dictionary inspection.
-    #[must_use]
-    pub fn flat_leaf_value_type(&self, arrow_field_name: &str) -> Option<&arrow_schema::DataType> {
-        self.state.flat_leaf_value_type(arrow_field_name)
     }
 
     /// Builds a synchronous [`ParquetRecordBatchReader`].
