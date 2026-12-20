@@ -42,38 +42,52 @@ pub enum DictionaryPolicy {
 }
 
 /// Configuration governing Parquet-to-Arrow schema resolution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent public schema resolution flags"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArrowSchemaOptions {
     use_arrow_schema: bool,
     binary_layout: BinaryLayout,
+    binary_as_string: bool,
     force_view_types: bool,
     dictionary_policy: DictionaryPolicy,
     int96_time_unit: TimeUnit,
+    int96_timezone: Option<Arc<str>>,
     preserve_narrow_decimals: bool,
+    schema: Option<SchemaRef>,
 }
 
 impl ArrowSchemaOptions {
     /// Default options:
     /// - Uses embedded `"ARROW:schema"` when present.
     /// - Maps Parquet `BYTE_ARRAY` without `"ARROW:schema"` to 32-bit `Utf8`/`Binary`.
+    /// - `binary_as_string`: `false` (unannotated `BYTE_ARRAY` maps to binary).
     /// - `DictionaryPolicy::FollowSchema`.
     /// - `INT96` timestamps map to `Timestamp(Nanosecond, None)`.
     /// - `INT32`/`INT64` decimals without `"ARROW:schema"` map to `Decimal128` (matching `arrow-rs`).
+    /// - `schema`: `None` (no caller-supplied schema override).
     #[must_use]
     pub const fn new() -> Self {
         Self {
             use_arrow_schema: true,
             binary_layout: BinaryLayout::Offsets32,
+            binary_as_string: false,
             force_view_types: false,
             dictionary_policy: DictionaryPolicy::FollowSchema,
             int96_time_unit: TimeUnit::Nanosecond,
+            int96_timezone: None,
             preserve_narrow_decimals: false,
+            schema: None,
         }
     }
 
-    /// Sets whether embedded `"ARROW:schema"` metadata is decoded when present.
+    /// Sets whether embedded `"ARROW:schema"` metadata is decoded when present (default: `true`).
+    ///
+    /// Setting this to `false` mirrors `arrow-rs`'s `with_skip_arrow_metadata(true)`.
     #[must_use]
-    pub const fn with_use_arrow_schema(mut self, use_arrow_schema: bool) -> Self {
+    pub fn with_use_arrow_schema(mut self, use_arrow_schema: bool) -> Self {
         self.use_arrow_schema = use_arrow_schema;
         self
     }
@@ -88,7 +102,7 @@ impl ArrowSchemaOptions {
     /// is absent (`Offsets32` → `Utf8`/`Binary`, `Offsets64` → `LargeUtf8`/`LargeBinary`,
     /// `View` → `Utf8View`/`BinaryView`).
     #[must_use]
-    pub const fn with_binary_layout(mut self, binary_layout: BinaryLayout) -> Self {
+    pub fn with_binary_layout(mut self, binary_layout: BinaryLayout) -> Self {
         self.binary_layout = binary_layout;
         self
     }
@@ -99,11 +113,27 @@ impl ArrowSchemaOptions {
         self.binary_layout
     }
 
+    /// When `true`, maps unannotated Parquet `BYTE_ARRAY` columns (no logical/converted
+    /// type) to UTF-8 string types (`Utf8`/`LargeUtf8`/`Utf8View` per [`Self::binary_layout`])
+    /// instead of binary types when `"ARROW:schema"` is absent.
+    #[must_use]
+    pub fn with_binary_as_string(mut self, binary_as_string: bool) -> Self {
+        self.binary_as_string = binary_as_string;
+        self
+    }
+
+    /// Whether unannotated `BYTE_ARRAY` columns map to UTF-8 string types when
+    /// `"ARROW:schema"` is absent.
+    #[must_use]
+    pub const fn binary_as_string(&self) -> bool {
+        self.binary_as_string
+    }
+
     /// When `true`, rewrites `Utf8`/`LargeUtf8` to `Utf8View` and `Binary`/`LargeBinary` to
     /// `BinaryView` even when embedded `"ARROW:schema"` metadata is present (mirroring
     /// `DataFusion`'s `schema_force_view_types`).
     #[must_use]
-    pub const fn with_force_view_types(mut self, force: bool) -> Self {
+    pub fn with_force_view_types(mut self, force: bool) -> Self {
         self.force_view_types = force;
         self
     }
@@ -117,7 +147,7 @@ impl ArrowSchemaOptions {
 
     /// Sets the [`DictionaryPolicy`].
     #[must_use]
-    pub const fn with_dictionary_policy(mut self, policy: DictionaryPolicy) -> Self {
+    pub fn with_dictionary_policy(mut self, policy: DictionaryPolicy) -> Self {
         self.dictionary_policy = policy;
         self
     }
@@ -131,7 +161,7 @@ impl ArrowSchemaOptions {
     /// Sets the Arrow [`TimeUnit`] used for legacy Parquet `INT96` timestamps when
     /// `"ARROW:schema"` does not specify one.
     #[must_use]
-    pub const fn with_int96_time_unit(mut self, unit: TimeUnit) -> Self {
+    pub fn with_int96_time_unit(mut self, unit: TimeUnit) -> Self {
         self.int96_time_unit = unit;
         self
     }
@@ -142,10 +172,28 @@ impl ArrowSchemaOptions {
         self.int96_time_unit
     }
 
+    /// Sets an optional timezone (e.g. `Some(Arc::from("UTC"))`) attached to legacy Parquet
+    /// `INT96` timestamps when `"ARROW:schema"` does not specify one.
+    #[must_use]
+    pub fn with_int96_timezone(mut self, timezone: Option<Arc<str>>) -> Self {
+        self.int96_timezone = timezone;
+        self
+    }
+
+    /// The optional timezone attached to `INT96` timestamps.
+    #[must_use]
+    pub fn int96_timezone(&self) -> Option<&str> {
+        self.int96_timezone.as_deref()
+    }
+
+    pub(crate) fn int96_timezone_arc(&self) -> Option<Arc<str>> {
+        self.int96_timezone.clone()
+    }
+
     /// When `true`, Parquet `INT32` / `INT64` decimals without `"ARROW:schema"` map
     /// zero-copy to `Decimal32` / `Decimal64` instead of widening to `Decimal128`.
     #[must_use]
-    pub const fn with_preserve_narrow_decimals(mut self, preserve: bool) -> Self {
+    pub fn with_preserve_narrow_decimals(mut self, preserve: bool) -> Self {
         self.preserve_narrow_decimals = preserve;
         self
     }
@@ -154,6 +202,21 @@ impl ArrowSchemaOptions {
     #[must_use]
     pub const fn preserve_narrow_decimals(&self) -> bool {
         self.preserve_narrow_decimals
+    }
+
+    /// Supplies an explicit target Arrow [`SchemaRef`], bypassing embedded `"ARROW:schema"`
+    /// metadata decoding and reconciling the supplied fields directly against the Parquet
+    /// schema (matching by `"PARQUET:field_id"` first, then by name).
+    #[must_use]
+    pub fn with_schema(mut self, schema: SchemaRef) -> Self {
+        self.schema = Some(schema);
+        self
+    }
+
+    /// Returns the caller-supplied target Arrow [`SchemaRef`], if any.
+    #[must_use]
+    pub const fn schema(&self) -> Option<&SchemaRef> {
+        self.schema.as_ref()
     }
 }
 
@@ -456,16 +519,19 @@ impl ArrowSchemaPlan {
         parquet_schema: &ParquetSchema,
         options: ArrowSchemaOptions,
     ) -> Result<Self, ArrowError> {
-        let embedded = if options.use_arrow_schema() {
-            decode_arrow_schema(metadata)?
+        let (embedded, supplied) = if let Some(schema) = options.schema() {
+            (Some(schema.as_ref().clone()), true)
+        } else if options.use_arrow_schema() {
+            (decode_arrow_schema(metadata)?, false)
         } else {
-            None
+            (None, false)
         };
         let pending_dictionary_preserve = options.dictionary_policy() == DictionaryPolicy::Preserve
             && metadata.row_group_count() > 0;
         Self::from_parts(
             parquet_schema,
             embedded,
+            supplied,
             options,
             pending_dictionary_preserve,
         )
@@ -484,16 +550,21 @@ impl ArrowSchemaPlan {
         parquet_schema: &ParquetSchema,
         options: ArrowSchemaOptions,
     ) -> Result<Self, ArrowError> {
-        Self::from_parts(parquet_schema, None, options, false)
+        let (embedded, supplied) = match options.schema() {
+            Some(schema) => (Some(schema.as_ref().clone()), true),
+            None => (None, false),
+        };
+        Self::from_parts(parquet_schema, embedded, supplied, options, false)
     }
 
     fn from_parts(
         parquet_schema: &ParquetSchema,
         embedded: Option<ArrowSchema>,
+        supplied: bool,
         options: ArrowSchemaOptions,
         pending_dictionary_preserve: bool,
     ) -> Result<Self, ArrowError> {
-        let (embedded, effective_options) = if options.force_view_types {
+        let (embedded, effective_options) = if !supplied && options.force_view_types {
             (
                 embedded.as_ref().map(force_view_types_in_schema),
                 options.with_binary_layout(BinaryLayout::View),
@@ -502,7 +573,7 @@ impl ArrowSchemaPlan {
             (embedded, options)
         };
         let tree = ParquetTree::new(parquet_schema);
-        let compiler = PlanCompiler::new(&tree, effective_options);
+        let compiler = PlanCompiler::new(&tree, &effective_options);
         let (schema, fields, leaves) = compiler.compile(embedded)?;
         Self::finalize(
             Arc::new(schema),

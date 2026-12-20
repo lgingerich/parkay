@@ -811,3 +811,252 @@ fn legacy_one_level_and_bare_repeated_unknown_lists_compile_and_read() {
     assert!(one_level.is_null(1));
     assert_eq!(one_level.values().data_type(), &DataType::Null);
 }
+
+#[test]
+fn with_schema_overrides_embedded_arrow_schema_and_decodes_target_types() {
+    use arrow_array::{Array, Int32Array, StringArray, StringViewArray};
+    use bytes::Bytes;
+    use parkay_arrow::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
+
+    let orig_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("name", DataType::Utf8, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&orig_schema),
+        vec![
+            Arc::new(Int32Array::from(vec![10, 20, 30])),
+            Arc::new(StringArray::from(vec![Some("a"), None, Some("c")])),
+        ],
+    )
+    .unwrap();
+    let mut buf = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut buf, orig_schema, None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let bytes = Bytes::from(buf);
+
+    // Caller supplies a reordered schema converting `name` to `Utf8View` with custom metadata.
+    let mut custom_meta = HashMap::new();
+    custom_meta.insert("owner".to_owned(), "analytics".to_owned());
+    let target_schema = Arc::new(Schema::new_with_metadata(
+        vec![
+            Field::new("name", DataType::Utf8View, true),
+            Field::new("id", DataType::Int32, false),
+        ],
+        custom_meta.clone(),
+    ));
+
+    let opts = ArrowReaderOptions::new().with_schema(Arc::clone(&target_schema));
+    assert_eq!(opts.schema(), Some(&target_schema));
+
+    let reader = ParquetRecordBatchReaderBuilder::try_new_with_options(bytes.clone(), opts)
+        .unwrap()
+        .build()
+        .unwrap();
+    assert_eq!(reader.arrow_schema(), &target_schema);
+    let out: Vec<RecordBatch> = reader.collect::<Result<_, _>>().unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].schema(), target_schema);
+    assert_eq!(out[0].schema().metadata(), &custom_meta);
+    let names = out[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringViewArray>()
+        .unwrap();
+    assert_eq!(names.value(0), "a");
+    assert!(names.is_null(1));
+    assert_eq!(names.value(2), "c");
+
+    // Supplying an unknown field fails with IncompatibleSchema.
+    let bad_schema = Arc::new(Schema::new(vec![Field::new(
+        "nonexistent",
+        DataType::Int32,
+        true,
+    )]));
+    let err = ParquetRecordBatchReaderBuilder::try_new_with_options(
+        bytes,
+        ArrowReaderOptions::new().with_schema(bad_schema),
+    )
+    .unwrap_err();
+    assert!(matches!(err, ArrowError::IncompatibleSchema { .. }));
+}
+
+#[test]
+fn int96_timezone_and_binary_as_string_options_apply_cleanly() {
+    use std::path::PathBuf;
+
+    use arrow_array::{BinaryArray, StringArray, StringViewArray};
+    use bytes::Bytes;
+    use parkay_arrow::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
+    use parquet::arrow::arrow_writer::ArrowWriterOptions;
+
+    // 1. Real INT96 fixture with custom unit + timezone.
+    let int96_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../testdata/parquet-testing/data/int96_from_spark.parquet");
+    let int96_bytes = Bytes::from(std::fs::read(&int96_path).unwrap());
+    let tz: Arc<str> = Arc::from("UTC");
+    let int96_opts = ArrowReaderOptions::new().with_schema_options(
+        ArrowSchemaOptions::new()
+            .with_int96_time_unit(TimeUnit::Microsecond)
+            .with_int96_timezone(Some(Arc::clone(&tz))),
+    );
+    assert_eq!(int96_opts.schema_options().int96_timezone(), Some("UTC"));
+    let reader = ParquetRecordBatchReaderBuilder::try_new_with_options(int96_bytes, int96_opts)
+        .unwrap()
+        .build()
+        .unwrap();
+    assert_eq!(
+        reader.arrow_schema().field(0).data_type(),
+        &DataType::Timestamp(TimeUnit::Microsecond, Some(tz))
+    );
+    let batches: Vec<RecordBatch> = reader.collect::<Result<_, _>>().unwrap();
+    assert!(batches.iter().map(RecordBatch::num_rows).sum::<usize>() > 0);
+
+    // 2. Unannotated BYTE_ARRAY column (skip ARROW:schema) decoded via `binary_as_string`.
+    let raw_schema = Arc::new(Schema::new(vec![Field::new(
+        "raw",
+        DataType::Binary,
+        false,
+    )]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&raw_schema),
+        vec![Arc::new(BinaryArray::from_vec(vec![b"hello", b"world"]))],
+    )
+    .unwrap();
+    let mut buf = Vec::new();
+    let writer_opts = ArrowWriterOptions::new().with_skip_arrow_metadata(true);
+    let mut writer = ArrowWriter::try_new_with_options(&mut buf, raw_schema, writer_opts).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let bin_bytes = Bytes::from(buf);
+
+    for (layout, expected_dt) in [
+        (BinaryLayout::Offsets32, DataType::Utf8),
+        (BinaryLayout::Offsets64, DataType::LargeUtf8),
+        (BinaryLayout::View, DataType::Utf8View),
+    ] {
+        let opts = ArrowReaderOptions::new().with_schema_options(
+            ArrowSchemaOptions::new()
+                .with_binary_as_string(true)
+                .with_binary_layout(layout),
+        );
+        assert!(opts.schema_options().binary_as_string());
+        let bin_reader =
+            ParquetRecordBatchReaderBuilder::try_new_with_options(bin_bytes.clone(), opts)
+                .unwrap()
+                .build()
+                .unwrap();
+        assert_eq!(bin_reader.arrow_schema().field(0).data_type(), &expected_dt);
+        let out: Vec<RecordBatch> = bin_reader.collect::<Result<_, _>>().unwrap();
+        if expected_dt == DataType::Utf8 {
+            let arr = out[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            assert_eq!(arr.value(0), "hello");
+            assert_eq!(arr.value(1), "world");
+        } else if expected_dt == DataType::Utf8View {
+            let arr = out[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringViewArray>()
+                .unwrap();
+            assert_eq!(arr.value(0), "hello");
+            assert_eq!(arr.value(1), "world");
+        }
+    }
+}
+
+#[test]
+fn canonical_arrow_extension_metadata_attached_for_uuid_json_and_geoarrow() {
+    use std::path::PathBuf;
+
+    use bytes::Bytes;
+    use parkay_arrow::ParquetFile;
+    use parquet::basic::{
+        LogicalType as ParquetLogicalType, Repetition as ParquetRepetition, Type as PhysicalType,
+    };
+    use parquet::schema::types::Type;
+
+    let data_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/parquet-testing/data");
+
+    // 1. JSON logical type -> `arrow.json`
+    let json_bytes = Bytes::from(std::fs::read(data_dir.join("json.parquet")).unwrap());
+    let json_file =
+        ParquetFile::open(&json_bytes, &parkay_arrow::ArrowReaderOptions::new()).unwrap();
+    let json_field = json_file.arrow_schema().field(0);
+    assert_eq!(
+        json_field
+            .metadata()
+            .get("ARROW:extension:name")
+            .map(String::as_str),
+        Some("arrow.json")
+    );
+
+    // 2. GEOMETRY / GEOGRAPHY fixtures -> `geoarrow.wkb` + CRS / edges JSON metadata
+    for (fixture, expect_meta_contains) in [
+        ("geospatial/geospatial.parquet", "{}"),
+        ("geospatial/crs-srid.parquet", "\"crs\":\"srid:5070\""),
+        (
+            "geospatial/crs-geography.parquet",
+            "\"edges\":\"spherical\"",
+        ),
+    ] {
+        let bytes = Bytes::from(std::fs::read(data_dir.join(fixture)).unwrap());
+        let file = ParquetFile::open(&bytes, &parkay_arrow::ArrowReaderOptions::new()).unwrap();
+        let geo_field = file
+            .arrow_schema()
+            .fields()
+            .iter()
+            .find(|f| {
+                f.metadata().get("ARROW:extension:name").map(String::as_str) == Some("geoarrow.wkb")
+            })
+            .unwrap_or_else(|| panic!("expected geoarrow.wkb field in {fixture}"));
+        let meta = geo_field
+            .metadata()
+            .get("ARROW:extension:metadata")
+            .expect("geoarrow.wkb should carry ARROW:extension:metadata");
+        assert!(
+            meta.contains(expect_meta_contains),
+            "{fixture}: expected `{expect_meta_contains}` in `{meta}`"
+        );
+    }
+
+    // 3. UUID logical type (FLBA(16)) -> `arrow.uuid`
+    let uuid_col = Arc::new(
+        Type::primitive_type_builder("id", PhysicalType::FIXED_LEN_BYTE_ARRAY)
+            .with_length(16)
+            .with_repetition(ParquetRepetition::REQUIRED)
+            .with_logical_type(Some(ParquetLogicalType::Uuid))
+            .build()
+            .unwrap(),
+    );
+    let root = Arc::new(
+        Type::group_type_builder("root")
+            .with_fields(vec![uuid_col])
+            .build()
+            .unwrap(),
+    );
+    let mut buf = Vec::new();
+    let writer = SerializedFileWriter::new(
+        &mut buf,
+        root,
+        Arc::new(WriterProperties::builder().build()),
+    )
+    .unwrap();
+    writer.close().unwrap();
+    let uuid_file =
+        ParquetFile::open(&Bytes::from(buf), &parkay_arrow::ArrowReaderOptions::new()).unwrap();
+    assert_eq!(
+        uuid_file
+            .arrow_schema()
+            .field(0)
+            .metadata()
+            .get("ARROW:extension:name")
+            .map(String::as_str),
+        Some("arrow.uuid")
+    );
+}

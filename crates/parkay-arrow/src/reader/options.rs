@@ -4,6 +4,7 @@
 #[cfg(feature = "encryption")]
 use std::sync::Arc;
 
+use arrow_schema::SchemaRef;
 use parkay::Limits;
 use parkay::column::ReadOptions;
 #[cfg(feature = "encryption")]
@@ -66,15 +67,32 @@ impl ArrowReaderOptions {
 
     /// Sets the [`ArrowSchemaOptions`] governing Parquet-to-Arrow schema resolution.
     #[must_use]
-    pub const fn with_schema_options(mut self, schema_options: ArrowSchemaOptions) -> Self {
+    pub fn with_schema_options(mut self, schema_options: ArrowSchemaOptions) -> Self {
         self.schema_options = schema_options;
         self
     }
 
     /// Returns the configured [`ArrowSchemaOptions`].
     #[must_use]
-    pub const fn schema_options(&self) -> ArrowSchemaOptions {
-        self.schema_options
+    pub const fn schema_options(&self) -> &ArrowSchemaOptions {
+        &self.schema_options
+    }
+
+    /// Supplies an explicit target Arrow [`SchemaRef`], bypassing embedded `"ARROW:schema"`
+    /// metadata decoding and reconciling the supplied fields directly against the Parquet
+    /// schema.
+    ///
+    /// Shorthand for [`ArrowSchemaOptions::with_schema`] on [`Self::schema_options`].
+    #[must_use]
+    pub fn with_schema(mut self, schema: SchemaRef) -> Self {
+        self.schema_options = self.schema_options.with_schema(schema);
+        self
+    }
+
+    /// Returns the caller-supplied target Arrow [`SchemaRef`], if any.
+    #[must_use]
+    pub const fn schema(&self) -> Option<&SchemaRef> {
+        self.schema_options.schema()
     }
 
     /// Sets whether Parquet page CRC-32 checksums are verified when present (default: `true`).

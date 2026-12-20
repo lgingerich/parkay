@@ -381,6 +381,7 @@ impl FileOpener for ParkayOpener {
             if materialize_dict {
                 let schema_options = reader_options
                     .schema_options()
+                    .clone()
                     .with_dictionary_policy(DictionaryPolicy::Materialize);
                 reader_options = reader_options.with_schema_options(schema_options);
             }

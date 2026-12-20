@@ -138,7 +138,7 @@ impl ParquetFile {
         let plan = ArrowSchemaPlan::try_new_deferred(
             &metadata,
             &parquet_schema,
-            options.schema_options(),
+            options.schema_options().clone(),
         )?;
         Ok(Self {
             metadata,

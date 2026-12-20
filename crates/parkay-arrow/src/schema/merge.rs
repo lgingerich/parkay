@@ -25,12 +25,12 @@ use crate::ArrowError;
 /// Internal builder collecting leaves and ancestor slots while walking the schema tree.
 pub(crate) struct PlanCompiler<'a> {
     tree: &'a ParquetTree<'a>,
-    options: ArrowSchemaOptions,
+    options: &'a ArrowSchemaOptions,
     leaves: Vec<LeafPlan>,
 }
 
 impl<'a> PlanCompiler<'a> {
-    pub(crate) fn new(tree: &'a ParquetTree<'a>, options: ArrowSchemaOptions) -> Self {
+    pub(crate) fn new(tree: &'a ParquetTree<'a>, options: &'a ArrowSchemaOptions) -> Self {
         Self {
             tree,
             options,
@@ -142,7 +142,7 @@ impl<'a> PlanCompiler<'a> {
                 return Err(ArrowError::IncompatibleSchema {
                     field: format!("{parent_name}.{}", arrow_field.name()),
                     arrow_type: arrow_field.data_type().clone(),
-                    reason: "field from ARROW:schema not found in Parquet schema".to_owned(),
+                    reason: "field from Arrow schema not found in Parquet schema".to_owned(),
                 });
             }
         }

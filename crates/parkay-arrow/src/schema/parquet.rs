@@ -4,18 +4,25 @@
 //! metadata and as the structural foundation for reconciling embedded Arrow schemas
 //! against the file's actual Parquet columns.
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use arrow_schema::{DataType, Field, Fields, IntervalUnit, TimeUnit as ArrowTimeUnit};
 use parkay::column::BinaryLayout;
 use parkay::metadata::{Node, Schema as ParquetSchema};
-use parkay::types::{LogicalType, PhysicalType, Repetition, TimeUnit as ParquetTimeUnit};
+use parkay::types::{
+    EdgeInterpolationAlgorithm, LogicalType, PhysicalType, Repetition, TimeUnit as ParquetTimeUnit,
+};
 
 use super::{ArrowSchemaOptions, SCHEMA_DEPTH_MAX};
 use crate::ArrowError;
 
 /// Arrow field metadata key preserving Parquet's numeric `field_id` (matches `arrow-rs`).
 const PARQUET_FIELD_ID_META_KEY: &str = "PARQUET:field_id";
+
+/// Canonical Arrow extension type metadata keys.
+const ARROW_EXTENSION_NAME_KEY: &str = "ARROW:extension:name";
+const ARROW_EXTENSION_METADATA_KEY: &str = "ARROW:extension:metadata";
 
 /// Pre-indexed view of a [`ParquetSchema`] providing O(1) child lookup and leaf column
 /// index resolution without modifying `parkay` core.
@@ -172,7 +179,7 @@ pub(crate) fn classify_map_group(
 pub(crate) fn parquet_node_to_arrow_field(
     tree: &ParquetTree<'_>,
     node_idx: u32,
-    options: ArrowSchemaOptions,
+    options: &ArrowSchemaOptions,
     depth: u16,
 ) -> Result<Field, ArrowError> {
     let node = tree.node(node_idx);
@@ -184,10 +191,13 @@ pub(crate) fn parquet_node_to_arrow_field(
             // elements are non-null except for Parquet `UNKNOWN` (`DataType::Null`),
             // whose values are always null.
             let item_nullable = matches!(leaf_type, DataType::Null);
-            let item = Field::new(node.name(), leaf_type, item_nullable);
+            let mut item = Field::new(node.name(), leaf_type, item_nullable);
+            attach_extension_metadata(&mut item, node);
             Field::new(node.name(), DataType::List(Arc::new(item)), false)
         } else {
-            Field::new(node.name(), leaf_type, nullable)
+            let mut f = Field::new(node.name(), leaf_type, nullable);
+            attach_extension_metadata(&mut f, node);
+            f
         }
     } else {
         parquet_group_to_arrow_field(tree, node_idx, options, depth)?
@@ -199,7 +209,7 @@ pub(crate) fn parquet_node_to_arrow_field(
 fn parquet_group_to_arrow_field(
     tree: &ParquetTree<'_>,
     node_idx: u32,
-    options: ArrowSchemaOptions,
+    options: &ArrowSchemaOptions,
     depth: u16,
 ) -> Result<Field, ArrowError> {
     if depth > SCHEMA_DEPTH_MAX {
@@ -234,6 +244,7 @@ fn parquet_group_to_arrow_field(
                 let leaf_type = parquet_leaf_to_arrow_type(rep_node, options)?;
                 let item_nullable = matches!(leaf_type, DataType::Null);
                 let mut f = Field::new(rep_node.name(), leaf_type, item_nullable);
+                attach_extension_metadata(&mut f, rep_node);
                 attach_field_id(&mut f, rep_node.field_id());
                 f
             }
@@ -282,19 +293,17 @@ fn parquet_group_to_arrow_field(
         ));
     }
 
-    // 4. Regular Struct group.
+    // 4. Regular Struct group (or Parquet 2.11 VARIANT group).
     let struct_fields = convert_children(tree, node_idx, options, depth + 1)?;
-    Ok(Field::new(
-        node.name(),
-        DataType::Struct(struct_fields),
-        nullable,
-    ))
+    let mut field = Field::new(node.name(), DataType::Struct(struct_fields), nullable);
+    attach_extension_metadata(&mut field, node);
+    Ok(field)
 }
 
 fn convert_children(
     tree: &ParquetTree<'_>,
     parent_idx: u32,
-    options: ArrowSchemaOptions,
+    options: &ArrowSchemaOptions,
     depth: u16,
 ) -> Result<Fields, ArrowError> {
     let child_ids = tree.children(parent_idx);
@@ -310,7 +319,7 @@ fn convert_children(
 /// Maps a single Parquet leaf [`Node`] to its default Arrow [`DataType`].
 fn parquet_leaf_to_arrow_type(
     node: Node<'_>,
-    options: ArrowSchemaOptions,
+    options: &ArrowSchemaOptions,
 ) -> Result<DataType, ArrowError> {
     let Some(physical) = node.physical_type() else {
         return Err(ArrowError::UnsupportedType {
@@ -325,7 +334,10 @@ fn parquet_leaf_to_arrow_type(
         PhysicalType::Boolean => Ok(DataType::Boolean),
         PhysicalType::Int32 => int32_to_arrow(node, options),
         PhysicalType::Int64 => int64_to_arrow(node, options),
-        PhysicalType::Int96 => Ok(DataType::Timestamp(options.int96_time_unit(), None)),
+        PhysicalType::Int96 => Ok(DataType::Timestamp(
+            options.int96_time_unit(),
+            options.int96_timezone_arc(),
+        )),
         PhysicalType::Float => Ok(DataType::Float32),
         PhysicalType::Double => Ok(DataType::Float64),
         PhysicalType::ByteArray => byte_array_to_arrow(node, options),
@@ -333,7 +345,7 @@ fn parquet_leaf_to_arrow_type(
     }
 }
 
-fn int32_to_arrow(node: Node<'_>, options: ArrowSchemaOptions) -> Result<DataType, ArrowError> {
+fn int32_to_arrow(node: Node<'_>, options: &ArrowSchemaOptions) -> Result<DataType, ArrowError> {
     match node.logical_type() {
         Some(LogicalType::Integer {
             bit_width: 8,
@@ -380,7 +392,7 @@ fn int32_to_arrow(node: Node<'_>, options: ArrowSchemaOptions) -> Result<DataTyp
     }
 }
 
-fn int64_to_arrow(node: Node<'_>, options: ArrowSchemaOptions) -> Result<DataType, ArrowError> {
+fn int64_to_arrow(node: Node<'_>, options: &ArrowSchemaOptions) -> Result<DataType, ArrowError> {
     match node.logical_type() {
         None
         | Some(LogicalType::Integer {
@@ -421,26 +433,43 @@ fn int64_to_arrow(node: Node<'_>, options: ArrowSchemaOptions) -> Result<DataTyp
     }
 }
 
+fn utf8_type_for_layout(field_name: &str, layout: BinaryLayout) -> Result<DataType, ArrowError> {
+    match layout {
+        BinaryLayout::Offsets32 => Ok(DataType::Utf8),
+        BinaryLayout::Offsets64 => Ok(DataType::LargeUtf8),
+        BinaryLayout::View => Ok(DataType::Utf8View),
+        other => Err(ArrowError::UnsupportedType {
+            field: field_name.to_owned(),
+            reason: format!("unsupported binary layout {other:?}"),
+        }),
+    }
+}
+
+fn binary_type_for_layout(field_name: &str, layout: BinaryLayout) -> Result<DataType, ArrowError> {
+    match layout {
+        BinaryLayout::Offsets32 => Ok(DataType::Binary),
+        BinaryLayout::Offsets64 => Ok(DataType::LargeBinary),
+        BinaryLayout::View => Ok(DataType::BinaryView),
+        other => Err(ArrowError::UnsupportedType {
+            field: field_name.to_owned(),
+            reason: format!("unsupported binary layout {other:?}"),
+        }),
+    }
+}
+
 fn byte_array_to_arrow(
     node: Node<'_>,
-    options: ArrowSchemaOptions,
+    options: &ArrowSchemaOptions,
 ) -> Result<DataType, ArrowError> {
     match node.logical_type() {
         Some(LogicalType::String | LogicalType::Enum | LogicalType::Json) => {
-            Ok(match options.binary_layout() {
-                BinaryLayout::Offsets32 => DataType::Utf8,
-                BinaryLayout::Offsets64 => DataType::LargeUtf8,
-                BinaryLayout::View => DataType::Utf8View,
-                other => {
-                    return Err(ArrowError::UnsupportedType {
-                        field: node.name().to_owned(),
-                        reason: format!("unsupported binary layout {other:?}"),
-                    });
-                }
-            })
+            utf8_type_for_layout(node.name(), options.binary_layout())
         }
         Some(LogicalType::Decimal { precision, scale }) => {
             decimal_type_wide(node.name(), precision, scale)
+        }
+        None if options.binary_as_string() => {
+            utf8_type_for_layout(node.name(), options.binary_layout())
         }
         None
         | Some(
@@ -449,17 +478,7 @@ fn byte_array_to_arrow(
             | LogicalType::Geography { .. }
             | LogicalType::File
             | LogicalType::Unrecognized,
-        ) => Ok(match options.binary_layout() {
-            BinaryLayout::Offsets32 => DataType::Binary,
-            BinaryLayout::Offsets64 => DataType::LargeBinary,
-            BinaryLayout::View => DataType::BinaryView,
-            other => {
-                return Err(ArrowError::UnsupportedType {
-                    field: node.name().to_owned(),
-                    reason: format!("unsupported binary layout {other:?}"),
-                });
-            }
-        }),
+        ) => binary_type_for_layout(node.name(), options.binary_layout()),
         Some(other) => Err(ArrowError::UnsupportedType {
             field: node.name().to_owned(),
             reason: format!("unsupported BYTE_ARRAY logical type {other:?}"),
@@ -534,6 +553,89 @@ fn decimal_type_wide(field: &str, precision: i32, scale: i32) -> Result<DataType
             reason: format!("decimal precision {p} exceeds Decimal256 maximum (76)"),
         })
     }
+}
+
+fn attach_extension_metadata(field: &mut Field, node: Node<'_>) {
+    if field.metadata().contains_key(ARROW_EXTENSION_NAME_KEY) {
+        return;
+    }
+    let (ext_name, ext_meta): (&str, Option<String>) = match node.logical_type() {
+        Some(LogicalType::Uuid) if node.type_length() == Some(16) => ("arrow.uuid", None),
+        Some(LogicalType::Json) => ("arrow.json", None),
+        Some(LogicalType::Geometry) => (
+            "geoarrow.wkb",
+            Some(format_geoarrow_metadata(node.crs(), None)),
+        ),
+        Some(LogicalType::Geography { algorithm }) => (
+            "geoarrow.wkb",
+            Some(format_geoarrow_metadata(node.crs(), Some(algorithm))),
+        ),
+        Some(LogicalType::Variant { .. }) => ("parquet.variant", Some(String::new())),
+        Some(LogicalType::File) => ("parquet.file", None),
+        _ => return,
+    };
+    let mut meta = field.metadata().clone();
+    meta.insert(ARROW_EXTENSION_NAME_KEY.to_owned(), ext_name.to_owned());
+    if let Some(ext_meta_value) = ext_meta {
+        meta.insert(ARROW_EXTENSION_METADATA_KEY.to_owned(), ext_meta_value);
+    }
+    field.set_metadata(meta);
+}
+
+fn format_geoarrow_metadata(
+    crs: Option<&str>,
+    edges: Option<EdgeInterpolationAlgorithm>,
+) -> String {
+    let mut out = String::from("{");
+    let has_entry = if let Some(crs_str) = crs {
+        out.push_str("\"crs\":");
+        let trimmed = crs_str.trim();
+        if trimmed.starts_with('{') && trimmed.ends_with('}') {
+            out.push_str(trimmed);
+        } else {
+            write_json_string(&mut out, crs_str);
+        }
+        true
+    } else {
+        false
+    };
+    if let Some(algo) = edges
+        && let Some(edge_name) = match algo {
+            EdgeInterpolationAlgorithm::Spherical => Some("spherical"),
+            EdgeInterpolationAlgorithm::Vincenty => Some("vincenty"),
+            EdgeInterpolationAlgorithm::Thomas => Some("thomas"),
+            EdgeInterpolationAlgorithm::Andoyer => Some("andoyer"),
+            EdgeInterpolationAlgorithm::Karney => Some("karney"),
+            _ => None,
+        }
+    {
+        if has_entry {
+            out.push(',');
+        }
+        out.push_str("\"edges\":\"");
+        out.push_str(edge_name);
+        out.push('"');
+    }
+    out.push('}');
+    out
+}
+
+fn write_json_string(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
 }
 
 fn attach_field_id(field: &mut Field, field_id: Option<i32>) {

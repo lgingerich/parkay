@@ -736,11 +736,11 @@ mod tests {
             .with_force_view_types(true)
             .with_dictionary_policy(DictionaryPolicy::Preserve);
         let opts = ParkayOptions::new()
-            .with_schema_options(schema_opts)
+            .with_schema_options(schema_opts.clone())
             .with_verify_checksums(false)
             .with_encoded_pushdown(false)
             .with_batch_size(4096);
-        assert_eq!(opts.schema_options(), schema_opts);
+        assert_eq!(opts.schema_options(), &schema_opts);
         assert!(opts.force_view_types());
         assert!(opts.preserve_dictionary());
         assert!(!opts.verify_checksums());

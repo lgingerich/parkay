@@ -59,7 +59,7 @@ impl ParkayOptions {
 
     /// Returns the configured [`ArrowSchemaOptions`].
     #[must_use]
-    pub const fn schema_options(&self) -> ArrowSchemaOptions {
+    pub const fn schema_options(&self) -> &ArrowSchemaOptions {
         self.reader_options.schema_options()
     }
 
@@ -78,6 +78,7 @@ impl ParkayOptions {
         let schema_options = self
             .reader_options
             .schema_options()
+            .clone()
             .with_dictionary_policy(policy);
         self.reader_options = self.reader_options.with_schema_options(schema_options);
         self
@@ -102,6 +103,7 @@ impl ParkayOptions {
         let schema_options = self
             .reader_options
             .schema_options()
+            .clone()
             .with_force_view_types(force);
         self.reader_options = self.reader_options.with_schema_options(schema_options);
         self
