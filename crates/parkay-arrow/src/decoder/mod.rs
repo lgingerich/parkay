@@ -28,6 +28,7 @@ use crate::array::dict::{
     DictKeyType, LoadedDictionary, decode_dictionary_batch, decode_fallback_dictionary_batch,
     load_dictionary,
 };
+use crate::array::eval::CompiledLeafFilter;
 use crate::array::leaf::{BatchSizing, BatchWindow, DecodedLeaf, LeafInput, decode_leaf_batch};
 use crate::filter::{BatchPredicate, DeferredPredicate};
 use crate::reader::{RowGroupMorsel, common};
@@ -140,7 +141,7 @@ pub(super) struct LeafRuntime {
 pub(super) struct DeferredLeafFilter {
     pub(super) leaf_pos: usize,
     pub(super) slot_idx: usize,
-    pub(super) predicates: Vec<DeferredPredicate>,
+    pub(super) filter: CompiledLeafFilter,
 }
 
 /// Precompiled arbitrary callback predicate evaluated during late-materialization filtering.
@@ -306,7 +307,7 @@ impl DeferredFilterPlan {
         self.deferred_filters.push(DeferredLeafFilter {
             leaf_pos,
             slot_idx,
-            predicates,
+            filter: CompiledLeafFilter::new(predicates),
         });
     }
 
@@ -662,7 +663,7 @@ impl RowGroupDecoder {
         // scans so selective numeric or TopK dynamic filters reject rows first.
         self.deferred_plan.deferred_filters.sort_by_key(|f| {
             let is_variable = is_variable_byte_type(self.plan.leaves()[f.leaf_pos].value_type());
-            deferred_filter_cost(&f.predicates, is_variable)
+            deferred_filter_cost(f.filter.predicates(), is_variable)
         });
         self
     }

@@ -21,9 +21,8 @@ use super::{
     decode_one_leaf, ensure_dictionary_loaded,
 };
 use crate::ArrowError;
-use crate::array::eval::eval_predicates_on_array;
+use crate::array::eval::CompiledLeafFilter;
 use crate::array::leaf::{DecodedLeaf, resolve_missing_bytes};
-use crate::filter::DeferredPredicate;
 use crate::schema::{LeafConversion, LeafPlan};
 use crate::unchecked;
 
@@ -464,7 +463,7 @@ impl RowGroupDecoder {
             apply_typed_filter(
                 array.as_ref(),
                 conversion,
-                &self.deferred_plan.deferred_filters[filter_idx].predicates,
+                &mut self.deferred_plan.deferred_filters[filter_idx].filter,
                 eval_buf,
                 &mut state.selection,
                 state.rows,
@@ -692,13 +691,13 @@ impl RowGroupDecoder {
 fn apply_typed_filter(
     array: &dyn Array,
     conversion: LeafConversion,
-    predicates: &[DeferredPredicate],
+    filter: &mut CompiledLeafFilter,
     eval_buf: &mut Vec<bool>,
     selection: &mut WindowSelection,
     window_rows: u32,
 ) -> Result<(), ArrowError> {
     eval_buf.resize(array.len(), true);
-    eval_predicates_on_array(array, conversion, predicates, eval_buf)?;
+    filter.eval(array, conversion, eval_buf)?;
     selection.apply_eval(eval_buf, window_rows);
     Ok(())
 }

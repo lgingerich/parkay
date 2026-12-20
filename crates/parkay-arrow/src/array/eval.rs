@@ -1,6 +1,8 @@
 //! In-memory predicate evaluation on already-decoded Arrow arrays for batch-synchronous
 //! filtering of projected filter columns (avoiding double decompression).
 
+use std::sync::Arc;
+
 use arrow_array::types::{
     ArrowDictionaryKeyType, ArrowPrimitiveType, ByteArrayType, ByteViewType, Date32Type,
     Date64Type, Decimal32Type, Decimal64Type, Decimal128Type, DurationMicrosecondType,
@@ -111,88 +113,386 @@ pub(crate) fn supports_arrow_eval(leaf: &LeafPlan, node: Node<'_>) -> bool {
     }
 }
 
-/// Evaluates a conjunction of `predicates` against `array`, AND-ing each predicate's
-/// result into `out` (`out.len() == array.len()`).
+/// Pre-compiled per-leaf deferred predicate evaluator reused across every batch in a row
+/// group.
 ///
-/// For [`DataType::Dictionary`], evaluates each predicate once over the dictionary's
-/// unique values and looks up each row's key in O(1).
-pub(crate) fn eval_predicates_on_array(
-    array: &dyn Array,
-    conversion: LeafConversion,
-    predicates: &[DeferredPredicate],
-    out: &mut [bool],
-) -> Result<(), ArrowError> {
-    debug_assert_eq!(out.len(), array.len());
-    out.fill(true);
-    if array.is_empty() {
-        return Ok(());
+/// Avoids two per-batch costs on multi-batch row groups:
+/// 1. For [`DataType::Dictionary`] columns, evaluates the predicate conjunction once against
+///    the row group's shared dictionary values array (`Arc::ptr_eq` identity check) and
+///    reuses the resulting match outcome across all remaining batches.
+/// 2. For `IN` predicates on flat/dictionary-value arrays, compiles the sorted target set and
+///    blocked [`InBloomFilter`] once on the first batch instead of re-parsing, re-sorting,
+///    and reallocating on every batch.
+#[derive(Debug)]
+pub(crate) struct CompiledLeafFilter {
+    predicates: Vec<DeferredPredicate>,
+    compiled_in: Vec<Option<CompiledInSet>>,
+    dict_cache: Option<DictEvalCache>,
+}
+
+impl CompiledLeafFilter {
+    pub(crate) fn new(predicates: Vec<DeferredPredicate>) -> Self {
+        let compiled_in = std::iter::repeat_with(|| None)
+            .take(predicates.len())
+            .collect();
+        Self {
+            predicates,
+            compiled_in,
+            dict_cache: None,
+        }
     }
-    if let DataType::Dictionary(key_type, _) = array.data_type() {
-        match key_type.as_ref() {
-            DataType::Int8 => eval_dict::<Int8Type>(array, conversion, predicates, out),
-            DataType::Int16 => eval_dict::<Int16Type>(array, conversion, predicates, out),
-            DataType::Int32 => eval_dict::<Int32Type>(array, conversion, predicates, out),
-            DataType::Int64 => eval_dict::<Int64Type>(array, conversion, predicates, out),
-            DataType::UInt8 => eval_dict::<UInt8Type>(array, conversion, predicates, out),
-            DataType::UInt16 => eval_dict::<UInt16Type>(array, conversion, predicates, out),
-            DataType::UInt32 => eval_dict::<UInt32Type>(array, conversion, predicates, out),
-            DataType::UInt64 => eval_dict::<UInt64Type>(array, conversion, predicates, out),
-            other => Err(ArrowError::InvalidFilter {
-                reason: format!("unsupported dictionary key type {other} in batch filter"),
-            }),
+
+    pub(crate) fn predicates(&self) -> &[DeferredPredicate] {
+        &self.predicates
+    }
+
+    /// Evaluates the conjunction of predicates against `array`, writing the combined match
+    /// flags into `out` (`out.len() == array.len()`).
+    pub(crate) fn eval(
+        &mut self,
+        array: &dyn Array,
+        conversion: LeafConversion,
+        out: &mut [bool],
+    ) -> Result<(), ArrowError> {
+        debug_assert_eq!(out.len(), array.len());
+        out.fill(true);
+        if array.is_empty() || self.predicates.is_empty() {
+            return Ok(());
         }
-    } else {
-        for pred in predicates {
-            eval_one_flat(array, conversion, pred, out)?;
+        if let DataType::Dictionary(key_type, _) = array.data_type() {
+            match key_type.as_ref() {
+                DataType::Int8 => self.eval_dict::<Int8Type>(array, conversion, out),
+                DataType::Int16 => self.eval_dict::<Int16Type>(array, conversion, out),
+                DataType::Int32 => self.eval_dict::<Int32Type>(array, conversion, out),
+                DataType::Int64 => self.eval_dict::<Int64Type>(array, conversion, out),
+                DataType::UInt8 => self.eval_dict::<UInt8Type>(array, conversion, out),
+                DataType::UInt16 => self.eval_dict::<UInt16Type>(array, conversion, out),
+                DataType::UInt32 => self.eval_dict::<UInt32Type>(array, conversion, out),
+                DataType::UInt64 => self.eval_dict::<UInt64Type>(array, conversion, out),
+                other => Err(ArrowError::InvalidFilter {
+                    reason: format!("unsupported dictionary key type {other} in batch filter"),
+                }),
+            }
+        } else {
+            for (pred, in_cache) in self.predicates.iter().zip(self.compiled_in.iter_mut()) {
+                eval_one_flat(array, conversion, pred, in_cache, out)?;
+            }
+            Ok(())
         }
+    }
+
+    fn eval_dict<K: ArrowDictionaryKeyType>(
+        &mut self,
+        array: &dyn Array,
+        conversion: LeafConversion,
+        out: &mut [bool],
+    ) -> Result<(), ArrowError> {
+        let Some(dict) = array.as_any().downcast_ref::<DictionaryArray<K>>() else {
+            return Err(ArrowError::InvalidFilter {
+                reason: format!("unexpected dictionary array type {}", array.data_type()),
+            });
+        };
+        let values = dict.values();
+        let cache_hit = self
+            .dict_cache
+            .as_ref()
+            .is_some_and(|cached| Arc::ptr_eq(&cached.values, values));
+        if !cache_hit {
+            let outcome = eval_dict_values(
+                values.as_ref(),
+                conversion,
+                &self.predicates,
+                &mut self.compiled_in,
+            )?;
+            self.dict_cache = Some(DictEvalCache {
+                values: Arc::clone(values),
+                outcome,
+            });
+        }
+        let Some(cached) = self.dict_cache.as_ref() else {
+            return Ok(());
+        };
+        apply_dict_outcome(dict.keys(), &cached.outcome, out);
         Ok(())
     }
 }
 
-fn eval_dict<K: ArrowDictionaryKeyType>(
-    array: &dyn Array,
+/// Cached evaluation result for one [`DictionaryArray::values`] array.
+///
+/// Retaining the `Arc<dyn Array>` guarantees the values allocation stays live for the cache's
+/// lifetime so `Arc::ptr_eq` cannot suffer ABA pointer-reuse collisions.
+#[derive(Debug)]
+struct DictEvalCache {
+    values: Arc<dyn Array>,
+    outcome: DictEvalOutcome,
+}
+
+#[derive(Debug)]
+enum DictEvalOutcome {
+    /// No dictionary entry can match (or `IS NULL AND <value pred>` contradiction).
+    AllFalse,
+    /// Only rows with a null dictionary key match (`IS NULL`).
+    OnlyNulls,
+    /// Every non-null dictionary key matches.
+    AllValid,
+    /// Per-dictionary-entry match flags.
+    Lookup(Vec<bool>),
+}
+
+fn eval_dict_values(
+    values: &dyn Array,
     conversion: LeafConversion,
     predicates: &[DeferredPredicate],
-    out: &mut [bool],
-) -> Result<(), ArrowError> {
-    let Some(dict) = array.as_any().downcast_ref::<DictionaryArray<K>>() else {
-        return Err(ArrowError::InvalidFilter {
-            reason: format!("unexpected dictionary array type {}", array.data_type()),
-        });
-    };
-    let values = dict.values();
+    compiled_in: &mut [Option<CompiledInSet>],
+) -> Result<DictEvalOutcome, ArrowError> {
     let mut dict_matches = vec![true; values.len()];
     let mut need_null = false;
     let mut need_non_null = false;
-    for deferred in predicates {
+    for (deferred, in_cache) in predicates.iter().zip(compiled_in.iter_mut()) {
         match &deferred.predicate {
             FilterPredicate::IsNull => need_null = true,
             FilterPredicate::IsNotNull => need_non_null = true,
             _ => {
                 need_non_null = true;
-                eval_one_flat(values.as_ref(), conversion, deferred, &mut dict_matches)?;
+                if !values.is_empty() {
+                    eval_one_flat(values, conversion, deferred, in_cache, &mut dict_matches)?;
+                }
             }
         }
     }
     if need_null && need_non_null {
-        out.fill(false);
-        return Ok(());
+        return Ok(DictEvalOutcome::AllFalse);
     }
-    let keys = dict.keys();
     if need_null {
-        for (i, slot) in out.iter_mut().enumerate() {
-            *slot = keys.is_null(i);
+        return Ok(DictEvalOutcome::OnlyNulls);
+    }
+    if dict_matches.is_empty() || dict_matches.iter().all(|&m| !m) {
+        return Ok(DictEvalOutcome::AllFalse);
+    }
+    if dict_matches.iter().all(|&m| m) {
+        return Ok(DictEvalOutcome::AllValid);
+    }
+    Ok(DictEvalOutcome::Lookup(dict_matches))
+}
+
+fn apply_dict_outcome<K: ArrowDictionaryKeyType>(
+    keys: &PrimitiveArray<K>,
+    outcome: &DictEvalOutcome,
+    out: &mut [bool],
+) {
+    match outcome {
+        DictEvalOutcome::AllFalse => {
+            out.fill(false);
         }
-        return Ok(());
+        DictEvalOutcome::OnlyNulls => {
+            if keys.null_count() == 0 {
+                out.fill(false);
+            } else {
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = keys.is_null(i);
+                }
+            }
+        }
+        DictEvalOutcome::AllValid => {
+            if let Some(nulls) = keys.nulls().filter(|n| n.null_count() > 0) {
+                clear_nulls(nulls, out);
+            }
+        }
+        DictEvalOutcome::Lookup(dict_matches) => {
+            let raw_keys = keys.values();
+            for (slot, &key) in out.iter_mut().zip(raw_keys.iter()) {
+                *slot = dict_matches.get(key.as_usize()).copied().unwrap_or(false);
+            }
+            if let Some(nulls) = keys.nulls().filter(|n| n.null_count() > 0) {
+                clear_nulls(nulls, out);
+            }
+        }
     }
-    let raw_keys = keys.values();
-    for (slot, &key) in out.iter_mut().zip(raw_keys.iter()) {
-        *slot = dict_matches.get(key.as_usize()).copied().unwrap_or(false);
+}
+
+/// Pre-compiled `IN`-list lookup structure cached per predicate across batches in a row group.
+#[derive(Debug)]
+enum CompiledInSet {
+    I32(OrdInSet<i32>),
+    U32(OrdInSet<u32>),
+    I64(OrdInSet<i64>),
+    U64(OrdInSet<u64>),
+    I128(OrdInSet<i128>),
+    Bytes(BytesInSet),
+}
+
+#[derive(Debug)]
+enum OrdInSet<V> {
+    Empty,
+    Small(Vec<V>),
+    Sorted {
+        set: Vec<V>,
+        bloom: Option<Box<InBloomFilter>>,
+    },
+}
+
+impl<V: OrdBloomKey> OrdInSet<V> {
+    fn compile(
+        list: &[FilterValue],
+        parse: fn(&FilterValue) -> Result<V, ArrowError>,
+    ) -> Result<Self, ArrowError> {
+        let mut targets: Vec<V> = list.iter().map(parse).collect::<Result<_, _>>()?;
+        if targets.is_empty() {
+            return Ok(Self::Empty);
+        }
+        if targets.len() <= 8 {
+            return Ok(Self::Small(targets));
+        }
+        targets.sort_unstable();
+        targets.dedup();
+        let bloom = InBloomFilter::build(&targets).map(Box::new);
+        Ok(Self::Sorted {
+            set: targets,
+            bloom,
+        })
     }
-    if let Some(nulls) = keys.nulls().filter(|n| n.null_count() > 0) {
-        clear_nulls(nulls, out);
+}
+
+#[derive(Debug)]
+enum BytesInSet {
+    Empty,
+    Small(Vec<Vec<u8>>),
+    Sorted {
+        set: Vec<Vec<u8>>,
+        min_len: usize,
+        max_len: usize,
+    },
+}
+
+impl BytesInSet {
+    fn compile<'p>(
+        list: &'p [FilterValue],
+        parse: impl Fn(&'p FilterValue) -> Result<&'p [u8], ArrowError>,
+    ) -> Result<Self, ArrowError> {
+        let mut targets: Vec<Vec<u8>> = list
+            .iter()
+            .map(|v| parse(v).map(<[u8]>::to_vec))
+            .collect::<Result<_, _>>()?;
+        if targets.is_empty() {
+            return Ok(Self::Empty);
+        }
+        if targets.len() <= 8 {
+            return Ok(Self::Small(targets));
+        }
+        targets.sort_unstable();
+        targets.dedup();
+        let mut min_len = usize::MAX;
+        let mut max_len = 0_usize;
+        for target in &targets {
+            min_len = min_len.min(target.len());
+            max_len = max_len.max(target.len());
+        }
+        Ok(Self::Sorted {
+            set: targets,
+            min_len,
+            max_len,
+        })
     }
-    Ok(())
+}
+
+trait CachedOrdKey: OrdBloomKey + Sized {
+    fn wrap_in_set(set: OrdInSet<Self>) -> CompiledInSet;
+    fn unwrap_in_set(compiled: &CompiledInSet) -> Option<&OrdInSet<Self>>;
+}
+
+impl CachedOrdKey for i32 {
+    fn wrap_in_set(set: OrdInSet<Self>) -> CompiledInSet {
+        CompiledInSet::I32(set)
+    }
+    fn unwrap_in_set(compiled: &CompiledInSet) -> Option<&OrdInSet<Self>> {
+        match compiled {
+            CompiledInSet::I32(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+impl CachedOrdKey for u32 {
+    fn wrap_in_set(set: OrdInSet<Self>) -> CompiledInSet {
+        CompiledInSet::U32(set)
+    }
+    fn unwrap_in_set(compiled: &CompiledInSet) -> Option<&OrdInSet<Self>> {
+        match compiled {
+            CompiledInSet::U32(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+impl CachedOrdKey for i64 {
+    fn wrap_in_set(set: OrdInSet<Self>) -> CompiledInSet {
+        CompiledInSet::I64(set)
+    }
+    fn unwrap_in_set(compiled: &CompiledInSet) -> Option<&OrdInSet<Self>> {
+        match compiled {
+            CompiledInSet::I64(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+impl CachedOrdKey for u64 {
+    fn wrap_in_set(set: OrdInSet<Self>) -> CompiledInSet {
+        CompiledInSet::U64(set)
+    }
+    fn unwrap_in_set(compiled: &CompiledInSet) -> Option<&OrdInSet<Self>> {
+        match compiled {
+            CompiledInSet::U64(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+impl CachedOrdKey for i128 {
+    fn wrap_in_set(set: OrdInSet<Self>) -> CompiledInSet {
+        CompiledInSet::I128(set)
+    }
+    fn unwrap_in_set(compiled: &CompiledInSet) -> Option<&OrdInSet<Self>> {
+        match compiled {
+            CompiledInSet::I128(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+fn get_or_compile_ord_in<'a, V: CachedOrdKey>(
+    in_cache: &'a mut Option<CompiledInSet>,
+    list: &[FilterValue],
+    parse: fn(&FilterValue) -> Result<V, ArrowError>,
+) -> Result<&'a OrdInSet<V>, ArrowError> {
+    let needs_build = in_cache
+        .as_ref()
+        .is_none_or(|c| V::unwrap_in_set(c).is_none());
+    if needs_build {
+        *in_cache = Some(V::wrap_in_set(OrdInSet::compile(list, parse)?));
+    }
+    let Some(compiled) = in_cache.as_ref().and_then(V::unwrap_in_set) else {
+        return Err(ArrowError::InvalidFilter {
+            reason: "internal error: compiled IN-list cache type mismatch".to_owned(),
+        });
+    };
+    Ok(compiled)
+}
+
+fn get_or_compile_bytes_in<'a, 'p>(
+    in_cache: &'a mut Option<CompiledInSet>,
+    list: &'p [FilterValue],
+    parse: impl Fn(&'p FilterValue) -> Result<&'p [u8], ArrowError>,
+) -> Result<&'a BytesInSet, ArrowError> {
+    if !matches!(in_cache, Some(CompiledInSet::Bytes(_))) {
+        *in_cache = Some(CompiledInSet::Bytes(BytesInSet::compile(list, parse)?));
+    }
+    let Some(CompiledInSet::Bytes(compiled)) = in_cache.as_ref() else {
+        return Err(ArrowError::InvalidFilter {
+            reason: "internal error: compiled byte IN-list cache type mismatch".to_owned(),
+        });
+    };
+    Ok(compiled)
 }
 
 fn eval_null_predicate(array: &dyn Array, pred: &FilterPredicate, out: &mut [bool]) -> bool {
@@ -223,6 +523,7 @@ fn eval_one_flat(
     array: &dyn Array,
     conversion: LeafConversion,
     deferred: &DeferredPredicate,
+    in_cache: &mut Option<CompiledInSet>,
     out: &mut [bool],
 ) -> Result<(), ArrowError> {
     let pred = &deferred.predicate;
@@ -234,13 +535,13 @@ fn eval_one_flat(
     macro_rules! prim {
         ($ty:ty, $parse:expr) => {{
             let (vals, nulls) = downcast_prim::<$ty>(array)?;
-            eval_ord_slice(vals, nulls, pred, $parse, out)
+            eval_ord_slice(vals, nulls, pred, $parse, in_cache, out)
         }};
     }
     macro_rules! prim_mapped {
         ($ty:ty, $map:expr, $parse:expr) => {{
             let (vals, nulls) = downcast_prim::<$ty>(array)?;
-            eval_ord_mapped(vals, nulls, pred, $map, $parse, out)
+            eval_ord_mapped(vals, nulls, pred, $map, $parse, in_cache, out)
         }};
     }
     match array.data_type() {
@@ -283,27 +584,32 @@ fn eval_one_flat(
             }
         }
         DataType::Float16 | DataType::Float32 | DataType::Float64 => {
-            eval_float_typed(array, pred, float_order, out)
+            eval_float_typed(array, pred, float_order, in_cache, out)
         }
-        DataType::Utf8 => eval_generic_bytes::<arrow_array::types::Utf8Type>(array, pred, out),
+        DataType::Utf8 => {
+            eval_generic_bytes::<arrow_array::types::Utf8Type>(array, pred, in_cache, out)
+        }
         DataType::LargeUtf8 => {
-            eval_generic_bytes::<arrow_array::types::LargeUtf8Type>(array, pred, out)
+            eval_generic_bytes::<arrow_array::types::LargeUtf8Type>(array, pred, in_cache, out)
         }
         DataType::Utf8View => {
-            eval_byte_view_array::<arrow_array::types::StringViewType>(array, pred, out)
+            eval_byte_view_array::<arrow_array::types::StringViewType>(array, pred, in_cache, out)
         }
-        DataType::Binary => eval_generic_bytes::<arrow_array::types::BinaryType>(array, pred, out),
+        DataType::Binary => {
+            eval_generic_bytes::<arrow_array::types::BinaryType>(array, pred, in_cache, out)
+        }
         DataType::LargeBinary => {
-            eval_generic_bytes::<arrow_array::types::LargeBinaryType>(array, pred, out)
+            eval_generic_bytes::<arrow_array::types::LargeBinaryType>(array, pred, in_cache, out)
         }
         DataType::BinaryView => {
-            eval_byte_view_array::<arrow_array::types::BinaryViewType>(array, pred, out)
+            eval_byte_view_array::<arrow_array::types::BinaryViewType>(array, pred, in_cache, out)
         }
         DataType::FixedSizeBinary(width) => {
             let expected_len = usize::try_from(*width).unwrap_or(0);
             eval_bytes_array::<FixedSizeBinaryArray>(
                 array,
                 pred,
+                in_cache,
                 out,
                 FixedSizeBinaryArray::value,
                 |v| parse_fixed_bytes(v, expected_len),
@@ -357,6 +663,7 @@ fn downcast_prim<T: ArrowPrimitiveType>(
 /// 2,048-bit (256-byte) single-word 2-bit blocked bloom filter for large `IN` sets.
 /// Both probe bits live in one `u64` word (at most one L1D load); every hit is verified
 /// by exact `binary_search` so false positives never affect results.
+#[derive(Debug)]
 struct InBloomFilter {
     words: [u64; 32],
 }
@@ -457,28 +764,22 @@ impl OrdBloomKey for i128 {
     }
 }
 
-enum ParsedOrdPred<V> {
+enum ParsedOrdPred<'a, V> {
     Eq(V),
     NotEq(V),
     Lt(V),
     LtEq(V),
     Gt(V),
     GtEq(V),
-    Between {
-        low: V,
-        high: V,
-    },
-    InSmall(Vec<V>),
-    InSorted {
-        set: Vec<V>,
-        bloom: Option<Box<InBloomFilter>>,
-    },
+    Between { low: V, high: V },
+    In(&'a OrdInSet<V>),
 }
 
-fn parse_ord_pred<V: OrdBloomKey>(
+fn parse_ord_pred<'a, V: CachedOrdKey>(
     pred: &FilterPredicate,
     parse: fn(&FilterValue) -> Result<V, ArrowError>,
-) -> Result<Option<ParsedOrdPred<V>>, ArrowError> {
+    in_cache: &'a mut Option<CompiledInSet>,
+) -> Result<Option<ParsedOrdPred<'a, V>>, ArrowError> {
     Ok(match pred {
         FilterPredicate::Eq(v) => Some(ParsedOrdPred::Eq(parse(v)?)),
         FilterPredicate::NotEq(v) => Some(ParsedOrdPred::NotEq(parse(v)?)),
@@ -490,20 +791,9 @@ fn parse_ord_pred<V: OrdBloomKey>(
             low: parse(low)?,
             high: parse(high)?,
         }),
-        FilterPredicate::In(list) => {
-            let mut targets: Vec<V> = list.iter().map(parse).collect::<Result<_, _>>()?;
-            if targets.len() <= 8 {
-                Some(ParsedOrdPred::InSmall(targets))
-            } else {
-                targets.sort_unstable();
-                targets.dedup();
-                let bloom = InBloomFilter::build(&targets).map(Box::new);
-                Some(ParsedOrdPred::InSorted {
-                    set: targets,
-                    bloom,
-                })
-            }
-        }
+        FilterPredicate::In(list) => Some(ParsedOrdPred::In(get_or_compile_ord_in(
+            in_cache, list, parse,
+        )?)),
         FilterPredicate::IsNull | FilterPredicate::IsNotNull => None,
         FilterPredicate::StartsWith { .. }
         | FilterPredicate::EndsWith { .. }
@@ -522,7 +812,7 @@ fn parse_ord_pred<V: OrdBloomKey>(
 }
 
 #[inline(never)]
-fn eval_ord_slice_op<V: OrdBloomKey>(vals: &[V], op: &ParsedOrdPred<V>, out: &mut [bool]) {
+fn eval_ord_slice_op<V: OrdBloomKey>(vals: &[V], op: &ParsedOrdPred<'_, V>, out: &mut [bool]) {
     match op {
         ParsedOrdPred::Eq(t) => apply_slice_mask(vals, out, |x| x == *t),
         ParsedOrdPred::NotEq(t) => apply_slice_mask(vals, out, |x| x != *t),
@@ -535,7 +825,10 @@ fn eval_ord_slice_op<V: OrdBloomKey>(vals: &[V], op: &ParsedOrdPred<V>, out: &mu
             let hi = *high;
             apply_slice_mask(vals, out, |x| x >= lo && x <= hi);
         }
-        ParsedOrdPred::InSmall(set) => {
+        ParsedOrdPred::In(OrdInSet::Empty) => {
+            out.fill(false);
+        }
+        ParsedOrdPred::In(OrdInSet::Small(set)) => {
             apply_slice_mask(vals, out, |x| {
                 let mut hit = false;
                 for &t in set {
@@ -544,7 +837,7 @@ fn eval_ord_slice_op<V: OrdBloomKey>(vals: &[V], op: &ParsedOrdPred<V>, out: &mu
                 hit
             });
         }
-        ParsedOrdPred::InSorted { set, bloom } => {
+        ParsedOrdPred::In(OrdInSet::Sorted { set, bloom }) => {
             let lo = set[0];
             let hi = set[set.len() - 1];
             if let Some(bloom) = bloom {
@@ -564,15 +857,16 @@ fn eval_ord_slice_op<V: OrdBloomKey>(vals: &[V], op: &ParsedOrdPred<V>, out: &mu
 }
 
 #[inline(never)]
-fn eval_ord_slice<V: OrdBloomKey>(
+fn eval_ord_slice<V: CachedOrdKey>(
     vals: &[V],
     nulls: Option<&NullBuffer>,
     pred: &FilterPredicate,
     parse: fn(&FilterValue) -> Result<V, ArrowError>,
+    in_cache: &mut Option<CompiledInSet>,
     out: &mut [bool],
 ) -> Result<(), ArrowError> {
     let out = &mut out[..vals.len()];
-    let Some(parsed) = parse_ord_pred(pred, parse)? else {
+    let Some(parsed) = parse_ord_pred(pred, parse, in_cache)? else {
         return Ok(());
     };
     eval_ord_slice_op(vals, &parsed, out);
@@ -583,17 +877,18 @@ fn eval_ord_slice<V: OrdBloomKey>(
 }
 
 #[inline(never)]
-fn eval_ord_mapped<T: Copy, W: OrdBloomKey + Default>(
+fn eval_ord_mapped<T: Copy, W: CachedOrdKey + Default>(
     vals: &[T],
     nulls: Option<&NullBuffer>,
     pred: &FilterPredicate,
     map: impl Fn(T) -> W,
     parse: fn(&FilterValue) -> Result<W, ArrowError>,
+    in_cache: &mut Option<CompiledInSet>,
     out: &mut [bool],
 ) -> Result<(), ArrowError> {
     const CHUNK: usize = 256;
     let out = &mut out[..vals.len()];
-    let Some(parsed) = parse_ord_pred(pred, parse)? else {
+    let Some(parsed) = parse_ord_pred(pred, parse, in_cache)? else {
         return Ok(());
     };
     let mut buf = [W::default(); CHUNK];
@@ -613,6 +908,7 @@ fn eval_ord_mapped<T: Copy, W: OrdBloomKey + Default>(
 fn eval_generic_bytes<T: ByteArrayType>(
     array: &dyn Array,
     pred: &FilterPredicate,
+    in_cache: &mut Option<CompiledInSet>,
     out: &mut [bool],
 ) -> Result<(), ArrowError> {
     let Some(arr) = array.as_any().downcast_ref::<GenericByteArray<T>>() else {
@@ -626,6 +922,7 @@ fn eval_generic_bytes<T: ByteArrayType>(
         arr.values().as_slice(),
         arr.nulls(),
         pred,
+        in_cache,
         out,
     )
 }
@@ -637,6 +934,7 @@ fn eval_byte_offsets<'a, O: OffsetSizeTrait>(
     data: &'a [u8],
     nulls: Option<&'a NullBuffer>,
     pred: &'a FilterPredicate,
+    in_cache: &mut Option<CompiledInSet>,
     out: &mut [bool],
 ) -> Result<(), ArrowError> {
     eval_bytes_core(
@@ -649,6 +947,7 @@ fn eval_byte_offsets<'a, O: OffsetSizeTrait>(
         },
         pred,
         parse_byte_array,
+        in_cache,
         out,
     )
 }
@@ -656,6 +955,7 @@ fn eval_byte_offsets<'a, O: OffsetSizeTrait>(
 fn eval_byte_view_array<T: ByteViewType>(
     array: &dyn Array,
     pred: &FilterPredicate,
+    in_cache: &mut Option<CompiledInSet>,
     out: &mut [bool],
 ) -> Result<(), ArrowError> {
     let Some(arr) = array.as_any().downcast_ref::<GenericByteViewArray<T>>() else {
@@ -668,6 +968,7 @@ fn eval_byte_view_array<T: ByteViewType>(
         arr.nulls(),
         |i| arr.value(i).as_ref(),
         pred,
+        in_cache,
         out,
     )
 }
@@ -697,6 +998,7 @@ fn eval_byte_view_core<'a>(
     nulls: Option<&'a NullBuffer>,
     get: impl Fn(usize) -> &'a [u8],
     pred: &'a FilterPredicate,
+    in_cache: &mut Option<CompiledInSet>,
     out: &mut [bool],
 ) -> Result<(), ArrowError> {
     let out = &mut out[..views.len()];
@@ -732,7 +1034,15 @@ fn eval_byte_view_core<'a>(
             eval_byte_view_contains(views, nulls, &get, needle, out);
             Ok(())
         }
-        _ => eval_bytes_core(views.len(), nulls, get, pred, parse_byte_array, out),
+        _ => eval_bytes_core(
+            views.len(),
+            nulls,
+            get,
+            pred,
+            parse_byte_array,
+            in_cache,
+            out,
+        ),
     }
 }
 
@@ -911,6 +1221,7 @@ fn eval_byte_view_contains<'a>(
 fn eval_bytes_array<'a, A: Array + 'static>(
     array: &'a dyn Array,
     pred: &'a FilterPredicate,
+    in_cache: &mut Option<CompiledInSet>,
     out: &mut [bool],
     get: impl Fn(&'a A, usize) -> &'a [u8],
     parse: impl Fn(&'a FilterValue) -> Result<&'a [u8], ArrowError>,
@@ -920,7 +1231,15 @@ fn eval_bytes_array<'a, A: Array + 'static>(
             reason: format!("unexpected byte array type {}", array.data_type()),
         });
     };
-    eval_bytes_core(arr.len(), arr.nulls(), |i| get(arr, i), pred, parse, out)
+    eval_bytes_core(
+        arr.len(),
+        arr.nulls(),
+        |i| get(arr, i),
+        pred,
+        parse,
+        in_cache,
+        out,
+    )
 }
 
 fn eval_bytes_core<'a>(
@@ -929,6 +1248,7 @@ fn eval_bytes_core<'a>(
     get: impl Fn(usize) -> &'a [u8],
     pred: &'a FilterPredicate,
     parse: impl Fn(&'a FilterValue) -> Result<&'a [u8], ArrowError>,
+    in_cache: &mut Option<CompiledInSet>,
     out: &mut [bool],
 ) -> Result<(), ArrowError> {
     let has_nulls = nulls.is_some_and(|n| n.null_count() > 0);
@@ -941,6 +1261,43 @@ fn eval_bytes_core<'a>(
         }
         FilterPredicate::NotEq(v) if parse(v)?.is_empty() => {
             apply_mask(len, has_nulls, is_null, |i| !get(i).is_empty(), out);
+            return Ok(());
+        }
+        FilterPredicate::In(list) => {
+            let compiled = get_or_compile_bytes_in(in_cache, list, parse)?;
+            match compiled {
+                BytesInSet::Empty => out[..len].fill(false),
+                BytesInSet::Small(targets) => apply_mask(
+                    len,
+                    has_nulls,
+                    is_null,
+                    |i| {
+                        let v = get(i);
+                        targets.iter().any(|t| t.as_slice() == v)
+                    },
+                    out,
+                ),
+                BytesInSet::Sorted {
+                    set,
+                    min_len,
+                    max_len,
+                } => {
+                    let lo = *min_len;
+                    let hi = *max_len;
+                    apply_mask(
+                        len,
+                        has_nulls,
+                        is_null,
+                        |i| {
+                            let v = get(i);
+                            v.len() >= lo
+                                && v.len() <= hi
+                                && set.binary_search_by(|t| t.as_slice().cmp(v)).is_ok()
+                        },
+                        out,
+                    );
+                }
+            }
             return Ok(());
         }
         _ => {}
@@ -1262,6 +1619,7 @@ fn eval_float_typed(
     array: &dyn Array,
     pred: &FilterPredicate,
     float_order: FloatOrder,
+    in_cache: &mut Option<CompiledInSet>,
     out: &mut [bool],
 ) -> Result<(), ArrowError> {
     match (array.data_type(), float_order) {
@@ -1277,6 +1635,7 @@ fn eval_float_typed(
                 pred,
                 |v| u32::from(f16_total_order_key(v)),
                 parse_f16_total_key,
+                in_cache,
                 out,
             )
         }
@@ -1292,6 +1651,7 @@ fn eval_float_typed(
                 pred,
                 f32_total_order_key,
                 parse_f32_total_key,
+                in_cache,
                 out,
             )
         }
@@ -1307,6 +1667,7 @@ fn eval_float_typed(
                 pred,
                 f64_total_order_key,
                 parse_f64_total_key,
+                in_cache,
                 out,
             )
         }
@@ -1510,8 +1871,6 @@ fn parse_f64(v: &FilterValue) -> Result<f64, ArrowError> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use arrow_array::{
         BinaryViewArray, Float16Array, Float32Array, Float64Array, Int32Array, StringViewArray,
     };
@@ -1524,16 +1883,13 @@ mod tests {
         float_order: FloatOrder,
     ) -> Vec<bool> {
         let mut out = vec![false; array.len()];
-        eval_predicates_on_array(
-            array,
-            LeafConversion::Identity,
-            &[DeferredPredicate {
-                predicate,
-                float_order,
-            }],
-            &mut out,
-        )
-        .unwrap();
+        let mut filter = CompiledLeafFilter::new(vec![DeferredPredicate {
+            predicate,
+            float_order,
+        }]);
+        filter
+            .eval(array, LeafConversion::Identity, &mut out)
+            .unwrap();
         out
     }
 
@@ -1733,7 +2089,15 @@ mod tests {
             predicate,
             float_order: FloatOrder::Sql,
         };
-        eval_one_flat(array, LeafConversion::Identity, &deferred, &mut mask).unwrap();
+        let mut in_cache = None;
+        eval_one_flat(
+            array,
+            LeafConversion::Identity,
+            &deferred,
+            &mut in_cache,
+            &mut mask,
+        )
+        .unwrap();
         mask
     }
 
@@ -2060,5 +2424,226 @@ mod tests {
             ),
             vec![false, false, false, false, true, false, false]
         );
+    }
+
+    #[test]
+    fn compiled_leaf_filter_caches_dict_values_and_invalidates_on_new_arc() {
+        use arrow_array::StringArray;
+
+        let shared_values: Arc<dyn Array> =
+            Arc::new(StringArray::from(vec!["alpha", "beta", "gamma", "delta"]));
+        let keys_batch_1 = Int32Array::from(vec![Some(0), Some(1), None, Some(2), Some(3)]);
+        let keys_batch_2 = Int32Array::from(vec![Some(2), None, Some(0), Some(3)]);
+        let dict_1 = DictionaryArray::try_new(keys_batch_1, Arc::clone(&shared_values)).unwrap();
+        let dict_2 = DictionaryArray::try_new(keys_batch_2, Arc::clone(&shared_values)).unwrap();
+
+        // Different values Arc with swapped entry meanings (simulating fallback per-batch dicts).
+        let other_values: Arc<dyn Array> =
+            Arc::new(StringArray::from(vec!["delta", "gamma", "beta", "alpha"]));
+        let keys_batch_3 = Int32Array::from(vec![Some(0), Some(1), Some(2), Some(3)]);
+        let dict_3 = DictionaryArray::try_new(keys_batch_3, Arc::clone(&other_values)).unwrap();
+
+        let mut filter = CompiledLeafFilter::new(vec![DeferredPredicate {
+            predicate: FilterPredicate::In(vec![
+                FilterValue::ByteArray(b"alpha".to_vec()),
+                FilterValue::ByteArray(b"gamma".to_vec()),
+            ]),
+            float_order: FloatOrder::Sql,
+        }]);
+
+        let mut out_1 = vec![false; dict_1.len()];
+        filter
+            .eval(&dict_1, LeafConversion::Identity, &mut out_1)
+            .unwrap();
+        assert_eq!(out_1, vec![true, false, false, true, false]);
+        assert!(
+            filter
+                .dict_cache
+                .as_ref()
+                .is_some_and(|c| Arc::ptr_eq(&c.values, &shared_values))
+        );
+
+        let mut out_2 = vec![false; dict_2.len()];
+        filter
+            .eval(&dict_2, LeafConversion::Identity, &mut out_2)
+            .unwrap();
+        assert_eq!(out_2, vec![true, false, true, false]);
+        assert!(
+            filter
+                .dict_cache
+                .as_ref()
+                .is_some_and(|c| Arc::ptr_eq(&c.values, &shared_values))
+        );
+
+        // New Arc invalidates and recomputes for the new dictionary mapping.
+        let mut out_3 = vec![false; dict_3.len()];
+        filter
+            .eval(&dict_3, LeafConversion::Identity, &mut out_3)
+            .unwrap();
+        assert_eq!(out_3, vec![false, true, false, true]);
+        assert!(
+            filter
+                .dict_cache
+                .as_ref()
+                .is_some_and(|c| Arc::ptr_eq(&c.values, &other_values))
+        );
+    }
+
+    #[test]
+    fn compiled_leaf_filter_dict_fast_outcomes_and_empty_values() {
+        use arrow_array::StringArray;
+
+        let values: Arc<dyn Array> = Arc::new(StringArray::from(vec!["a", "b"]));
+        let keys = Int32Array::from(vec![Some(0), None, Some(1)]);
+        let dict = DictionaryArray::try_new(keys, Arc::clone(&values)).unwrap();
+
+        // AllFalse (no dictionary entry matches).
+        let mut none_filter = CompiledLeafFilter::new(vec![DeferredPredicate {
+            predicate: FilterPredicate::Eq(FilterValue::ByteArray(b"zzz".to_vec())),
+            float_order: FloatOrder::Sql,
+        }]);
+        let mut out = vec![true; dict.len()];
+        none_filter
+            .eval(&dict, LeafConversion::Identity, &mut out)
+            .unwrap();
+        assert_eq!(out, vec![false, false, false]);
+        assert!(matches!(
+            none_filter.dict_cache.as_ref().map(|c| &c.outcome),
+            Some(DictEvalOutcome::AllFalse)
+        ));
+
+        // AllValid (every dictionary entry matches, nulls still excluded).
+        let mut all_filter = CompiledLeafFilter::new(vec![DeferredPredicate {
+            predicate: FilterPredicate::IsNotNull,
+            float_order: FloatOrder::Sql,
+        }]);
+        all_filter
+            .eval(&dict, LeafConversion::Identity, &mut out)
+            .unwrap();
+        assert_eq!(out, vec![true, false, true]);
+        assert!(matches!(
+            all_filter.dict_cache.as_ref().map(|c| &c.outcome),
+            Some(DictEvalOutcome::AllValid)
+        ));
+
+        // OnlyNulls (including empty dictionary values).
+        let empty_values: Arc<dyn Array> = Arc::new(StringArray::from(Vec::<&str>::new()));
+        let all_null_keys = Int32Array::from(vec![None, None]);
+        let empty_dict = DictionaryArray::try_new(all_null_keys, empty_values).unwrap();
+        let mut null_filter = CompiledLeafFilter::new(vec![DeferredPredicate {
+            predicate: FilterPredicate::IsNull,
+            float_order: FloatOrder::Sql,
+        }]);
+        let mut null_out = vec![false; empty_dict.len()];
+        null_filter
+            .eval(&empty_dict, LeafConversion::Identity, &mut null_out)
+            .unwrap();
+        assert_eq!(null_out, vec![true, true]);
+        assert!(matches!(
+            null_filter.dict_cache.as_ref().map(|c| &c.outcome),
+            Some(DictEvalOutcome::OnlyNulls)
+        ));
+
+        // Contradiction: IS NULL AND Eq('a') -> AllFalse.
+        let mut contra = CompiledLeafFilter::new(vec![
+            DeferredPredicate {
+                predicate: FilterPredicate::IsNull,
+                float_order: FloatOrder::Sql,
+            },
+            DeferredPredicate {
+                predicate: FilterPredicate::Eq(FilterValue::ByteArray(b"a".to_vec())),
+                float_order: FloatOrder::Sql,
+            },
+        ]);
+        contra
+            .eval(&dict, LeafConversion::Identity, &mut out)
+            .unwrap();
+        assert_eq!(out, vec![false, false, false]);
+        assert!(matches!(
+            contra.dict_cache.as_ref().map(|c| &c.outcome),
+            Some(DictEvalOutcome::AllFalse)
+        ));
+    }
+
+    #[test]
+    fn compiled_leaf_filter_reuses_in_sets_across_batches_for_ints_and_bytes() {
+        use arrow_array::StringArray;
+
+        // 12-element int IN list (with duplicates) -> OrdInSet::Sorted + InBloomFilter cached.
+        let int_targets: Vec<FilterValue> = (0_i32..12)
+            .chain(0_i32..4)
+            .map(|k| FilterValue::Int32(k * 10))
+            .collect();
+        let mut int_filter = CompiledLeafFilter::new(vec![DeferredPredicate {
+            predicate: FilterPredicate::In(int_targets),
+            float_order: FloatOrder::Sql,
+        }]);
+        let b1 = Int32Array::from(vec![Some(0), Some(5), None, Some(110), Some(120)]);
+        let b2 = Int32Array::from(vec![Some(30), Some(31), Some(70)]);
+        let mut out1 = vec![false; b1.len()];
+        let mut out2 = vec![false; b2.len()];
+        int_filter
+            .eval(&b1, LeafConversion::Identity, &mut out1)
+            .unwrap();
+        assert!(matches!(
+            int_filter.compiled_in[0],
+            Some(CompiledInSet::I32(OrdInSet::Sorted { bloom: Some(_), .. }))
+        ));
+        int_filter
+            .eval(&b2, LeafConversion::Identity, &mut out2)
+            .unwrap();
+        assert_eq!(out1, vec![true, false, false, true, false]);
+        assert_eq!(out2, vec![true, false, true]);
+
+        // 12-element string IN list -> BytesInSet::Sorted with min_len/max_len cached.
+        let str_targets: Vec<FilterValue> = (0_usize..12)
+            .map(|k| FilterValue::ByteArray(format!("item-{k:02}").into_bytes()))
+            .collect();
+        let mut str_filter = CompiledLeafFilter::new(vec![DeferredPredicate {
+            predicate: FilterPredicate::In(str_targets),
+            float_order: FloatOrder::Sql,
+        }]);
+        let s1 = StringArray::from(vec![
+            Some("x"),
+            Some("item-00"),
+            None,
+            Some("item-11"),
+            Some("item-12"),
+            Some("very-long-non-matching-string"),
+        ]);
+        let s2 = StringArray::from(vec![Some("item-05"), Some("item-99")]);
+        let mut sout1 = vec![false; s1.len()];
+        let mut sout2 = vec![false; s2.len()];
+        str_filter
+            .eval(&s1, LeafConversion::Identity, &mut sout1)
+            .unwrap();
+        assert!(matches!(
+            str_filter.compiled_in[0],
+            Some(CompiledInSet::Bytes(BytesInSet::Sorted {
+                min_len: 7,
+                max_len: 7,
+                ..
+            }))
+        ));
+        str_filter
+            .eval(&s2, LeafConversion::Identity, &mut sout2)
+            .unwrap();
+        assert_eq!(sout1, vec![false, true, false, true, false, false]);
+        assert_eq!(sout2, vec![true, false]);
+
+        // Empty IN () list -> Empty fast path.
+        let mut empty_filter = CompiledLeafFilter::new(vec![DeferredPredicate {
+            predicate: FilterPredicate::In(Vec::new()),
+            float_order: FloatOrder::Sql,
+        }]);
+        let mut empty_out = vec![true; b2.len()];
+        empty_filter
+            .eval(&b2, LeafConversion::Identity, &mut empty_out)
+            .unwrap();
+        assert_eq!(empty_out, vec![false, false, false]);
+        assert!(matches!(
+            empty_filter.compiled_in[0],
+            Some(CompiledInSet::I32(OrdInSet::Empty))
+        ));
     }
 }
