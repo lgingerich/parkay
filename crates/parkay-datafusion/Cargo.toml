@@ -31,21 +31,25 @@ bytes = { workspace = true }
 datafusion-catalog = { workspace = true }
 datafusion-catalog-listing = { workspace = true }
 datafusion-common = { workspace = true }
+datafusion-common-runtime = { workspace = true }
 datafusion-datasource = { workspace = true }
+datafusion-execution = { workspace = true }
 datafusion-expr = { workspace = true }
 datafusion-physical-expr = { workspace = true }
+datafusion-physical-expr-adapter = { workspace = true }
 datafusion-physical-plan = { workspace = true }
+datafusion-pruning = { workspace = true }
 datafusion-session = { workspace = true }
 futures-util = { workspace = true }
 object_store = { workspace = true }
 parkay = { workspace = true }
 parkay-arrow = { workspace = true, features = ["async"] }
+tokio = { workspace = true }
 
 [dev-dependencies]
 datafusion = { workspace = true }
 parquet = { workspace = true, features = ["arrow"] }
 tempfile = { workspace = true }
-tokio = { workspace = true }
 
 [lints]
 workspace = true

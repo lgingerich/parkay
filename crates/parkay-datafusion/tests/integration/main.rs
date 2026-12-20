@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use arrow_array::{
     Array, Float32Array, Float64Array, Int64Array, NullArray, RecordBatch, StringArray,
+    StringViewArray,
 };
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::error::{DataFusionError, Result as DFResult};
@@ -22,7 +23,9 @@ use futures_util::TryStreamExt;
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as ObjectPath;
 use parkay_arrow::{ArrowSchemaOptions, DictionaryPolicy};
-use parkay_datafusion::{ObjectStoreReader, ParkayOptions, ParkaySource, ParkayTable};
+use parkay_datafusion::{
+    ObjectStoreReader, ParkayFormatFactory, ParkayOptions, ParkaySource, ParkayTable,
+};
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use tempfile::TempDir;
@@ -133,7 +136,7 @@ mod tests {
             .flat_map(|b| {
                 b.column(1)
                     .as_any()
-                    .downcast_ref::<StringArray>()
+                    .downcast_ref::<StringViewArray>()
                     .into_iter()
                     .flat_map(|arr| (0..arr.len()).map(|i| arr.value(i)))
             })
@@ -200,8 +203,8 @@ mod tests {
             let categories = batch
                 .column(0)
                 .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or_else(|| DataFusionError::Internal("expected StringArray".to_owned()))?;
+                .downcast_ref::<StringViewArray>()
+                .ok_or_else(|| DataFusionError::Internal("expected StringViewArray".to_owned()))?;
             let counts = batch
                 .column(1)
                 .as_any()
@@ -1431,21 +1434,26 @@ mod tests {
         Ok(())
     }
 
+    async fn explain_text(ctx: &SessionContext, sql: &str) -> DFResult<String> {
+        let batches = ctx.sql(sql).await?.collect().await?;
+        let mut text = String::new();
+        for b in &batches {
+            let col = b
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .ok_or_else(|| DataFusionError::Internal("expected StringArray".to_owned()))?;
+            for i in 0..b.num_rows() {
+                text.push_str(col.value(i));
+                text.push('\n');
+            }
+        }
+        Ok(text)
+    }
+
     #[tokio::test]
     async fn pushdown_filters_false_keeps_filter_exec_and_bypasses_parkay_filters() -> DFResult<()>
     {
-        use datafusion::common::ScalarValue;
-        use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
-        use datafusion::datasource::listing::PartitionedFile;
-        use datafusion::datasource::object_store::ObjectStoreUrl;
-        use datafusion::datasource::physical_plan::{FileScanConfigBuilder, FileSource};
-        use datafusion::datasource::source::DataSourceExec;
-        use datafusion::datasource::table_schema::TableSchema;
-        use datafusion::logical_expr::Operator;
-        use datafusion::physical_expr::PhysicalExpr;
-        use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
-        use datafusion::physical_plan::collect;
-
         let dir = TempDir::new()?;
         let file_path = dir.path().join("no_pushdown.parquet");
         let batch = make_sample_batch(
@@ -1459,41 +1467,44 @@ mod tests {
                 Some("omega"),
             ],
         )?;
-        let file_schema = batch.schema();
         write_parquet_file(&file_path, &[batch], 2)?;
 
         let ctx = SessionContext::new();
-        let options = ParkayOptions::new().with_pushdown_filters(false);
+        let options_no_pushdown = ParkayOptions::new().with_pushdown_filters(false);
+        let options_neither = ParkayOptions::new()
+            .with_pushdown_filters(false)
+            .with_pruning(false);
         let table =
-            ParkayTable::try_from_path_with_options(&ctx.state(), &file_path, options.clone())
+            ParkayTable::try_from_path_with_options(&ctx.state(), &file_path, options_no_pushdown)
                 .await?;
         ctx.register_table("t", Arc::new(table))?;
+        let table_no_prune =
+            ParkayTable::try_from_path_with_options(&ctx.state(), &file_path, options_neither)
+                .await?;
+        ctx.register_table("t_no_prune", Arc::new(table_no_prune))?;
 
-        // Verify EXPLAIN retains FilterExec and does not attach `predicate=` to DataSourceExec.
-        let explain_batches = ctx
-            .sql("EXPLAIN SELECT id FROM t WHERE id > 1 AND text LIKE '%needle%'")
-            .await?
-            .collect()
-            .await?;
-        let mut plan_text = String::new();
-        for b in &explain_batches {
-            let plan_col = b
-                .column(1)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or_else(|| DataFusionError::Internal("expected StringArray".to_owned()))?;
-            for i in 0..b.num_rows() {
-                plan_text.push_str(plan_col.value(i));
-                plan_text.push('\n');
-            }
-        }
+        let plan_text = explain_text(
+            &ctx,
+            "EXPLAIN SELECT id FROM t WHERE id > 1 AND text LIKE '%needle%'",
+        )
+        .await?;
         assert!(
             plan_text.contains("FilterExec"),
             "expected FilterExec in plan when pushdown_filters=false, got:\n{plan_text}"
         );
+
+        let no_prune_text = explain_text(
+            &ctx,
+            "EXPLAIN SELECT id FROM t_no_prune WHERE id > 1 AND text LIKE '%needle%'",
+        )
+        .await?;
         assert!(
-            !plan_text.contains("predicate="),
-            "expected no pushed-down predicate on DataSourceExec when pushdown_filters=false, got:\n{plan_text}"
+            no_prune_text.contains("FilterExec"),
+            "expected FilterExec in plan when pushdown_filters=false & pruning=false, got:\n{no_prune_text}"
+        );
+        assert!(
+            !no_prune_text.contains("predicate="),
+            "expected no pushed-down predicate on DataSourceExec when pushdown_filters=false & pruning=false, got:\n{no_prune_text}"
         );
 
         let ids = collect_i64_col(
@@ -1504,32 +1515,87 @@ mod tests {
             0,
         )?;
         assert_eq!(ids, vec![2, 3]);
+        Ok(())
+    }
 
-        // Even if a predicate is attached directly on ParkaySource with pushdown_filters(false),
-        // ParkayOpener must not apply row-level filtering internally.
-        let pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+    #[tokio::test]
+    async fn pushdown_filters_false_with_pruning_prunes_rg_without_row_eval() -> DFResult<()> {
+        use datafusion::common::ScalarValue;
+        use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::object_store::ObjectStoreUrl;
+        use datafusion::datasource::physical_plan::{FileScanConfigBuilder, FileSource};
+        use datafusion::datasource::source::DataSourceExec;
+        use datafusion::datasource::table_schema::TableSchema;
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::PhysicalExpr;
+        use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
+        use datafusion::physical_plan::collect;
+
+        let dir = TempDir::new()?;
+        let file_path = dir.path().join("prune_only.parquet");
+        let batch = make_sample_batch(
+            &[1, 2, 3, 4],
+            &[40, 30, 20, 10],
+            &["a", "b", "a", "b"],
+            &[Some("a"), Some("b"), Some("c"), Some("d")],
+        )?;
+        let file_schema = batch.schema();
+        write_parquet_file(&file_path, &[batch], 2)?;
+        let ctx = SessionContext::new();
+        let file_size = std::fs::metadata(&file_path)?.len();
+        let file_str = file_path
+            .to_str()
+            .ok_or_else(|| DataFusionError::Internal("non-UTF-8 temp path".to_owned()))?;
+
+        // `pushdown_filters=false, pruning=true` + `id = 2`: prunes RG 1 [3..4] without running
+        // Stage 4 row-level evaluation inside RG 0 [1..2], emitting `[1, 2]`.
+        let pred_rg0: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("id", 0)),
+            Operator::Eq,
+            Arc::new(Literal::new(ScalarValue::Int64(Some(2)))),
+        ));
+        let source_prune_only = ParkaySource::new(TableSchema::from(Arc::clone(&file_schema)))
+            .with_options(ParkayOptions::new().with_pushdown_filters(false))
+            .with_predicate(pred_rg0);
+        assert!(source_prune_only.exact_filter().is_none());
+        let config_prune_only = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(source_prune_only),
+        )
+        .with_file(PartitionedFile::new(file_str, file_size))
+        .with_file_compression_type(FileCompressionType::UNCOMPRESSED)
+        .build();
+        let prune_only_batches = collect(
+            DataSourceExec::from_data_source(config_prune_only),
+            ctx.task_ctx(),
+        )
+        .await?;
+        assert_eq!(collect_i64_col(&prune_only_batches, 0)?, vec![1, 2]);
+
+        // `pushdown_filters=false, pruning=false` + `id = 999`: bypasses both pruning and
+        // row-level evaluation, emitting all 4 rows.
+        let pred_miss: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
             Arc::new(Column::new("id", 0)),
             Operator::Eq,
             Arc::new(Literal::new(ScalarValue::Int64(Some(999)))),
         ));
         let source = ParkaySource::new(TableSchema::from(file_schema))
-            .with_options(options)
-            .with_predicate(pred);
+            .with_options(
+                ParkayOptions::new()
+                    .with_pushdown_filters(false)
+                    .with_pruning(false),
+            )
+            .with_predicate(pred_miss);
         assert!(source.exact_filter().is_none());
-
-        let file_size = std::fs::metadata(&file_path)?.len();
-        let file_str = file_path
-            .to_str()
-            .ok_or_else(|| DataFusionError::Internal("non-UTF-8 temp path".to_owned()))?;
         let config =
             FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source))
                 .with_file(PartitionedFile::new(file_str, file_size))
                 .with_file_compression_type(FileCompressionType::UNCOMPRESSED)
                 .build();
-        let exec = DataSourceExec::from_data_source(config);
-        let direct_batches = collect(exec, ctx.task_ctx()).await?;
+        let direct_batches =
+            collect(DataSourceExec::from_data_source(config), ctx.task_ctx()).await?;
         assert_eq!(collect_i64_col(&direct_batches, 0)?, vec![1, 2, 3, 4]);
-
         Ok(())
     }
 
@@ -1699,11 +1765,11 @@ mod tests {
         assert_eq!(collect_i64_col(&all_batches, 0)?, vec![1, 2, 3, 4, 5, 6]);
         assert_eq!(
             all_batches[0].schema().field(1).data_type(),
-            &DataType::Utf8
+            &DataType::Utf8View
         );
         assert_eq!(
             all_batches[0].schema().field(2).data_type(),
-            &DataType::Utf8
+            &DataType::Utf8View
         );
 
         // Case 2: c1 is dictionary-encoded in BOTH files, while c2 is dictionary in part-0
@@ -1751,7 +1817,7 @@ mod tests {
         );
         assert_eq!(
             filtered_batches[0].schema().field(2).data_type(),
-            &DataType::Utf8
+            &DataType::Utf8View
         );
 
         Ok(())
@@ -2242,7 +2308,7 @@ mod tests {
         let str_at = |c: usize| {
             sb.column(c)
                 .as_any()
-                .downcast_ref::<StringArray>()
+                .downcast_ref::<StringViewArray>()
                 .unwrap()
                 .value(0)
         };
@@ -2399,6 +2465,136 @@ mod tests {
             .await?;
         let empty_total: usize = empty_join.iter().map(RecordBatch::num_rows).sum();
         assert_eq!(empty_total, 0);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn parkay_format_factory_create_external_table_with_options() -> DFResult<()> {
+        use datafusion::datasource::provider::DefaultTableFactory;
+        use datafusion::execution::session_state::SessionStateBuilder;
+
+        let dir = TempDir::new()?;
+        let file_path = dir.path().join("factory.parquet");
+        let batch = make_sample_batch(
+            &[10, 20, 30],
+            &[1, 2, 3],
+            &["east", "west", "east"],
+            &[Some("alpha"), Some("beta"), Some("gamma")],
+        )?;
+        write_parquet_file(&file_path, &[batch], 2)?;
+
+        let mut state = SessionStateBuilder::new().with_default_features().build();
+        state.register_file_format(Arc::new(ParkayFormatFactory::new()), true)?;
+        state
+            .table_factories_mut()
+            .insert("PARQUET".to_owned(), Arc::new(DefaultTableFactory::new()));
+        let ctx = SessionContext::new_with_state(state);
+
+        let loc = file_path
+            .to_str()
+            .ok_or_else(|| DataFusionError::Internal("non-UTF-8 path".to_owned()))?;
+
+        // Default factory inherits `schema_force_view_types = true` (Utf8View).
+        ctx.sql(&format!(
+            "CREATE EXTERNAL TABLE ext_default STORED AS PARQUET LOCATION '{loc}'"
+        ))
+        .await?;
+        let default_batches = ctx
+            .sql("SELECT id, category FROM ext_default WHERE category = 'east' ORDER BY id")
+            .await?
+            .collect()
+            .await?;
+        assert_eq!(
+            default_batches[0].schema().field(1).data_type(),
+            &DataType::Utf8View
+        );
+        assert_eq!(collect_i64_col(&default_batches, 0)?, vec![10, 30]);
+
+        // Override `schema_force_view_types = false` via SQL OPTIONS.
+        ctx.sql(&format!(
+            "CREATE EXTERNAL TABLE ext_utf8 STORED AS PARQUET LOCATION '{loc}' \
+             OPTIONS ('format.schema_force_view_types' 'false', 'format.pushdown_filters' 'true')"
+        ))
+        .await?;
+        let utf8_batches = ctx
+            .sql("SELECT id, category FROM ext_utf8 ORDER BY id")
+            .await?
+            .collect()
+            .await?;
+        assert_eq!(
+            utf8_batches[0].schema().field(1).data_type(),
+            &DataType::Utf8
+        );
+        assert_eq!(collect_i64_col(&utf8_batches, 0)?, vec![10, 20, 30]);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn skip_metadata_resolves_conflicts_and_preserves_extensions() -> DFResult<()> {
+        use arrow_array::FixedSizeBinaryArray;
+        use arrow_schema::extension::EXTENSION_TYPE_NAME_KEY;
+        use datafusion::datasource::TableProvider;
+
+        let dir = TempDir::new()?;
+        let file_a = dir.path().join("meta-a.parquet");
+        let file_b = dir.path().join("meta-b.parquet");
+
+        let make_batch = |tag: &str, id: i64| -> DFResult<RecordBatch> {
+            let mut field_meta = HashMap::new();
+            field_meta.insert("custom_key".to_owned(), tag.to_owned());
+            field_meta.insert(EXTENSION_TYPE_NAME_KEY.to_owned(), "arrow.uuid".to_owned());
+            let mut schema_meta = HashMap::new();
+            schema_meta.insert("writer_tag".to_owned(), tag.to_owned());
+
+            let schema = Arc::new(Schema::new_with_metadata(
+                vec![
+                    Field::new("id", DataType::Int64, false),
+                    Field::new("uid", DataType::FixedSizeBinary(16), false)
+                        .with_metadata(field_meta),
+                ],
+                schema_meta,
+            ));
+            let uid = FixedSizeBinaryArray::try_from_iter(std::iter::once([1_u8; 16]))?;
+            Ok(RecordBatch::try_new(
+                schema,
+                vec![Arc::new(Int64Array::from(vec![id])), Arc::new(uid)],
+            )?)
+        };
+
+        write_parquet_file(&file_a, &[make_batch("v1", 1)?], 2)?;
+        write_parquet_file(&file_b, &[make_batch("v2", 2)?], 2)?;
+
+        let ctx = SessionContext::new();
+        // Default `skip_metadata = true` strips conflicting custom metadata while keeping
+        // `ARROW:extension:name` intact.
+        let table = ParkayTable::try_from_path(&ctx.state(), dir.path()).await?;
+        let table_schema = table.schema();
+        let uid_field = table_schema.field_with_name("uid")?;
+        assert_eq!(
+            uid_field.metadata().get(EXTENSION_TYPE_NAME_KEY),
+            Some(&"arrow.uuid".to_owned())
+        );
+        assert!(!uid_field.metadata().contains_key("custom_key"));
+        assert!(!table_schema.metadata().contains_key("writer_tag"));
+
+        ctx.register_table("ext_meta", Arc::new(table))?;
+        let batches = ctx
+            .sql("SELECT id FROM ext_meta ORDER BY id")
+            .await?
+            .collect()
+            .await?;
+        assert_eq!(collect_i64_col(&batches, 0)?, vec![1, 2]);
+
+        // With `skip_metadata = false`, conflicting schema metadata fails merge cleanly.
+        let strict_opts = ParkayOptions::new().with_skip_metadata(false);
+        let strict_res =
+            ParkayTable::try_from_path_with_options(&ctx.state(), dir.path(), strict_opts).await;
+        assert!(
+            strict_res.is_err(),
+            "expected conflicting metadata error when skip_metadata=false"
+        );
 
         Ok(())
     }

@@ -41,10 +41,14 @@ datafusion = { version = "56.0.0", default-features = false, features = ["sql", 
 datafusion-catalog = "56.0.0"
 datafusion-catalog-listing = "56.0.0"
 datafusion-common = { version = "56.0.0", default-features = false, features = ["object_store"] }
+datafusion-common-runtime = "56.0.0"
 datafusion-datasource = { version = "56.0.0", default-features = false }
+datafusion-execution = { version = "56.0.0", default-features = false }
 datafusion-expr = { version = "56.0.0", default-features = false }
 datafusion-physical-expr = { version = "56.0.0", default-features = false }
+datafusion-physical-expr-adapter = "56.0.0"
 datafusion-physical-plan = { version = "56.0.0", default-features = false }
+datafusion-pruning = "56.0.0"
 datafusion-session = { version = "56.0.0", default-features = false }
 futures-core = "0.3.31"
 futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }

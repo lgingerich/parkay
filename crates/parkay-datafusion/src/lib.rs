@@ -56,7 +56,7 @@ mod source;
 mod stats;
 mod table;
 
-pub use format::ParkayFormat;
+pub use format::{ParkayFormat, ParkayFormatFactory};
 pub use options::ParkayOptions;
 #[cfg(feature = "encryption")]
 pub use parkay_arrow::{AesKey, CryptoError, FileDecryptionProperties, KeyRetriever};
@@ -69,6 +69,7 @@ const _: () = {
     const fn movable_and_shareable<T: Send + Sync>() {}
     movable_and_shareable::<ObjectStoreReader>();
     movable_and_shareable::<ParkayFormat>();
+    movable_and_shareable::<ParkayFormatFactory>();
     movable_and_shareable::<ParkayOptions>();
     movable_and_shareable::<ParkaySource>();
     movable_and_shareable::<ParkayTable>();

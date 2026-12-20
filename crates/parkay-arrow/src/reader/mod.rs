@@ -4,7 +4,7 @@
 pub(crate) mod common;
 mod file;
 pub(crate) mod morsel;
-mod options;
+pub(crate) mod options;
 pub(crate) mod push;
 
 pub use self::file::ParquetFile;
@@ -641,11 +641,9 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
         mut decoder: RowGroupDecoder,
         mut offset_indexes: HashMap<u32, OffsetIndex>,
     ) -> Result<RowGroupDecoder, ArrowError> {
-        let to_fetch = common::plan_offset_index_fetches(
-            &self.scan.metadata,
+        let to_fetch = self.scan.plan_offset_index_fetches(
             self.scan.plan.leaf_columns(),
             rg_idx,
-            &self.scan.limits,
             &offset_indexes,
         )?;
         if !to_fetch.is_empty() {

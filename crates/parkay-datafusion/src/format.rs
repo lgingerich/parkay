@@ -1,24 +1,35 @@
-//! `DataFusion` [`FileFormat`] implementation backed by Parkay.
+//! `DataFusion` [`FileFormat`] and [`FileFormatFactory`] implementations backed by Parkay.
 
+use std::any::Any;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use arrow_schema::{DataType, FieldRef, Schema, SchemaRef};
+use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
+use arrow_schema::{DataType, FieldRef, Fields, Schema, SchemaRef};
 use async_trait::async_trait;
-use datafusion_common::{DataFusionError, Result as DFResult, Statistics};
+use datafusion_common::config::{ConfigField, TableParquetOptions};
+use datafusion_common::{
+    DEFAULT_PARQUET_EXTENSION, DataFusionError, GetExt, HashMap as DFHashMap, Result as DFResult,
+    Statistics,
+};
 use datafusion_datasource::TableSchema;
 use datafusion_datasource::file::FileSource;
 use datafusion_datasource::file_compression_type::FileCompressionType;
-use datafusion_datasource::file_format::{FileFormat, FileMeta, ensure_unique_field_names};
+use datafusion_datasource::file_format::{
+    FileFormat, FileFormatFactory, FileMeta, ensure_unique_field_names,
+};
 use datafusion_datasource::file_scan_config::{FileScanConfig, FileScanConfigBuilder};
 use datafusion_datasource::source::DataSourceExec;
+use datafusion_execution::cache::cache_manager::{
+    CachedFileMetadataEntry, FileMetadata, FileMetadataCache,
+};
 use datafusion_physical_expr::LexOrdering;
 use datafusion_physical_plan::ExecutionPlan;
 use datafusion_session::Session;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
-use object_store::path::Path as ObjectPath;
 use object_store::{ObjectMeta, ObjectStore};
-use parkay_arrow::{ArrowReaderOptions, ParquetFile};
+use parkay::metadata::{Metadata, Schema as ParquetSchema};
+use parkay_arrow::{ArrowError, ArrowReaderOptions, ParquetFile};
 
 use crate::options::ParkayOptions;
 use crate::reader::ObjectStoreReader;
@@ -27,93 +38,190 @@ use crate::stats::{
     ordering_from_parquet_file, statistics_from_parquet_file, unwrap_dictionary_type,
 };
 
-/// Maximum number of opened [`ParquetFile`] handles cached per [`ParkayFormat`] /
-/// [`ParkaySource`] instance to amortize footer I/O and Thrift decoding across
-/// `infer_schema`, `infer_stats`, parallel byte-range partitions, and repeated queries.
-const FILE_CACHE_MAX_ENTRIES: usize = 256;
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct FileCacheKey {
-    location: ObjectPath,
-    size: u64,
-    last_modified_nanos: i64,
-    e_tag: Option<String>,
-    materialize_dictionary: bool,
+/// Parkay Parquet footer + schema entry stored inside `DataFusion`'s shared
+/// [`FileMetadataCache`].
+///
+/// Caching the parsed `(Metadata, ParquetSchema)` rather than a query-specific
+/// [`ArrowSchemaPlan`](parkay_arrow::ArrowSchemaPlan) lets queries with different
+/// `ArrowReaderOptions` (such as `force_view_types`, `binary_as_string`, `int96_timezone`,
+/// or `with_schema`) share the same cached footer with zero I/O or Thrift re-parsing.
+#[derive(Debug, Clone)]
+pub(crate) struct CachedParkayMetadata {
+    metadata: Arc<Metadata>,
+    parquet_schema: Arc<ParquetSchema>,
+    memory_size: usize,
 }
 
-impl FileCacheKey {
-    fn from_meta(meta: &ObjectMeta, materialize_dictionary: bool) -> Self {
+impl CachedParkayMetadata {
+    fn from_file(file: &ParquetFile) -> Self {
+        let metadata = Arc::clone(file.metadata_arc());
+        let parquet_schema = Arc::clone(file.parquet_schema_arc());
+        let bytes = metadata
+            .memory_size()
+            .saturating_add(parquet_schema.memory_size());
+        let memory_size = usize::try_from(bytes).unwrap_or(usize::MAX);
         Self {
-            location: meta.location.clone(),
-            size: meta.size,
-            last_modified_nanos: meta.last_modified.timestamp_nanos_opt().unwrap_or(0),
-            e_tag: meta.e_tag.clone(),
-            materialize_dictionary,
+            metadata,
+            parquet_schema,
+            memory_size,
         }
     }
 }
 
-/// Bounded in-memory cache of opened [`ParquetFile`] handles shared across planning
-/// (`infer_schema` / `infer_stats`) and parallel execution (`ParkayOpener::open`).
-#[derive(Debug, Default)]
-pub(crate) struct ParquetFileCache {
-    entries: Mutex<HashMap<FileCacheKey, ParquetFile>>,
+impl FileMetadata for CachedParkayMetadata {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn memory_size(&self) -> usize {
+        self.memory_size
+    }
+
+    fn extra_info(&self) -> DFHashMap<String, String> {
+        let mut info = DFHashMap::new();
+        info.insert(
+            "row_groups".to_owned(),
+            self.metadata.row_group_count().to_string(),
+        );
+        info.insert("rows".to_owned(), self.metadata.row_count().to_string());
+        info.insert(
+            "columns".to_owned(),
+            self.parquet_schema.column_count().to_string(),
+        );
+        info
+    }
 }
 
-impl ParquetFileCache {
-    pub(crate) fn new() -> Self {
-        Self::default()
+/// Opens a [`ParquetFile`] using `DataFusion`'s shared [`FileMetadataCache`] when present,
+/// returning `(file, cache_hit)`.
+pub(crate) async fn open_parquet_file_cached(
+    reader: &mut ObjectStoreReader,
+    meta: &ObjectMeta,
+    options: &ArrowReaderOptions,
+    cache: Option<&Arc<FileMetadataCache>>,
+) -> Result<(ParquetFile, bool), ArrowError> {
+    if let Some(cache) = cache
+        && let Some(entry) = cache.get(&meta.location)
+        && entry.is_valid_for(meta)
+        && (entry.meta.e_tag.is_none() || meta.e_tag.is_none() || entry.meta.e_tag == meta.e_tag)
+        && let Some(cached) = entry
+            .file_metadata
+            .as_any()
+            .downcast_ref::<CachedParkayMetadata>()
+    {
+        let file = ParquetFile::from_parts(
+            Arc::clone(&cached.metadata),
+            Arc::clone(&cached.parquet_schema),
+            options,
+        )?;
+        return Ok((file, true));
     }
 
-    pub(crate) fn get(
-        &self,
-        meta: &ObjectMeta,
-        materialize_dictionary: bool,
-    ) -> Option<ParquetFile> {
-        let key = FileCacheKey::from_meta(meta, materialize_dictionary);
-        self.entries.lock().ok()?.get(&key).cloned()
+    let file = ParquetFile::open_async(reader, options).await?;
+    if let Some(cache) = cache {
+        let cached = Arc::new(CachedParkayMetadata::from_file(&file));
+        cache.put(
+            &meta.location,
+            CachedFileMetadataEntry::new(meta.clone(), cached),
+        );
+    }
+    Ok((file, false))
+}
+
+/// [`FileFormatFactory`] creating [`ParkayFormat`] instances for SQL `CREATE EXTERNAL TABLE`
+/// and `ListingTable` registration under the `"parquet"` extension.
+#[derive(Debug, Default, Clone)]
+pub struct ParkayFormatFactory {
+    options: Option<ParkayOptions>,
+    table_options: Option<TableParquetOptions>,
+}
+
+impl ParkayFormatFactory {
+    /// Creates a new [`ParkayFormatFactory`] inheriting session `TableParquetOptions`.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            options: None,
+            table_options: None,
+        }
     }
 
-    pub(crate) fn insert(
+    /// Creates a new [`ParkayFormatFactory`] using `options` as the default base options.
+    #[must_use]
+    pub const fn new_with_options(options: ParkayOptions) -> Self {
+        Self {
+            options: Some(options),
+            table_options: None,
+        }
+    }
+
+    /// Creates a new [`ParkayFormatFactory`] with customized `DataFusion`
+    /// [`TableParquetOptions`].
+    #[must_use]
+    pub const fn new_with_table_options(options: TableParquetOptions) -> Self {
+        Self {
+            options: None,
+            table_options: Some(options),
+        }
+    }
+}
+
+impl FileFormatFactory for ParkayFormatFactory {
+    fn create(
         &self,
-        meta: &ObjectMeta,
-        materialize_dictionary: bool,
-        file: ParquetFile,
-    ) {
-        let Ok(mut guard) = self.entries.lock() else {
-            return;
+        state: &dyn Session,
+        format_options: &HashMap<String, String>,
+    ) -> DFResult<Arc<dyn FileFormat>> {
+        let parquet_options = match &self.table_options {
+            None => {
+                let mut table_options = state.default_table_options();
+                for (k, v) in format_options {
+                    if let Some(rem) = k.strip_prefix("format.") {
+                        table_options.parquet.set(rem, v)?;
+                    } else if k.starts_with("execution.") {
+                        // Mirror `TableOptions::set`: ignore execution-scoped options here.
+                    } else {
+                        table_options.set(k, v)?;
+                    }
+                }
+                table_options.parquet
+            }
+            Some(base) => {
+                let mut parquet_options = base.clone();
+                for (k, v) in format_options {
+                    let key = k.strip_prefix("format.").unwrap_or(k);
+                    parquet_options.set(key, v)?;
+                }
+                parquet_options
+            }
         };
-        if guard.len() >= FILE_CACHE_MAX_ENTRIES {
-            guard.clear();
-        }
-        guard.insert(FileCacheKey::from_meta(meta, materialize_dictionary), file);
+        let options = match &self.options {
+            Some(base) => {
+                let mut merged = base.clone();
+                if !format_options.is_empty() {
+                    merged = merged.with_table_parquet_options(&parquet_options);
+                }
+                merged
+            }
+            None => ParkayOptions::from_table_parquet_options(&parquet_options),
+        };
+        Ok(Arc::new(ParkayFormat::new().with_options(options)))
     }
 
-    pub(crate) async fn get_or_open(
-        &self,
-        reader: &mut ObjectStoreReader,
-        meta: &ObjectMeta,
-        options: &ArrowReaderOptions,
-        materialize_dictionary: bool,
-    ) -> Result<ParquetFile, parkay_arrow::ArrowError> {
-        self.get_or_open_with_hit(reader, meta, options, materialize_dictionary)
-            .await
-            .map(|(file, _)| file)
+    fn default(&self) -> Arc<dyn FileFormat> {
+        let format = match (&self.options, &self.table_options) {
+            (Some(opts), _) => ParkayFormat::new().with_options(opts.clone()),
+            (None, Some(table_opts)) => ParkayFormat::new()
+                .with_options(ParkayOptions::from_table_parquet_options(table_opts)),
+            (None, None) => ParkayFormat::new(),
+        };
+        Arc::new(format)
     }
+}
 
-    pub(crate) async fn get_or_open_with_hit(
-        &self,
-        reader: &mut ObjectStoreReader,
-        meta: &ObjectMeta,
-        options: &ArrowReaderOptions,
-        materialize_dictionary: bool,
-    ) -> Result<(ParquetFile, bool), parkay_arrow::ArrowError> {
-        if let Some(cached) = self.get(meta, materialize_dictionary) {
-            return Ok((cached, true));
-        }
-        let file = ParquetFile::open_async(reader, options).await?;
-        self.insert(meta, materialize_dictionary, file.clone());
-        Ok((file, false))
+impl GetExt for ParkayFormatFactory {
+    fn get_ext(&self) -> String {
+        DEFAULT_PARQUET_EXTENSION[1..].to_owned()
     }
 }
 
@@ -121,7 +229,6 @@ impl ParquetFileCache {
 #[derive(Debug, Clone)]
 pub struct ParkayFormat {
     options: ParkayOptions,
-    file_cache: Arc<ParquetFileCache>,
 }
 
 impl Default for ParkayFormat {
@@ -136,15 +243,21 @@ impl ParkayFormat {
     pub fn new() -> Self {
         Self {
             options: ParkayOptions::new(),
-            file_cache: Arc::new(ParquetFileCache::new()),
         }
     }
 
-    /// Creates a new [`ParkayFormat`] with explicit [`ParkayOptions`].
+    /// Creates a new [`ParkayFormat`] configured from `DataFusion`'s [`TableParquetOptions`].
+    #[must_use]
+    pub fn from_table_parquet_options(options: &TableParquetOptions) -> Self {
+        Self {
+            options: ParkayOptions::from_table_parquet_options(options),
+        }
+    }
+
+    /// Configures explicit [`ParkayOptions`].
     #[must_use]
     pub fn with_options(mut self, options: ParkayOptions) -> Self {
         self.options = options;
-        self.file_cache = Arc::new(ParquetFileCache::new());
         self
     }
 
@@ -155,10 +268,32 @@ impl ParkayFormat {
     }
 }
 
+/// Strips schema-level and field-level metadata while preserving Arrow extension type
+/// metadata (`ARROW:extension:name` and `ARROW:extension:metadata`).
+fn clear_non_extension_metadata(schema: &Schema) -> Schema {
+    let fields: Fields = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            let metadata: HashMap<String, String> = field
+                .metadata()
+                .iter()
+                .filter(|(key, _)| {
+                    key.as_str() == EXTENSION_TYPE_NAME_KEY
+                        || key.as_str() == EXTENSION_TYPE_METADATA_KEY
+                })
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            Arc::new(field.as_ref().clone().with_metadata(metadata))
+        })
+        .collect();
+    Schema::new(fields)
+}
+
 #[async_trait]
 impl FileFormat for ParkayFormat {
     fn get_ext(&self) -> String {
-        ".parquet".to_owned()
+        DEFAULT_PARQUET_EXTENSION.to_owned()
     }
 
     fn get_ext_with_compression(
@@ -192,19 +327,23 @@ impl FileFormat for ParkayFormat {
 
         let concurrency = usize::from(state.config_options().execution.meta_fetch_concurrency);
         let reader_options = self.options.reader_options().clone();
-        let file_cache = Arc::clone(&self.file_cache);
+        let file_metadata_cache = state.runtime_env().cache_manager.get_file_metadata_cache();
 
         let mut schemas: Vec<Schema> = stream::iter(sorted)
             .map(|object| {
                 let store = Arc::clone(store);
                 let reader_options = reader_options.clone();
-                let file_cache = Arc::clone(&file_cache);
+                let cache = Arc::clone(&file_metadata_cache);
                 async move {
                     let mut reader = ObjectStoreReader::from_meta(store, &object);
-                    let file = file_cache
-                        .get_or_open(&mut reader, &object, &reader_options, false)
-                        .await
-                        .map_err(parkay_err_to_df)?;
+                    let (file, _) = open_parquet_file_cached(
+                        &mut reader,
+                        &object,
+                        &reader_options,
+                        Some(&cache),
+                    )
+                    .await
+                    .map_err(parkay_err_to_df)?;
                     Ok::<Schema, DataFusionError>(file.arrow_schema().as_ref().clone())
                 }
             })
@@ -219,55 +358,71 @@ impl FileFormat for ParkayFormat {
 
         reconcile_schemas_for_merge(&mut schemas);
 
-        let merged = Schema::try_merge(schemas)?;
+        let merged = if self.options.skip_metadata() {
+            Schema::try_merge(schemas.iter().map(clear_non_extension_metadata))?
+        } else {
+            Schema::try_merge(schemas)?
+        };
         Ok(Arc::new(merged))
     }
 
     async fn infer_stats(
         &self,
-        _state: &dyn Session,
+        state: &dyn Session,
         store: &Arc<dyn ObjectStore>,
         table_schema: SchemaRef,
         object: &ObjectMeta,
     ) -> DFResult<Statistics> {
         let mut reader = ObjectStoreReader::from_meta(Arc::clone(store), object);
-        let file = self
-            .file_cache
-            .get_or_open(&mut reader, object, self.options.reader_options(), false)
-            .await
-            .map_err(parkay_err_to_df)?;
+        let cache = state.runtime_env().cache_manager.get_file_metadata_cache();
+        let (file, _) = open_parquet_file_cached(
+            &mut reader,
+            object,
+            self.options.reader_options(),
+            Some(&cache),
+        )
+        .await
+        .map_err(parkay_err_to_df)?;
         Ok(statistics_from_parquet_file(&file, &table_schema))
     }
 
     async fn infer_ordering(
         &self,
-        _state: &dyn Session,
+        state: &dyn Session,
         store: &Arc<dyn ObjectStore>,
         table_schema: SchemaRef,
         object: &ObjectMeta,
     ) -> DFResult<Option<LexOrdering>> {
         let mut reader = ObjectStoreReader::from_meta(Arc::clone(store), object);
-        let file = self
-            .file_cache
-            .get_or_open(&mut reader, object, self.options.reader_options(), false)
-            .await
-            .map_err(parkay_err_to_df)?;
+        let cache = state.runtime_env().cache_manager.get_file_metadata_cache();
+        let (file, _) = open_parquet_file_cached(
+            &mut reader,
+            object,
+            self.options.reader_options(),
+            Some(&cache),
+        )
+        .await
+        .map_err(parkay_err_to_df)?;
         Ok(ordering_from_parquet_file(&file, &table_schema))
     }
 
     async fn infer_stats_and_ordering(
         &self,
-        _state: &dyn Session,
+        state: &dyn Session,
         store: &Arc<dyn ObjectStore>,
         table_schema: SchemaRef,
         object: &ObjectMeta,
     ) -> DFResult<FileMeta> {
         let mut reader = ObjectStoreReader::from_meta(Arc::clone(store), object);
-        let file = self
-            .file_cache
-            .get_or_open(&mut reader, object, self.options.reader_options(), false)
-            .await
-            .map_err(parkay_err_to_df)?;
+        let cache = state.runtime_env().cache_manager.get_file_metadata_cache();
+        let (file, _) = open_parquet_file_cached(
+            &mut reader,
+            object,
+            self.options.reader_options(),
+            Some(&cache),
+        )
+        .await
+        .map_err(parkay_err_to_df)?;
         let statistics = statistics_from_parquet_file(&file, &table_schema);
         let ordering = ordering_from_parquet_file(&file, &table_schema);
         Ok(FileMeta::new(statistics).with_ordering(ordering))
@@ -275,15 +430,21 @@ impl FileFormat for ParkayFormat {
 
     async fn create_physical_plan(
         &self,
-        _state: &dyn Session,
+        state: &dyn Session,
         conf: FileScanConfig,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
-        if conf.file_source().downcast_ref::<ParkaySource>().is_some() {
-            return Ok(DataSourceExec::from_data_source(conf));
-        }
-        let source = ParkaySource::new(conf.file_source().table_schema().clone())
-            .with_options(self.options.clone())
-            .with_file_cache(Arc::clone(&self.file_cache));
+        let file_metadata_cache = state.runtime_env().cache_manager.get_file_metadata_cache();
+        let source = if let Some(existing) = conf.file_source().downcast_ref::<ParkaySource>() {
+            let mut updated = existing.clone();
+            if !updated.has_file_metadata_cache() {
+                updated = updated.with_file_metadata_cache(file_metadata_cache);
+            }
+            updated
+        } else {
+            ParkaySource::new(conf.file_source().table_schema().clone())
+                .with_options(self.options.clone())
+                .with_file_metadata_cache(file_metadata_cache)
+        };
         let conf = FileScanConfigBuilder::from(conf)
             .with_source(Arc::new(source))
             .build();
@@ -291,11 +452,7 @@ impl FileFormat for ParkayFormat {
     }
 
     fn file_source(&self, table_schema: TableSchema) -> Arc<dyn FileSource> {
-        Arc::new(
-            ParkaySource::new(table_schema)
-                .with_options(self.options.clone())
-                .with_file_cache(Arc::clone(&self.file_cache)),
-        )
+        Arc::new(ParkaySource::new(table_schema).with_options(self.options.clone()))
     }
 }
 

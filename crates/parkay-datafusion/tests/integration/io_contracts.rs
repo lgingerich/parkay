@@ -438,3 +438,121 @@ async fn io_zero_column_count_star_reads_metadata_only() -> DFResult<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn io_shared_file_metadata_cache_reuses_footer_across_tables() -> DFResult<()> {
+    let dir = TempDir::new()?;
+    let file_name = "shared_cache.parquet";
+    let path = dir.path().join(file_name);
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("val", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+            Arc::new(StringArray::from(vec!["a", "b", "c", "d"])),
+        ],
+    )?;
+    let props = WriterProperties::builder().build();
+    let _file_size = write_parquet(&path, &batch, props)?;
+
+    let (ctx, spy) = register_spy_table(dir.path(), file_name, ParkayOptions::new()).await?;
+    let first_open_calls = spy.snapshot().total_read_calls();
+    assert_ne!(first_open_calls, 0);
+    spy.reset();
+
+    // Opening a SECOND independent `ParkayTable` in the same `SessionContext` must hit
+    // `RuntimeEnv::cache_manager.get_file_metadata_cache()` with zero extra footer reads.
+    let url = format!("spy://bucket/{file_name}");
+    let table2 =
+        ParkayTable::try_from_path_with_options(&ctx.state(), &url, ParkayOptions::new()).await?;
+    ctx.register_table("t2", Arc::new(table2))?;
+    assert_eq!(
+        spy.snapshot().total_read_calls(),
+        0,
+        "second ParkayTable in same session should reuse shared FileMetadataCache"
+    );
+
+    // COUNT(*) on the second table should also reuse the cached metadata without I/O.
+    let batches = ctx.sql("SELECT COUNT(*) FROM t2").await?.collect().await?;
+    let count = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or_else(|| DataFusionError::Internal("expected Int64Array".to_owned()))?
+        .value(0);
+    assert_eq!(count, 4);
+    assert_eq!(spy.snapshot().total_read_calls(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn io_page_index_toggle_controls_page_pruning_bytes() -> DFResult<()> {
+    let dir = TempDir::new()?;
+    let file_name = "toggle_pages.parquet";
+    let path = dir.path().join(file_name);
+
+    let rows = 16_000_usize;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+    let id = Int64Array::from_iter_values((0..rows).map(|i| i64::try_from(i).unwrap_or(0)));
+    let payload = StringArray::from_iter_values((0..rows).map(|r| {
+        format!(
+            "toggle-row-{r:06}-padding-{:08x}-{:08x}",
+            r * 2_654_435_761,
+            r * 40503
+        )
+    }));
+    let batch = RecordBatch::try_new(schema, vec![Arc::new(id), Arc::new(payload)])?;
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(rows))
+        .set_data_page_size_limit(4 * 1024)
+        .set_data_page_row_count_limit(500)
+        .set_dictionary_enabled(false)
+        .set_compression(Compression::UNCOMPRESSED)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .set_writer_version(WriterVersion::PARQUET_2_0)
+        .build();
+    let _file_size = write_parquet(&path, &batch, props)?;
+
+    let (ctx_on, spy_on) = register_spy_table(
+        dir.path(),
+        file_name,
+        ParkayOptions::new().with_enable_page_index(true),
+    )
+    .await?;
+    spy_on.reset();
+    let res_on = ctx_on
+        .sql("SELECT payload FROM t WHERE id = 15500")
+        .await?
+        .collect()
+        .await?;
+    assert_eq!(res_on.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+    let bytes_on = spy_on.snapshot().total_bytes_fetched;
+
+    let (ctx_off, spy_off) = register_spy_table(
+        dir.path(),
+        file_name,
+        ParkayOptions::new().with_enable_page_index(false),
+    )
+    .await?;
+    spy_off.reset();
+    let res_off = ctx_off
+        .sql("SELECT payload FROM t WHERE id = 15500")
+        .await?
+        .collect()
+        .await?;
+    assert_eq!(res_off.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+    let bytes_off = spy_off.snapshot().total_bytes_fetched;
+
+    assert!(
+        bytes_on < bytes_off / 2,
+        "expected enable_page_index=true ({bytes_on} bytes) to fetch < half of enable_page_index=false ({bytes_off} bytes)"
+    );
+    Ok(())
+}

@@ -17,6 +17,7 @@ use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::file_stream::{FileOpenFuture, FileOpener};
 use datafusion_datasource::projection::{ProjectionOpener, SplitProjection};
 use datafusion_datasource::{PartitionedFile, TableSchema};
+use datafusion_execution::cache::cache_manager::FileMetadataCache;
 use datafusion_physical_expr::expressions::{Column, DynamicFilterPhysicalExpr};
 use datafusion_physical_expr::projection::ProjectionExprs;
 use datafusion_physical_expr::utils::collect_columns;
@@ -40,7 +41,7 @@ use crate::filter::{
     PostFilter, can_pushdown_filter, split_static_and_dynamic_filters,
     translate_phys_expr_to_column_filters,
 };
-use crate::format::ParquetFileCache;
+use crate::format::open_parquet_file_cached;
 use crate::options::ParkayOptions;
 use crate::reader::ObjectStoreReader;
 use crate::stats::row_group_sort_keys;
@@ -61,7 +62,7 @@ pub struct ParkaySource {
     predicate: Option<Arc<dyn PhysicalExpr>>,
     projection: SplitProjection,
     sort_order: Option<LexOrdering>,
-    file_cache: Arc<ParquetFileCache>,
+    file_metadata_cache: Option<Arc<FileMetadataCache>>,
     metrics: ExecutionPlanMetricsSet,
 }
 
@@ -77,7 +78,7 @@ impl ParkaySource {
             predicate: None,
             projection,
             sort_order: None,
-            file_cache: Arc::new(ParquetFileCache::new()),
+            file_metadata_cache: None,
             metrics: ExecutionPlanMetricsSet::new(),
         }
     }
@@ -86,13 +87,19 @@ impl ParkaySource {
     #[must_use]
     pub fn with_options(mut self, options: ParkayOptions) -> Self {
         self.options = options;
-        self.file_cache = Arc::new(ParquetFileCache::new());
         self
     }
 
-    pub(crate) fn with_file_cache(mut self, file_cache: Arc<ParquetFileCache>) -> Self {
-        self.file_cache = file_cache;
+    /// Attaches a shared `DataFusion` [`FileMetadataCache`] for footer reuse across
+    /// planning and execution.
+    #[must_use]
+    pub fn with_file_metadata_cache(mut self, cache: Arc<FileMetadataCache>) -> Self {
+        self.file_metadata_cache = Some(cache);
         self
+    }
+
+    pub(crate) const fn has_file_metadata_cache(&self) -> bool {
+        self.file_metadata_cache.is_some()
     }
 
     /// The configured [`ParkayOptions`].
@@ -132,7 +139,7 @@ impl FileSource for ParkaySource {
             file_indices: self.projection.file_indices.clone(),
             predicate: self.predicate.clone(),
             sort_order: self.sort_order.clone(),
-            file_cache: Arc::clone(&self.file_cache),
+            file_metadata_cache: self.file_metadata_cache.clone(),
             metrics,
         });
 
@@ -207,20 +214,25 @@ impl FileSource for ParkaySource {
         filters: Vec<Arc<dyn PhysicalExpr>>,
         _config: &ConfigOptions,
     ) -> DFResult<FilterPushdownPropagation<Arc<dyn FileSource>>> {
-        if !self.options.pushdown_filters() {
+        if !self.options.pushdown_filters() && !self.options.pruning() {
             return Ok(FilterPushdownPropagation::with_parent_pushdown_result(
                 vec![PushedDown::No; filters.len()],
             ));
         }
 
         let file_schema = self.table_schema.file_schema();
+        let exact_pushdown = self.options.pushdown_filters();
         let mut pushdown_flags = Vec::with_capacity(filters.len());
         let mut accepted = Vec::new();
 
         for filter in filters {
             if can_pushdown_filter(&filter, file_schema) {
                 accepted.push(filter);
-                pushdown_flags.push(PushedDown::Yes);
+                pushdown_flags.push(if exact_pushdown {
+                    PushedDown::Yes
+                } else {
+                    PushedDown::No
+                });
             } else {
                 pushdown_flags.push(PushedDown::No);
             }
@@ -352,7 +364,7 @@ struct ParkayOpener {
     file_indices: Vec<usize>,
     predicate: Option<Arc<dyn PhysicalExpr>>,
     sort_order: Option<LexOrdering>,
-    file_cache: Arc<ParquetFileCache>,
+    file_metadata_cache: Option<Arc<FileMetadataCache>>,
     metrics: ParkayScanMetrics,
 }
 
@@ -366,7 +378,7 @@ impl FileOpener for ParkayOpener {
         let output_file_indices = self.file_indices.clone();
         let predicate = self.predicate.clone();
         let sort_order = self.sort_order.clone();
-        let file_cache = Arc::clone(&self.file_cache);
+        let file_metadata_cache = self.file_metadata_cache.clone();
         let metrics = self.metrics.clone();
 
         Ok(async move {
@@ -385,15 +397,14 @@ impl FileOpener for ParkayOpener {
                     .with_dictionary_policy(DictionaryPolicy::Materialize);
                 reader_options = reader_options.with_schema_options(schema_options);
             }
-            let (file, cache_hit) = file_cache
-                .get_or_open_with_hit(
-                    &mut reader,
-                    &partitioned_file.object_meta,
-                    &reader_options,
-                    materialize_dict,
-                )
-                .await
-                .map_err(parkay_err_to_df)?;
+            let (file, cache_hit) = open_parquet_file_cached(
+                &mut reader,
+                &partitioned_file.object_meta,
+                &reader_options,
+                file_metadata_cache.as_ref(),
+            )
+            .await
+            .map_err(parkay_err_to_df)?;
             if cache_hit {
                 metrics.metadata_cache_hits.add(1);
             } else {
@@ -752,17 +763,19 @@ fn configure_builder_filters(
             Some((leaf_idx, value_type.clone()))
         },
     );
+    let exact_pushdown = options.pushdown_filters();
     let mut needed_table_indices = output_file_indices.to_vec();
+    let mut prune_only_indices = Vec::new();
 
-    let split = if options.pushdown_filters()
+    let split = if (exact_pushdown || options.pruning())
         && let Some(pred) = predicate
     {
-        split_and_translate_predicates(
-            pred,
-            &leaf_resolver,
-            file_schema,
-            &mut needed_table_indices,
-        )?
+        let extra_indices = if exact_pushdown {
+            &mut needed_table_indices
+        } else {
+            &mut prune_only_indices
+        };
+        split_and_translate_predicates(pred, &leaf_resolver, file_schema, extra_indices)?
     } else {
         SplitPredicates {
             static_row_filters: Vec::new(),
@@ -801,42 +814,14 @@ fn configure_builder_filters(
         &proj.table_to_stream_pos,
     );
 
-    if !classified.static_row_filters.is_empty() {
-        let row_filter = RowFilter::new(classified.static_row_filters);
-        builder = builder.with_filter(&row_filter).map_err(parkay_err_to_df)?;
-    }
-
-    if !classified.dynamic_filters.is_empty() {
-        let (dyn_row_filter, paired_dynamic) =
-            DataFusionDynamicRowFilter::new(classified.dynamic_filters, leaf_resolver);
-        builder = builder.with_dynamic_filter(Arc::new(dyn_row_filter));
-
-        // Prepend dynamic batch predicates before static ones so tightening thresholds
-        // reject rows before evaluating heavier predicates such as `LIKE`.
-        for (dyn_expr, exact_gen) in paired_dynamic {
-            if let Some(pred) = DynamicBatchPredicate::try_new(
-                Arc::clone(&dyn_expr),
-                exact_gen,
-                &proj.present_table_indices,
-                file_schema,
-            ) {
-                builder = builder.add_batch_predicate(pred);
-            } else {
-                classified.raw_dynamic_post_filters.push(dyn_expr);
-            }
-        }
-    }
-
-    for expr in classified.static_batch_exprs {
-        if let Some(pred) =
-            DataFusionBatchPredicate::try_new(&expr, &proj.present_table_indices, file_schema)
-        {
-            let pred: Arc<dyn BatchPredicate> = pred;
-            builder = builder.add_batch_predicate(pred);
-        } else {
-            classified.raw_static_post_filters.push(expr);
-        }
-    }
+    builder = attach_classified_filters(
+        builder,
+        &mut classified,
+        leaf_resolver,
+        &proj.present_table_indices,
+        file_schema,
+        exact_pushdown,
+    )?;
 
     let batch_transform = build_batch_transform(
         &projected_stream_schema,
@@ -850,6 +835,63 @@ fn configure_builder_filters(
     )?;
 
     Ok((builder, batch_transform))
+}
+
+fn attach_classified_filters(
+    mut builder: ParquetRecordBatchStreamBuilder<ObjectStoreReader>,
+    classified: &mut ClassifiedFilters,
+    leaf_resolver: LeafResolver,
+    present_table_indices: &[usize],
+    file_schema: &SchemaRef,
+    exact_pushdown: bool,
+) -> DFResult<ParquetRecordBatchStreamBuilder<ObjectStoreReader>> {
+    if !classified.static_row_filters.is_empty() {
+        let row_filter = RowFilter::new(std::mem::take(&mut classified.static_row_filters));
+        builder = builder.with_filter(&row_filter).map_err(parkay_err_to_df)?;
+    }
+
+    if !classified.dynamic_filters.is_empty() {
+        let (dyn_row_filter, paired_dynamic) = DataFusionDynamicRowFilter::new(
+            std::mem::take(&mut classified.dynamic_filters),
+            leaf_resolver,
+        );
+        builder = builder.with_dynamic_filter(Arc::new(dyn_row_filter));
+
+        if exact_pushdown {
+            // Prepend dynamic batch predicates before static ones so tightening thresholds
+            // reject rows before evaluating heavier predicates such as `LIKE`.
+            for (dyn_expr, exact_gen) in paired_dynamic {
+                if let Some(pred) = DynamicBatchPredicate::try_new(
+                    Arc::clone(&dyn_expr),
+                    exact_gen,
+                    present_table_indices,
+                    file_schema,
+                ) {
+                    builder = builder.add_batch_predicate(pred);
+                } else {
+                    classified.raw_dynamic_post_filters.push(dyn_expr);
+                }
+            }
+        }
+    }
+
+    if exact_pushdown {
+        for expr in std::mem::take(&mut classified.static_batch_exprs) {
+            if let Some(pred) =
+                DataFusionBatchPredicate::try_new(&expr, present_table_indices, file_schema)
+            {
+                let pred: Arc<dyn BatchPredicate> = pred;
+                builder = builder.add_batch_predicate(pred);
+            } else {
+                classified.raw_static_post_filters.push(expr);
+            }
+        }
+    } else {
+        classified.raw_static_post_filters.clear();
+        classified.raw_dynamic_post_filters.clear();
+    }
+
+    Ok(builder)
 }
 
 #[expect(

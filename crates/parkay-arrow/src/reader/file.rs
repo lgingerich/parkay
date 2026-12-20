@@ -12,6 +12,7 @@ use parkay::column::ReadOptions;
 use parkay::metadata::open_encrypted;
 use parkay::metadata::{Metadata, Opened, Schema as ParquetSchema, open};
 
+use super::options::FilterFlags;
 use super::{ArrowReaderOptions, ChunkReader, FileChunkReader};
 use crate::ArrowError;
 #[cfg(feature = "async")]
@@ -36,6 +37,7 @@ pub struct ParquetFile {
     plan: LazySchemaPlan,
     limits: Limits,
     read_options: ReadOptions,
+    filter_flags: FilterFlags,
 }
 
 impl ParquetFile {
@@ -145,6 +147,7 @@ impl ParquetFile {
             plan: LazySchemaPlan::new(Arc::new(plan)),
             limits: options.limits(),
             read_options: options.read_options(),
+            filter_flags: options.filter_flags(),
         })
     }
 
@@ -243,6 +246,7 @@ impl ParquetFile {
         LazySchemaPlan,
         Limits,
         ReadOptions,
+        FilterFlags,
     ) {
         (
             self.metadata,
@@ -250,6 +254,7 @@ impl ParquetFile {
             self.plan,
             self.limits,
             self.read_options,
+            self.filter_flags,
         )
     }
 }

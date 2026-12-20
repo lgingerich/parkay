@@ -34,6 +34,7 @@ use crate::ArrowError;
 use crate::array::eval::supports_arrow_eval;
 use crate::decoder::collect_chunk_page_ranges;
 use crate::metrics::ArrowReaderMetrics;
+use crate::reader::options::FilterFlags;
 use crate::schema::ArrowSchemaPlan;
 use crate::selection::{
     MorselSelection, find_covering_slice, insert_sorted_slices, row_selection_bitmask_limit,
@@ -206,6 +207,16 @@ struct ActiveRg {
     decryptors: Vec<Option<ColumnDecryptor>>,
 }
 
+/// Execution parameters shared by [`RowGroupFilterController`] and [`RowGroupFilterMachine`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FilterRunConfig {
+    pub(crate) read_options: ReadOptions,
+    pub(crate) flags: FilterFlags,
+    /// Whether caller-supplied [`BatchPredicate`](crate::BatchPredicate)s will also run in
+    /// Stage 4b (so Stage 4a must not double-count `rows_matched_pushdown`).
+    pub(crate) has_batch_predicates: bool,
+}
+
 /// Sans-I/O 4-stage row-group filter state machine reused across every row group in a file.
 pub(crate) struct RowGroupFilterMachine {
     compiled: CompiledFilter,
@@ -213,11 +224,8 @@ pub(crate) struct RowGroupFilterMachine {
     /// to batch-synchronous Stage 4b in `RowGroupDecoder` (projected, supported leaf).
     deferred: Vec<bool>,
     scratch: FilterScratch,
-    read_options: ReadOptions,
+    run_config: FilterRunConfig,
     metrics: Option<Arc<ArrowReaderMetrics>>,
-    /// Whether caller-supplied [`BatchPredicate`](crate::BatchPredicate)s will also run in
-    /// Stage 4b (so Stage 4a must not double-count `rows_matched_pushdown`).
-    has_batch_predicates: bool,
 }
 
 fn compute_deferred_flags(
@@ -253,9 +261,8 @@ pub(crate) enum RowGroupFilterController {
         static_filter: Option<RowFilter>,
         dynamic_filter: Arc<dyn DynamicRowFilter>,
         last_generation: Option<u64>,
-        read_options: ReadOptions,
+        run_config: FilterRunConfig,
         metrics: Option<Arc<ArrowReaderMetrics>>,
-        has_batch_predicates: bool,
     },
 }
 
@@ -265,9 +272,8 @@ impl RowGroupFilterController {
         dynamic_filter: Option<Arc<dyn DynamicRowFilter>>,
         plan: &ArrowSchemaPlan,
         parquet_schema: &ParquetSchema,
-        read_options: ReadOptions,
+        run_config: FilterRunConfig,
         metrics: Option<Arc<ArrowReaderMetrics>>,
-        has_batch_predicates: bool,
     ) -> Self {
         let (static_rf, machine) = match static_filter {
             Some((rf, compiled)) => (
@@ -276,9 +282,8 @@ impl RowGroupFilterController {
                     compiled,
                     plan,
                     parquet_schema,
-                    read_options,
+                    run_config,
                     metrics.clone(),
-                    has_batch_predicates,
                 )),
             ),
             None => (None, None),
@@ -290,9 +295,8 @@ impl RowGroupFilterController {
                 static_filter: static_rf,
                 dynamic_filter,
                 last_generation: None,
-                read_options,
+                run_config,
                 metrics,
-                has_batch_predicates,
             },
         }
     }
@@ -305,34 +309,25 @@ impl RowGroupFilterController {
         parquet_schema: &ParquetSchema,
         plan: &ArrowSchemaPlan,
     ) -> Result<Option<&mut RowGroupFilterMachine>, ArrowError> {
-        let (
-            machine,
-            static_filter,
-            dynamic_filter,
-            last_generation,
-            read_options,
-            metrics,
-            has_batch_predicates,
-        ) = match self {
-            Self::Static(machine) => return Ok(machine.as_mut()),
-            Self::Dynamic {
-                machine,
-                static_filter,
-                dynamic_filter,
-                last_generation,
-                read_options,
-                metrics,
-                has_batch_predicates,
-            } => (
-                machine,
-                static_filter,
-                dynamic_filter,
-                last_generation,
-                read_options,
-                metrics,
-                *has_batch_predicates,
-            ),
-        };
+        let (machine, static_filter, dynamic_filter, last_generation, run_config, metrics) =
+            match self {
+                Self::Static(machine) => return Ok(machine.as_mut()),
+                Self::Dynamic {
+                    machine,
+                    static_filter,
+                    dynamic_filter,
+                    last_generation,
+                    run_config,
+                    metrics,
+                } => (
+                    machine,
+                    static_filter,
+                    dynamic_filter,
+                    last_generation,
+                    *run_config,
+                    metrics,
+                ),
+            };
 
         let generation = dynamic_filter.generation();
         if *last_generation == Some(generation) {
@@ -358,9 +353,8 @@ impl RowGroupFilterController {
                         compiled,
                         plan,
                         parquet_schema,
-                        *read_options,
+                        run_config,
                         metrics.clone(),
-                        has_batch_predicates,
                     ));
                 }
             }
@@ -403,18 +397,16 @@ impl RowGroupFilterMachine {
         compiled: CompiledFilter,
         plan: &ArrowSchemaPlan,
         parquet_schema: &ParquetSchema,
-        read_options: ReadOptions,
+        run_config: FilterRunConfig,
         metrics: Option<Arc<ArrowReaderMetrics>>,
-        has_batch_predicates: bool,
     ) -> Self {
         let deferred = compute_deferred_flags(&compiled, plan, parquet_schema);
         Self {
             compiled,
             deferred,
             scratch: FilterScratch::new(),
-            read_options,
+            run_config,
             metrics,
-            has_batch_predicates,
         }
     }
 
@@ -541,6 +533,9 @@ impl RowGroupFilterMachine {
         limits: &Limits,
         codecs: &mut Codecs,
     ) -> Result<FilterStep, ArrowError> {
+        if !self.run_config.flags.bloom_filter_on_read() {
+            return self.begin_page_index_stage(rg, parquet_schema, limits, codecs);
+        }
         let mut seen_cols: Vec<usize> = Vec::new();
         let mut pending: Vec<BloomFetch> = Vec::new();
         let mut ranges: Vec<Range<u64>> = Vec::new();
@@ -736,6 +731,9 @@ impl RowGroupFilterMachine {
         limits: &Limits,
         codecs: &mut Codecs,
     ) -> Result<FilterStep, ArrowError> {
+        if !self.run_config.flags.page_index_pruning() {
+            return self.begin_row_level(rg, parquet_schema, limits, codecs);
+        }
         let mut cols: Vec<usize> = Vec::new();
         let mut ranges: Vec<Range<u64>> = Vec::new();
 
@@ -897,6 +895,9 @@ impl RowGroupFilterMachine {
         limits: &Limits,
         codecs: &mut Codecs,
     ) -> Result<FilterStep, ArrowError> {
+        if !self.run_config.flags.row_level_filtering() {
+            return self.finish_row_level_plan(rg);
+        }
         let mut order: Vec<usize> = self
             .compiled
             .predicates
@@ -907,28 +908,30 @@ impl RowGroupFilterMachine {
                     .then_some(pred_idx)
             })
             .collect();
-        order.sort_by_key(|&pred_idx| {
-            let compiled = &self.compiled.predicates[pred_idx];
-            let col_pos = compiled.column_pos;
-            let col_idx = self.compiled.columns[col_pos].column_index;
-            let is_variable = parquet_schema
-                .column(col_idx)
-                .is_some_and(|node| matches!(node.physical_type(), Some(PhysicalType::ByteArray)));
-            let slot = ChunkSlot {
-                row_group: 0,
-                column: col_pos as u32,
-            };
-            let compressed_size = self
-                .scratch
-                .facts
-                .location(slot)
-                .map_or(u64::MAX, Location::compressed_size);
-            (
-                compiled.predicate.eval_cost(is_variable),
-                compressed_size,
-                pred_idx,
-            )
-        });
+        if self.run_config.flags.reorder_filters() {
+            order.sort_by_key(|&pred_idx| {
+                let compiled = &self.compiled.predicates[pred_idx];
+                let col_pos = compiled.column_pos;
+                let col_idx = self.compiled.columns[col_pos].column_index;
+                let is_variable = parquet_schema.column(col_idx).is_some_and(|node| {
+                    matches!(node.physical_type(), Some(PhysicalType::ByteArray))
+                });
+                let slot = ChunkSlot {
+                    row_group: 0,
+                    column: col_pos as u32,
+                };
+                let compressed_size = self
+                    .scratch
+                    .facts
+                    .location(slot)
+                    .map_or(u64::MAX, Location::compressed_size);
+                (
+                    compiled.predicate.eval_cost(is_variable),
+                    compressed_size,
+                    pred_idx,
+                )
+            });
+        }
         rg.row_level_order = order;
         self.advance_row_level(rg, 0, parquet_schema, limits, codecs)
     }
@@ -999,7 +1002,10 @@ impl RowGroupFilterMachine {
                 }));
             }
 
-            let read_options = self.read_options.with_float_order(compiled.float_order);
+            let read_options = self
+                .run_config
+                .read_options
+                .with_float_order(compiled.float_order);
             #[cfg(feature = "encryption")]
             self.scratch.reader.begin_encrypted(
                 &chunk,
@@ -1040,11 +1046,15 @@ impl RowGroupFilterMachine {
     }
 
     fn finish_row_level_plan(&self, mut rg: ActiveRg) -> Result<FilterStep, ArrowError> {
-        let deferred_filters = collect_deferred_filters(&self.compiled, &self.deferred, &rg.states);
+        let deferred_filters = if self.run_config.flags.row_level_filtering() {
+            collect_deferred_filters(&self.compiled, &self.deferred, &rg.states)
+        } else {
+            Vec::new()
+        };
         let final_sel = RowSelectionMut::new(&mut rg.selection_bytes, rg.rg_rows_u32)?;
         if rg.stage4a_ran
             && deferred_filters.is_empty()
-            && !self.has_batch_predicates
+            && !self.run_config.has_batch_predicates
             && let Some(ref metrics) = self.metrics
         {
             metrics.record_rows_pushdown(u64::from(final_sel.selected_count()), 0);

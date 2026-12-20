@@ -596,11 +596,9 @@ impl RowGroupFetchMachine {
             );
         }
         if decoder.has_selection() {
-            let to_fetch = common::plan_offset_index_fetches(
-                &self.scan.metadata,
+            let to_fetch = self.scan.plan_offset_index_fetches(
                 self.scan.plan.leaf_columns(),
                 rg_idx,
-                &self.scan.limits,
                 &offset_indexes,
             )?;
             if !to_fetch.is_empty() {
@@ -642,13 +640,9 @@ impl RowGroupFetchMachine {
     ) -> Result<Option<FetchStep>, ArrowError> {
         let filter_cols = decoder.filter_columns();
         if decoder.has_selection() {
-            let to_fetch = common::plan_offset_index_fetches(
-                &self.scan.metadata,
-                &filter_cols,
-                rg_idx,
-                &self.scan.limits,
-                &offset_indexes,
-            )?;
+            let to_fetch =
+                self.scan
+                    .plan_offset_index_fetches(&filter_cols, rg_idx, &offset_indexes)?;
             if !to_fetch.is_empty() {
                 let (fetch_cols, fetch_ranges): (Vec<u32>, Vec<Range<u64>>) =
                     to_fetch.into_iter().unzip();
@@ -780,13 +774,9 @@ impl RowGroupFetchMachine {
         let prev_payload = match phase {
             DeferredChunkPhase::First { offset_indexes } => {
                 let payload_cols = decoder.payload_columns();
-                let to_fetch = common::plan_offset_index_fetches(
-                    &self.scan.metadata,
-                    &payload_cols,
-                    rg_idx,
-                    &self.scan.limits,
-                    &offset_indexes,
-                )?;
+                let to_fetch =
+                    self.scan
+                        .plan_offset_index_fetches(&payload_cols, rg_idx, &offset_indexes)?;
                 if !to_fetch.is_empty() {
                     let (fetch_cols, fetch_ranges): (Vec<u32>, Vec<Range<u64>>) =
                         to_fetch.into_iter().unzip();

@@ -16,13 +16,15 @@ use parkay::metadata::{
 };
 use parkay::pruning::OffsetIndex;
 
+use super::options::FilterFlags;
 use super::{DEFAULT_BATCH_SIZE, ParquetFile};
 use crate::ArrowError;
 use crate::decoder::{
     ChunkDataSource, CompiledBatchPredicate, DecoderReuse, DeferredSpan, RowGroupDecoder,
 };
 use crate::filter::pipeline::{
-    FilterStep, PendingFilter, RowGroupFilterController, RowGroupFilterPlan, check_page_index_limit,
+    FilterRunConfig, FilterStep, PendingFilter, RowGroupFilterController, RowGroupFilterPlan,
+    check_page_index_limit,
 };
 use crate::filter::{
     BatchPredicate, CompiledFilter, DeferredPredicate, DynamicRowFilter, RowFilter,
@@ -119,12 +121,14 @@ pub(crate) struct ReaderBuilderState {
     pub(crate) dynamic_filter: Option<Arc<dyn DynamicRowFilter>>,
     pub(crate) batch_predicates: Vec<Arc<dyn BatchPredicate>>,
     pub(crate) read_options: ReadOptions,
+    pub(crate) filter_flags: FilterFlags,
     pub(crate) metrics: Option<Arc<ArrowReaderMetrics>>,
 }
 
 impl ReaderBuilderState {
     pub(crate) fn from_file(file: ParquetFile) -> Self {
-        let (metadata, parquet_schema, plan, limits, read_options) = file.into_parts();
+        let (metadata, parquet_schema, plan, limits, read_options, filter_flags) =
+            file.into_parts();
         Self {
             metadata,
             parquet_schema,
@@ -138,6 +142,7 @@ impl ReaderBuilderState {
             dynamic_filter: None,
             batch_predicates: Vec::new(),
             read_options,
+            filter_flags,
             metrics: None,
         }
     }
@@ -300,9 +305,12 @@ impl ReaderBuilderState {
             self.dynamic_filter,
             &plan,
             &self.parquet_schema,
-            self.read_options,
+            FilterRunConfig {
+                read_options: self.read_options,
+                flags: self.filter_flags,
+                has_batch_predicates: !batch_predicates.is_empty(),
+            },
             self.metrics.clone(),
-            !batch_predicates.is_empty(),
         );
         Ok((
             RowGroupScanState {
@@ -312,6 +320,7 @@ impl ReaderBuilderState {
                 limits: self.limits,
                 batch_size: self.batch_size,
                 read_options: self.read_options,
+                filter_flags: self.filter_flags,
                 morsels,
                 next_morsel_pos: 0,
                 preloaded_offset_indexes,
@@ -586,9 +595,22 @@ pub(crate) struct RowGroupScanState {
     pub(crate) decoder_reuse: Option<DecoderReuse>,
     pub(crate) facts: ChunkFacts,
     pub(crate) metrics: Option<Arc<ArrowReaderMetrics>>,
+    pub(crate) filter_flags: FilterFlags,
 }
 
 impl RowGroupScanState {
+    pub(crate) fn plan_offset_index_fetches(
+        &self,
+        columns: &[u32],
+        rg_idx: u32,
+        existing: &HashMap<u32, OffsetIndex>,
+    ) -> Result<Vec<(u32, Range<u64>)>, ArrowError> {
+        if !self.filter_flags.page_index_pruning() {
+            return Ok(Vec::new());
+        }
+        plan_offset_index_fetches(&self.metadata, columns, rg_idx, &self.limits, existing)
+    }
+
     pub(crate) fn record_bytes_scanned(&self, bytes: u64) {
         if let Some(ref metrics) = self.metrics {
             metrics.record_bytes_scanned(bytes);
