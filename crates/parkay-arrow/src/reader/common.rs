@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType, SchemaRef};
@@ -29,7 +29,7 @@ use crate::filter::pipeline::{
 use crate::filter::{
     BatchPredicate, CompiledFilter, DeferredPredicate, DynamicRowFilter, RowFilter,
 };
-use crate::schema::{ArrowSchemaPlan, Projection};
+use crate::schema::{ArrowSchemaPlan, LazySchemaPlan, Projection};
 
 use crate::filter::pipeline::check_page_index_limit;
 
@@ -107,8 +107,7 @@ impl RowWindow {
 pub(crate) struct ReaderBuilderState {
     pub(crate) metadata: Arc<Metadata>,
     pub(crate) parquet_schema: Arc<ParquetSchema>,
-    pub(crate) plan: Arc<ArrowSchemaPlan>,
-    resolved_plan: OnceLock<Arc<ArrowSchemaPlan>>,
+    pub(crate) plan: LazySchemaPlan,
     pub(crate) limits: Limits,
     pub(crate) batch_size: usize,
     pub(crate) offset: usize,
@@ -128,7 +127,6 @@ impl ReaderBuilderState {
             metadata,
             parquet_schema,
             plan,
-            resolved_plan: OnceLock::new(),
             limits,
             batch_size: DEFAULT_BATCH_SIZE,
             offset: 0,
@@ -143,10 +141,9 @@ impl ReaderBuilderState {
     }
 
     pub(crate) fn apply_projection(&mut self, projection: &Projection) -> Result<(), ArrowError> {
-        let mut projected = self.plan.project(projection)?;
-        projected.resolve_dictionary_preservation(&self.metadata, &self.parquet_schema)?;
-        self.plan = Arc::new(projected);
-        self.resolved_plan = OnceLock::new();
+        self.plan = self
+            .plan
+            .project(projection, &self.metadata, &self.parquet_schema)?;
         Ok(())
     }
 
@@ -154,9 +151,9 @@ impl ReaderBuilderState {
         &mut self,
         name: impl Into<String>,
     ) -> Result<(), ArrowError> {
-        let updated = self.plan.with_row_index_column(name)?;
-        self.plan = Arc::new(updated);
-        self.resolved_plan = OnceLock::new();
+        self.plan = self
+            .plan
+            .map_virtual_column(|plan| plan.with_row_index_column(name))?;
         Ok(())
     }
 
@@ -164,9 +161,9 @@ impl ReaderBuilderState {
         &mut self,
         name: impl Into<String>,
     ) -> Result<(), ArrowError> {
-        let updated = self.plan.with_row_group_index_column(name)?;
-        self.plan = Arc::new(updated);
-        self.resolved_plan = OnceLock::new();
+        self.plan = self
+            .plan
+            .map_virtual_column(|plan| plan.with_row_group_index_column(name))?;
         Ok(())
     }
 
@@ -233,20 +230,7 @@ impl ReaderBuilderState {
     }
 
     pub(crate) fn resolved_plan(&self) -> &ArrowSchemaPlan {
-        if !self.plan.has_pending_dictionary_preserve() {
-            return &self.plan;
-        }
-        self.resolved_plan.get_or_init(|| {
-            let mut resolved = (*self.plan).clone();
-            if resolved
-                .resolve_dictionary_preservation(&self.metadata, &self.parquet_schema)
-                .is_ok()
-            {
-                Arc::new(resolved)
-            } else {
-                Arc::clone(&self.plan)
-            }
-        })
+        self.plan.resolve(&self.metadata, &self.parquet_schema)
     }
 
     pub(crate) fn arrow_schema(&self) -> &SchemaRef {
@@ -254,11 +238,19 @@ impl ReaderBuilderState {
     }
 
     pub(crate) fn field_index(&self, arrow_field_name: &str) -> Option<usize> {
-        self.plan.field_index(arrow_field_name)
+        self.plan.base().field_index(arrow_field_name)
+    }
+
+    pub(crate) fn flat_leaf_column(&self, arrow_field_name: &str) -> Option<u32> {
+        self.plan.base().flat_leaf_column(arrow_field_name)
     }
 
     pub(crate) fn flat_leaf_value_type(&self, arrow_field_name: &str) -> Option<&DataType> {
-        self.plan.flat_leaf_value_type(arrow_field_name)
+        self.plan.base().flat_leaf_value_type(arrow_field_name)
+    }
+
+    pub(crate) fn leaf_columns(&self) -> &[u32] {
+        self.plan.base().leaf_columns()
     }
 
     pub(crate) fn fmt_debug_fields(&self, ds: &mut std::fmt::DebugStruct<'_, '_>) {
@@ -272,26 +264,20 @@ impl ReaderBuilderState {
             .field("read_options", &self.read_options);
     }
 
-    pub(crate) fn into_scan_state(mut self) -> Result<RowGroupScanState, ArrowError> {
+    pub(crate) fn into_scan_state(self) -> Result<RowGroupScanState, ArrowError> {
         if self.batch_size == 0 {
             return Err(ArrowError::InvalidBatchSize {
                 batch_size: self.batch_size,
             });
         }
-        if self.plan.has_pending_dictionary_preserve() {
-            if let Some(resolved) = self.resolved_plan.into_inner() {
-                self.plan = resolved;
-            } else {
-                let mut resolved = (*self.plan).clone();
-                resolved.resolve_dictionary_preservation(&self.metadata, &self.parquet_schema)?;
-                self.plan = Arc::new(resolved);
-            }
-        }
+        let plan = self
+            .plan
+            .into_resolved(&self.metadata, &self.parquet_schema)?;
         let batch_predicates = self
             .batch_predicates
             .into_iter()
             .map(|predicate| {
-                CompiledBatchPredicate::try_new(&self.plan, &self.parquet_schema, predicate)
+                CompiledBatchPredicate::try_new(&plan, &self.parquet_schema, predicate)
             })
             .collect::<Result<Vec<_>, _>>()?;
         let (mut morsels, preloaded_offset_indexes) =
@@ -311,7 +297,7 @@ impl ReaderBuilderState {
         let filter = RowGroupFilterController::new(
             self.filter,
             self.dynamic_filter,
-            &self.plan,
+            &plan,
             &self.parquet_schema,
             self.read_options,
             self.metrics.clone(),
@@ -320,7 +306,7 @@ impl ReaderBuilderState {
         Ok(RowGroupScanState {
             metadata: self.metadata,
             parquet_schema: self.parquet_schema,
-            plan: self.plan,
+            plan,
             limits: self.limits,
             batch_size: self.batch_size,
             read_options: self.read_options,
@@ -905,6 +891,14 @@ const MAX_RANGE_BITMASK_BYTES: usize = 64 * 1024 * 1024;
 /// Lower floor for the bitmask size cap when callers configure very small `page_size_max`.
 const MIN_RANGE_BITMASK_BYTES: usize = 16 * 1024;
 
+/// Maximum permitted row-selection bitmask allocation in bytes derived from `limits`.
+#[inline]
+pub(crate) fn row_selection_bitmask_limit(limits: &Limits) -> usize {
+    usize::try_from(limits.page_size_max())
+        .unwrap_or(usize::MAX)
+        .clamp(MIN_RANGE_BITMASK_BYTES, MAX_RANGE_BITMASK_BYTES)
+}
+
 fn build_ranges_bitmask_capped(
     rg_rows_u32: u32,
     ranges: &[Range<u32>],
@@ -984,9 +978,7 @@ pub(crate) fn selection_for_morsel(
             reason: format!("row group {rg_idx} row count {rg_rows} exceeds u32::MAX"),
         });
     };
-    let max_bytes = usize::try_from(limits.page_size_max())
-        .unwrap_or(usize::MAX)
-        .clamp(MIN_RANGE_BITMASK_BYTES, MAX_RANGE_BITMASK_BYTES);
+    let max_bytes = row_selection_bitmask_limit(limits);
     sub_selection.build_bitmask(rg_rows_u32, max_bytes)
 }
 

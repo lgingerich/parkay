@@ -35,21 +35,14 @@ use crate::array::eval::supports_arrow_eval;
 use crate::decoder::collect_chunk_page_ranges;
 use crate::reader::ArrowReaderMetrics;
 use crate::reader::common::{
-    MorselSelection, find_covering_slice, insert_sorted_slices, slice_at, slice_first,
+    MorselSelection, find_covering_slice, insert_sorted_slices, row_selection_bitmask_limit,
+    slice_at, slice_first,
 };
 use crate::schema::ArrowSchemaPlan;
 
 /// Initial prefix bytes fetched when probing a pre-Parquet-2.10 Bloom filter that omits
 /// `bloom_filter_length` in column metadata.
 const BLOOM_HEADER_PROBE_BYTES: u64 = 64;
-
-/// Hard upper bound on a single row-group filter selection bitmask (64 MiB covers
-/// 536,870,912 rows per row group).
-const FILTER_BITMASK_SIZE_MAX: usize = 64 * 1024 * 1024;
-
-/// Minimum allowed filter bitmask budget (16 KiB covers 131,072 rows) so callers who set
-/// a small `Limits::page_size_max` can still filter ordinary row groups.
-const FILTER_BITMASK_SIZE_MIN: usize = 16 * 1024;
 
 /// Reusable scratch buffers for pruning and filtering row groups without per-RG allocations.
 ///
@@ -931,7 +924,7 @@ impl RowGroupFilterMachine {
                 .location(slot)
                 .map_or(u64::MAX, Location::compressed_size);
             (
-                row_level_predicate_cost(&compiled.predicate, is_variable),
+                compiled.predicate.eval_cost(is_variable),
                 compressed_size,
                 pred_idx,
             )
@@ -1178,34 +1171,6 @@ fn plan_row_level_missing_ranges(
             (!covered).then_some(range)
         })
         .collect())
-}
-
-/// Relative evaluation cost for Stage 4a predicate reordering: levels-only checks first,
-/// then fixed-width comparisons, then variable-width / `IN` checks, then pattern matching.
-fn row_level_predicate_cost(predicate: &FilterPredicate, is_variable: bool) -> u8 {
-    match predicate {
-        FilterPredicate::IsNull | FilterPredicate::IsNotNull => 0,
-        FilterPredicate::Eq(_)
-        | FilterPredicate::NotEq(_)
-        | FilterPredicate::Lt(_)
-        | FilterPredicate::LtEq(_)
-        | FilterPredicate::Gt(_)
-        | FilterPredicate::GtEq(_)
-        | FilterPredicate::Between { .. } => 1 + u8::from(is_variable),
-        FilterPredicate::In(list) => {
-            if !is_variable && list.len() <= 8 {
-                1
-            } else {
-                2
-            }
-        }
-        FilterPredicate::StartsWith { .. } | FilterPredicate::EndsWith { .. } => 3,
-        FilterPredicate::Contains { .. }
-        | FilterPredicate::Like { .. }
-        | FilterPredicate::EqIgnoreAsciiCase(_)
-        | FilterPredicate::NotEqIgnoreAsciiCase(_)
-        | FilterPredicate::InIgnoreAsciiCase(_) => 4,
-    }
 }
 
 /// Evaluates Stage 1 row-group statistics pruning (zero I/O) for a single row group,
@@ -1544,8 +1509,7 @@ fn check_filter_bitmask_limit(
     limits: &Limits,
 ) -> Result<usize, ArrowError> {
     let byte_len = (rg_rows_u32 as usize).div_ceil(8);
-    let limit =
-        (limits.page_size_max() as usize).clamp(FILTER_BITMASK_SIZE_MIN, FILTER_BITMASK_SIZE_MAX);
+    let limit = row_selection_bitmask_limit(limits);
     if byte_len > limit {
         return Err(ArrowError::InvalidRowSelection {
             reason: format!(

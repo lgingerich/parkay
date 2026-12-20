@@ -239,34 +239,12 @@ const fn is_variable_byte_type(dt: &DataType) -> bool {
     )
 }
 
-fn single_predicate_cost(deferred: &DeferredPredicate, is_variable: bool) -> u8 {
-    use crate::filter::FilterPredicate;
-
-    match &deferred.predicate {
-        FilterPredicate::IsNull | FilterPredicate::IsNotNull => 0,
-        FilterPredicate::Eq(_)
-        | FilterPredicate::NotEq(_)
-        | FilterPredicate::Lt(_)
-        | FilterPredicate::LtEq(_)
-        | FilterPredicate::Gt(_)
-        | FilterPredicate::GtEq(_)
-        | FilterPredicate::Between { .. } => u8::from(is_variable),
-        FilterPredicate::In(list) => u8::from(is_variable || list.len() > 8),
-        FilterPredicate::StartsWith { .. } | FilterPredicate::EndsWith { .. } => 1,
-        FilterPredicate::Contains { .. }
-        | FilterPredicate::Like { .. }
-        | FilterPredicate::EqIgnoreAsciiCase(_)
-        | FilterPredicate::NotEqIgnoreAsciiCase(_)
-        | FilterPredicate::InIgnoreAsciiCase(_) => 2,
-    }
-}
-
 fn deferred_filter_cost(predicates: &[DeferredPredicate], is_variable: bool) -> u8 {
     predicates
         .iter()
-        .map(|p| single_predicate_cost(p, is_variable))
+        .map(|p| p.predicate.eval_cost(is_variable))
         .min()
-        .unwrap_or(3)
+        .unwrap_or(u8::MAX)
 }
 
 /// Unified late-materialization filter plan mapping projected filter leaves to dense window
@@ -690,7 +668,7 @@ impl RowGroupDecoder {
             if let Some(leaf_pos) = leaf_pos {
                 let is_variable = is_variable_byte_type(self.plan.leaves()[leaf_pos].value_type());
                 if predicates.len() > 1 {
-                    predicates.sort_by_key(|p| single_predicate_cost(p, is_variable));
+                    predicates.sort_by_key(|p| p.predicate.eval_cost(is_variable));
                 }
                 self.deferred_plan.add_deferred_filter(leaf_pos, predicates);
             }

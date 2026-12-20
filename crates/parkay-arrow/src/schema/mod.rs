@@ -6,7 +6,7 @@ mod merge;
 mod parquet;
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Maximum nesting depth permitted during Arrow/Parquet schema tree walks (matching
 /// Parquet's `u8` level encoding ceiling).
@@ -500,6 +500,95 @@ pub struct ArrowSchemaPlan {
     leaf_columns: Vec<u32>,
     ancestor_count: usize,
     pending_dictionary_preserve: bool,
+}
+
+/// Shared lazy `DictionaryPolicy::Preserve` wrapper around [`ArrowSchemaPlan`].
+///
+/// Caches `Some(resolved)` only when dictionary inspection succeeds, so callers invoking
+/// `arrow_schema()` / `plan()` before `build()` share the resolved plan without ever
+/// masking a resolution error during [`Self::into_resolved`].
+#[derive(Debug, Clone)]
+pub(crate) struct LazySchemaPlan {
+    base: Arc<ArrowSchemaPlan>,
+    resolved: Arc<OnceLock<Option<Arc<ArrowSchemaPlan>>>>,
+}
+
+impl LazySchemaPlan {
+    pub(crate) fn new(base: Arc<ArrowSchemaPlan>) -> Self {
+        Self {
+            base,
+            resolved: Arc::new(OnceLock::new()),
+        }
+    }
+
+    pub(crate) const fn base(&self) -> &Arc<ArrowSchemaPlan> {
+        &self.base
+    }
+
+    pub(crate) fn resolve(
+        &self,
+        metadata: &Metadata,
+        parquet_schema: &ParquetSchema,
+    ) -> &ArrowSchemaPlan {
+        if !self.base.has_pending_dictionary_preserve() {
+            return &self.base;
+        }
+        self.resolved
+            .get_or_init(|| {
+                let mut resolved = (*self.base).clone();
+                resolved
+                    .resolve_dictionary_preservation(metadata, parquet_schema)
+                    .ok()
+                    .map(|()| Arc::new(resolved))
+            })
+            .as_deref()
+            .unwrap_or(&self.base)
+    }
+
+    pub(crate) fn into_resolved(
+        self,
+        metadata: &Metadata,
+        parquet_schema: &ParquetSchema,
+    ) -> Result<Arc<ArrowSchemaPlan>, ArrowError> {
+        if !self.base.has_pending_dictionary_preserve() {
+            return Ok(self.base);
+        }
+        if let Some(Some(resolved)) = self.resolved.get() {
+            return Ok(Arc::clone(resolved));
+        }
+        let mut resolved = (*self.base).clone();
+        resolved.resolve_dictionary_preservation(metadata, parquet_schema)?;
+        Ok(Arc::new(resolved))
+    }
+
+    pub(crate) fn project(
+        &self,
+        projection: &Projection,
+        metadata: &Metadata,
+        parquet_schema: &ParquetSchema,
+    ) -> Result<Self, ArrowError> {
+        // Reuse an already-resolved plan when present so projecting after inspecting
+        // `arrow_schema()` avoids re-scanning `encoding_stats`; otherwise project the
+        // unresolved base first so dictionary inspection is O(projected).
+        if let Some(Some(resolved)) = self.resolved.get() {
+            return Ok(Self::new(Arc::new(resolved.project(projection)?)));
+        }
+        let mut projected = self.base.project(projection)?;
+        projected.resolve_dictionary_preservation(metadata, parquet_schema)?;
+        Ok(Self::new(Arc::new(projected)))
+    }
+
+    pub(crate) fn map_virtual_column(
+        &self,
+        f: impl FnOnce(&ArrowSchemaPlan) -> Result<ArrowSchemaPlan, ArrowError>,
+    ) -> Result<Self, ArrowError> {
+        let source = self
+            .resolved
+            .get()
+            .and_then(Option::as_ref)
+            .unwrap_or(&self.base);
+        Ok(Self::new(Arc::new(f(source)?)))
+    }
 }
 
 impl ArrowSchemaPlan {

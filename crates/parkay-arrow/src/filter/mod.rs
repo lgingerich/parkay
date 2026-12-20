@@ -357,6 +357,35 @@ impl FilterPredicate {
     pub(crate) const fn supports_bloom(&self) -> bool {
         matches!(self, Self::Eq(_) | Self::In(_))
     }
+
+    /// Relative evaluation cost for Stage 4a / Stage 4b predicate reordering: levels-only
+    /// checks first, then fixed-width comparisons, then variable-width / `IN` checks, then
+    /// pattern matching.
+    pub(crate) const fn eval_cost(&self, is_variable: bool) -> u8 {
+        match self {
+            Self::IsNull | Self::IsNotNull => 0,
+            Self::Eq(_)
+            | Self::NotEq(_)
+            | Self::Lt(_)
+            | Self::LtEq(_)
+            | Self::Gt(_)
+            | Self::GtEq(_)
+            | Self::Between { .. } => 1 + is_variable as u8,
+            Self::In(list) => {
+                if !is_variable && list.len() <= 8 {
+                    1
+                } else {
+                    2
+                }
+            }
+            Self::StartsWith { .. } | Self::EndsWith { .. } => 3,
+            Self::Contains { .. }
+            | Self::Like { .. }
+            | Self::EqIgnoreAsciiCase(_)
+            | Self::NotEqIgnoreAsciiCase(_)
+            | Self::InIgnoreAsciiCase(_) => 4,
+        }
+    }
 }
 
 /// Target leaf column of a [`ColumnFilter`].

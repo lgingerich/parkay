@@ -290,7 +290,7 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
         let (groups, pending_ranges) = morsel::prepare_morsel_plan(
             &self.state.metadata,
             &self.state.row_selection,
-            self.state.plan.leaf_columns(),
+            self.state.leaf_columns(),
             target_rows,
             self.reader.len(),
             &self.state.limits,
@@ -329,7 +329,7 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
         }
         let classified = morsel::classify_row_groups_in_range(
             &self.state.metadata,
-            self.state.plan.leaf_columns(),
+            self.state.leaf_columns(),
             range.start,
             range.end,
             self.reader.len(),
@@ -494,7 +494,7 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
     /// `arrow_field_name`, without triggering full-schema dictionary inspection.
     #[must_use]
     pub fn flat_leaf_column(&self, arrow_field_name: &str) -> Option<u32> {
-        self.state.plan.flat_leaf_column(arrow_field_name)
+        self.state.flat_leaf_column(arrow_field_name)
     }
 
     /// Returns the underlying value [`arrow_schema::DataType`] (unwrapping any

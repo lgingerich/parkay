@@ -242,7 +242,7 @@ impl ParquetPushDecoderBuilder {
     /// `arrow_field_name`.
     #[must_use]
     pub fn flat_leaf_column(&self, arrow_field_name: &str) -> Option<u32> {
-        self.state.plan.flat_leaf_column(arrow_field_name)
+        self.state.flat_leaf_column(arrow_field_name)
     }
 
     /// Returns the underlying value [`arrow_schema::DataType`] for a top-level scalar

@@ -3,7 +3,7 @@
 
 use std::io;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use arrow_schema::{DataType, SchemaRef};
 use parkay::Limits;
@@ -16,7 +16,7 @@ use super::{ArrowReaderOptions, ChunkReader, FileChunkReader};
 use crate::ArrowError;
 #[cfg(feature = "async")]
 use crate::async_reader::AsyncFileReader;
-use crate::schema::ArrowSchemaPlan;
+use crate::schema::{ArrowSchemaPlan, LazySchemaPlan};
 
 /// Minimum valid Parquet file size: 4-byte footer length plus 4-byte magic.
 const TRAILER_SIZE: u64 = 8;
@@ -33,8 +33,7 @@ const TRAILER_SIZE: u64 = 8;
 pub struct ParquetFile {
     metadata: Arc<Metadata>,
     parquet_schema: Arc<ParquetSchema>,
-    plan: Arc<ArrowSchemaPlan>,
-    resolved_plan: Arc<OnceLock<Arc<ArrowSchemaPlan>>>,
+    plan: LazySchemaPlan,
     limits: Limits,
     read_options: ReadOptions,
 }
@@ -143,8 +142,7 @@ impl ParquetFile {
         Ok(Self {
             metadata,
             parquet_schema,
-            plan: Arc::new(plan),
-            resolved_plan: Arc::new(OnceLock::new()),
+            plan: LazySchemaPlan::new(Arc::new(plan)),
             limits: options.limits(),
             read_options: options.read_options(),
         })
@@ -188,34 +186,21 @@ impl ParquetFile {
     /// The compiled [`ArrowSchemaPlan`] for all columns in the file.
     #[must_use]
     pub fn plan(&self) -> &ArrowSchemaPlan {
-        if !self.plan.has_pending_dictionary_preserve() {
-            return &self.plan;
-        }
-        self.resolved_plan.get_or_init(|| {
-            let mut resolved = (*self.plan).clone();
-            if resolved
-                .resolve_dictionary_preservation(&self.metadata, &self.parquet_schema)
-                .is_ok()
-            {
-                Arc::new(resolved)
-            } else {
-                Arc::clone(&self.plan)
-            }
-        })
+        self.plan.resolve(&self.metadata, &self.parquet_schema)
     }
 
     /// Returns the top-level Arrow field index matching `arrow_field_name`, without
     /// triggering full-schema dictionary inspection.
     #[must_use]
     pub fn field_index(&self, arrow_field_name: &str) -> Option<usize> {
-        self.plan.field_index(arrow_field_name)
+        self.plan.base().field_index(arrow_field_name)
     }
 
     /// Returns the Parquet leaf column index for a top-level scalar Arrow field named
     /// `arrow_field_name`, without triggering full-schema dictionary inspection.
     #[must_use]
     pub fn flat_leaf_column(&self, arrow_field_name: &str) -> Option<u32> {
-        self.plan.flat_leaf_column(arrow_field_name)
+        self.plan.base().flat_leaf_column(arrow_field_name)
     }
 
     /// Returns the underlying value [`DataType`] (unwrapping any `Dictionary(_, V)`) for a
@@ -223,7 +208,7 @@ impl ParquetFile {
     /// full-schema dictionary inspection.
     #[must_use]
     pub fn flat_leaf_value_type(&self, arrow_field_name: &str) -> Option<&DataType> {
-        self.plan.flat_leaf_value_type(arrow_field_name)
+        self.plan.base().flat_leaf_value_type(arrow_field_name)
     }
 
     /// Number of row groups in this file.
@@ -255,7 +240,7 @@ impl ParquetFile {
     ) -> (
         Arc<Metadata>,
         Arc<ParquetSchema>,
-        Arc<ArrowSchemaPlan>,
+        LazySchemaPlan,
         Limits,
         ReadOptions,
     ) {
