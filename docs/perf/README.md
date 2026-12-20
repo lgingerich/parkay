@@ -57,6 +57,7 @@ Reads of milliseconds are as steady at the shorter times. Skips of tens of micro
 - [`column-read.md`](column-read.md) — Reading a column chunk: the cost sketch written before the code (page framing, decompression, levels, values), then the measurements of each piece as it was built through Step 4b (flat types, codecs, checksums, dictionaries, numeric/string/ALP encodings, optional structs, repeated lists/maps, the stack staging buffer alignment audit, and the pre-4b `src/column/` cleanup).
 - [`arrow.md`](arrow.md) — End-to-end `parkay-arrow` measurements and zero-copy boundary cost model.
 - [`fusion-experiment.md`](fusion-experiment.md) — Step 9 fusion experiment: profiling the Step 2 slice, paired A/B results on Graviton4 for fused 1-bit RLE + PLAIN spread (rejected), fused RLE bit-unpack + dictionary gather / narrow-code emit (kept on dense path: -7.0% to -52.9%), and `spread_branchless` scalar tail cleanup (kept).
+- [`writer.md`](writer.md) — Writing a Parquet file: pre-implementation cost sketch (layout, memory budget, CPU floors, per-stage expectations, acceptance targets, and planned benchmark corpus for Step 11).
 
 ## Crate evaluations
 
