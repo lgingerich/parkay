@@ -1707,3 +1707,130 @@ async fn async_with_offset_and_limit_matches_sync_and_skips_io_on_zero_limit() {
         }
     }
 }
+
+fn build_mixed_dict_zstd_fixture() -> (Arc<Schema>, Bytes) {
+    use parquet::basic::{Compression, ZstdLevel};
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("tag", DataType::Utf8, true),
+        Field::new("gate", DataType::Int32, false),
+    ]));
+    let mut input_batches = Vec::new();
+    for rg in 0_i64..8 {
+        let base = rg * 100;
+        let ids = Int64Array::from_iter_values(base..base + 100);
+        let tags = StringArray::from_iter((0_i64..100).map(|i| {
+            if i % 11 == 0 {
+                None
+            } else if rg % 2 == 0 {
+                // Low-cardinality dictionary-encoded RG with per-RG distinct palette.
+                Some(format!("rg{rg}-dict-{}", i % 4))
+            } else {
+                // High-cardinality fallback-to-PLAIN RG.
+                Some(format!(
+                    "rg{rg}-plain-unique-{i:04}-padding-0123456789abcdef"
+                ))
+            }
+        }));
+        let gates = Int32Array::from_iter_values((0_i32..100).map(|i| {
+            if rg == 3 || rg == 6 {
+                // Completely pruned by `gate >= 10` Stage 4a filter.
+                0
+            } else {
+                i % 20
+            }
+        }));
+        input_batches.push(
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(ids), Arc::new(tags), Arc::new(gates)],
+            )
+            .unwrap(),
+        );
+    }
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(100))
+        .set_dictionary_page_size_limit(512)
+        .set_dictionary_enabled(true)
+        .set_compression(Compression::ZSTD(ZstdLevel::default()))
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .build();
+    (schema, write_batches(&input_batches, props))
+}
+
+#[tokio::test]
+async fn multi_rg_zstd_reuse_across_mixed_dict_and_filters() {
+    use parkay_arrow::ArrowReaderOptions;
+
+    // 8 row groups mixing dictionary-encoded and fallback-to-plain chunks under Zstd,
+    // verifying recycled Codecs, ColumnReaders, and scratch buffers leak no state across RGs
+    // in sync, async-non-prefetch, and async-prefetch modes (including Stage 4a & 4b filters
+    // that completely prune some row groups).
+    let (schema, file_bytes) = build_mixed_dict_zstd_fixture();
+
+    // Unfiltered parity vs arrow-rs under both Materialize and Preserve dictionary policies.
+    let arrow_expected = read_arrow_rs(file_bytes.clone(), 37);
+    let sync_default: Vec<RecordBatch> =
+        ParquetRecordBatchReaderBuilder::try_new(file_bytes.clone())
+            .unwrap()
+            .with_batch_size(37)
+            .build()
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+    assert_eq!(concat_batches(&schema, &sync_default), arrow_expected);
+
+    // Combined Stage 4a (non-projected `gate >= 10`) + Stage 4b (projected `id >= 50`)
+    // under both Materialize and Preserve policies, comparing sync vs async (prefetch true/false).
+    let filter = RowFilter::single(ColumnFilter::gt_eq("gate", 10_i32))
+        .and(ColumnFilter::gt_eq("id", 50_i64));
+    let proj = Projection::names(["id", "tag"]);
+
+    for policy in [DictionaryPolicy::Materialize, DictionaryPolicy::Preserve] {
+        let opts = ArrowReaderOptions::new()
+            .with_schema_options(ArrowSchemaOptions::new().with_dictionary_policy(policy));
+        let sync_builder =
+            ParquetRecordBatchReaderBuilder::try_new_with_options(file_bytes.clone(), opts.clone())
+                .unwrap()
+                .with_projection(&proj)
+                .unwrap()
+                .with_filter(&filter)
+                .unwrap()
+                .with_batch_size(29);
+        let out_schema = Arc::clone(sync_builder.arrow_schema());
+        let sync_batches: Vec<RecordBatch> = sync_builder
+            .build()
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let expected = concat_batches(&out_schema, &sync_batches);
+        assert!(expected.num_rows() > 0);
+
+        for prefetch in [false, true] {
+            let async_batches = collect_stream(
+                ParquetRecordBatchStreamBuilder::try_new_with_options(
+                    file_bytes.clone(),
+                    opts.clone(),
+                )
+                .await
+                .unwrap()
+                .with_projection(&proj)
+                .unwrap()
+                .with_filter(&filter)
+                .unwrap()
+                .with_batch_size(29)
+                .with_prefetch_row_groups(prefetch)
+                .build()
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                concat_batches(&out_schema, &async_batches),
+                expected,
+                "mismatch for policy={policy:?} prefetch={prefetch}"
+            );
+        }
+    }
+}

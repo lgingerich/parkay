@@ -47,11 +47,13 @@ const FILTER_BITMASK_SIZE_MAX: usize = 64 * 1024 * 1024;
 const FILTER_BITMASK_SIZE_MIN: usize = 16 * 1024;
 
 /// Reusable scratch buffers for pruning and filtering row groups without per-RG allocations.
+///
+/// Decompression [`Codecs`] are borrowed from the reader's shared [`DecoderReuse`](crate::decoder::DecoderReuse)
+/// pool so filtering and row-group decoding share a single set of codec contexts.
 struct FilterScratch {
     facts: ChunkFacts,
     column_index: ColumnIndex,
     page_selection: PageSelection,
-    codecs: Codecs,
     reader: ColumnReader,
 }
 
@@ -61,7 +63,6 @@ impl FilterScratch {
             facts: ChunkFacts::new(),
             column_index: ColumnIndex::new(),
             page_selection: PageSelection::new(),
-            codecs: Codecs::new(),
             reader: ColumnReader::new(),
         }
     }
@@ -101,6 +102,7 @@ impl<'a> PendingFilter<'a> {
         fetched: Vec<Bytes>,
         parquet_schema: &ParquetSchema,
         limits: &Limits,
+        codecs: &mut Codecs,
     ) -> Result<FilterStep<'a>, ArrowError> {
         let Self {
             machine,
@@ -110,10 +112,10 @@ impl<'a> PendingFilter<'a> {
         } = self;
         match phase {
             FilterPhase::Bloom(pending) => {
-                machine.finish_bloom_stage(rg, pending, fetched, parquet_schema, limits)
+                machine.finish_bloom_stage(rg, pending, fetched, parquet_schema, limits, codecs)
             }
             FilterPhase::PageIndexes(cols) => {
-                machine.finish_page_index_stage(rg, cols, fetched, parquet_schema, limits)
+                machine.finish_page_index_stage(rg, cols, fetched, parquet_schema, limits, codecs)
             }
             FilterPhase::RowLevel {
                 pred_idx,
@@ -129,7 +131,7 @@ impl<'a> PendingFilter<'a> {
                     });
                 };
                 rg.prefetched_chunks.insert(col_idx, (chunk_start, bytes));
-                machine.advance_row_level(rg, pred_idx, parquet_schema, limits)
+                machine.advance_row_level(rg, pred_idx, parquet_schema, limits, codecs)
             }
         }
     }
@@ -390,6 +392,10 @@ impl RowGroupFilterMachine {
     /// Returns [`FilterStep::Skip`] or [`FilterStep::Done`] immediately when Stage 1 resolves
     /// the row group with zero I/O, or [`FilterStep::NeedBytes`] with the first batch of byte
     /// ranges to fetch.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal state-machine entry forwarding metadata, schema, limits, and shared codecs"
+    )]
     pub(crate) fn start(
         &mut self,
         metadata: &Metadata,
@@ -398,6 +404,7 @@ impl RowGroupFilterMachine {
         row_range: Option<Range<u32>>,
         file_len: u64,
         limits: &Limits,
+        codecs: &mut Codecs,
     ) -> Result<FilterStep<'_>, ArrowError> {
         let Some(rg_rows) = metadata.row_group_row_count(row_group_index) else {
             return Err(ArrowError::InvalidRowGroup {
@@ -474,7 +481,7 @@ impl RowGroupFilterMachine {
             #[cfg(feature = "encryption")]
             decryptors,
         };
-        self.begin_bloom_stage(rg, parquet_schema, limits)
+        self.begin_bloom_stage(rg, parquet_schema, limits, codecs)
     }
 
     fn begin_bloom_stage(
@@ -482,6 +489,7 @@ impl RowGroupFilterMachine {
         rg: ActiveRg,
         parquet_schema: &ParquetSchema,
         limits: &Limits,
+        codecs: &mut Codecs,
     ) -> Result<FilterStep<'_>, ArrowError> {
         let mut seen_cols: Vec<usize> = Vec::new();
         let mut pending: Vec<BloomFetch> = Vec::new();
@@ -553,7 +561,7 @@ impl RowGroupFilterMachine {
         }
 
         if ranges.is_empty() {
-            return self.begin_page_index_stage(rg, parquet_schema, limits);
+            return self.begin_page_index_stage(rg, parquet_schema, limits, codecs);
         }
         Ok(FilterStep::NeedBytes(PendingFilter {
             machine: self,
@@ -570,6 +578,7 @@ impl RowGroupFilterMachine {
         fetched: Vec<Bytes>,
         parquet_schema: &ParquetSchema,
         limits: &Limits,
+        codecs: &mut Codecs,
     ) -> Result<FilterStep<'_>, ArrowError> {
         if pending.len() != fetched.len() {
             return Err(ArrowError::InvalidFilter {
@@ -659,7 +668,7 @@ impl RowGroupFilterMachine {
             }));
         }
 
-        self.begin_page_index_stage(rg, parquet_schema, limits)
+        self.begin_page_index_stage(rg, parquet_schema, limits, codecs)
     }
 
     fn begin_page_index_stage(
@@ -667,6 +676,7 @@ impl RowGroupFilterMachine {
         rg: ActiveRg,
         parquet_schema: &ParquetSchema,
         limits: &Limits,
+        codecs: &mut Codecs,
     ) -> Result<FilterStep<'_>, ArrowError> {
         let mut cols: Vec<usize> = Vec::new();
         let mut ranges: Vec<Range<u64>> = Vec::new();
@@ -698,7 +708,7 @@ impl RowGroupFilterMachine {
         }
 
         if ranges.is_empty() {
-            return self.advance_row_level(rg, 0, parquet_schema, limits);
+            return self.advance_row_level(rg, 0, parquet_schema, limits, codecs);
         }
         Ok(FilterStep::NeedBytes(PendingFilter {
             machine: self,
@@ -715,6 +725,7 @@ impl RowGroupFilterMachine {
         fetched: Vec<Bytes>,
         parquet_schema: &ParquetSchema,
         limits: &Limits,
+        codecs: &mut Codecs,
     ) -> Result<FilterStep<'_>, ArrowError> {
         if fetched.len() != cols.len() * 2 {
             return Err(ArrowError::InvalidFilter {
@@ -800,7 +811,7 @@ impl RowGroupFilterMachine {
             rg.offset_indexes.insert(col_idx, oi);
         }
 
-        self.advance_row_level(rg, 0, parquet_schema, limits)
+        self.advance_row_level(rg, 0, parquet_schema, limits, codecs)
     }
 
     fn advance_row_level(
@@ -809,6 +820,7 @@ impl RowGroupFilterMachine {
         mut pred_idx: usize,
         parquet_schema: &ParquetSchema,
         limits: &Limits,
+        codecs: &mut Codecs,
     ) -> Result<FilterStep<'_>, ArrowError> {
         while pred_idx < self.compiled.predicates.len() {
             let compiled = &self.compiled.predicates[pred_idx];
@@ -866,6 +878,7 @@ impl RowGroupFilterMachine {
             self.scratch.reader.begin(&chunk, limits, read_options);
             eval_one_row_level_predicate(
                 &mut self.scratch,
+                codecs,
                 chunk_bytes,
                 col_idx,
                 &compiled.predicate,
@@ -898,6 +911,7 @@ impl RowGroupFilterMachine {
 
 fn eval_one_row_level_predicate(
     scratch: &mut FilterScratch,
+    codecs: &mut Codecs,
     chunk_bytes: ChunkBytes<'_>,
     col_idx: u32,
     predicate: &FilterPredicate,
@@ -919,13 +933,14 @@ fn eval_one_row_level_predicate(
                 check.any_selected()
             };
             if any_to_eval {
+                let mut eval_sel = RowSelectionMut::new(&mut eval_bytes, rg.rg_rows_u32)?;
                 run_column_filter(
-                    scratch,
+                    &mut scratch.reader,
+                    codecs,
                     chunk_bytes,
                     oi,
                     predicate,
-                    &mut eval_bytes,
-                    rg.rg_rows_u32,
+                    &mut eval_sel,
                     col_idx,
                 )?;
                 for ((sel_byte, &may_byte), &eval_byte) in
@@ -936,15 +951,18 @@ fn eval_one_row_level_predicate(
             }
             Ok(())
         }
-        PredicateState::EvalAllSelected => run_column_filter(
-            scratch,
-            chunk_bytes,
-            oi,
-            predicate,
-            &mut rg.selection_bytes,
-            rg.rg_rows_u32,
-            col_idx,
-        ),
+        PredicateState::EvalAllSelected => {
+            let mut sel = RowSelectionMut::new(&mut rg.selection_bytes, rg.rg_rows_u32)?;
+            run_column_filter(
+                &mut scratch.reader,
+                codecs,
+                chunk_bytes,
+                oi,
+                predicate,
+                &mut sel,
+                col_idx,
+            )
+        }
     }
 }
 
@@ -1122,29 +1140,20 @@ fn build_may_match_mask(
 }
 
 fn run_column_filter(
-    scratch: &mut FilterScratch,
+    reader: &mut ColumnReader,
+    codecs: &mut Codecs,
     bytes: ChunkBytes<'_>,
     offset_index: Option<&OffsetIndex>,
     predicate: &FilterPredicate,
-    selection_bytes: &mut [u8],
-    rg_rows_u32: u32,
+    sel: &mut RowSelectionMut<'_>,
     column_index: u32,
 ) -> Result<(), ArrowError> {
-    let mut sel = RowSelectionMut::new(selection_bytes, rg_rows_u32)?;
+    let rg_rows_u32 = sel.row_count();
     let progress = predicate.with_borrowed(|pred| {
         if let Some(oi) = offset_index {
-            scratch.reader.filter_indexed(
-                bytes,
-                &mut scratch.codecs,
-                oi,
-                u64::from(rg_rows_u32),
-                pred,
-                &mut sel,
-            )
+            reader.filter_indexed(bytes, codecs, oi, u64::from(rg_rows_u32), pred, sel)
         } else {
-            scratch
-                .reader
-                .filter(bytes, &mut scratch.codecs, pred, &mut sel)
+            reader.filter(bytes, codecs, pred, sel)
         }
     })?;
     if let Some(Stopped::MissingBytes { start, end }) = progress.stopped() {

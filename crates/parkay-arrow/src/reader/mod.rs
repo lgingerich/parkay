@@ -731,7 +731,7 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
         rg_idx: u32,
         sub_range: Option<Range<u32>>,
     ) -> Result<Option<RowGroupFilterPlan>, ArrowError> {
-        let (parquet_schema, limits, mut step) =
+        let (parquet_schema, limits, codecs, mut step) =
             match self
                 .scan
                 .start_filter(rg_idx, sub_range, self.reader.len())?
@@ -740,8 +740,9 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
                 common::FilterStart::Active {
                     parquet_schema,
                     limits,
+                    codecs,
                     step,
-                } => (parquet_schema, limits, step),
+                } => (parquet_schema, limits, codecs, step),
             };
         loop {
             match step {
@@ -750,7 +751,7 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
                     for range in pending.ranges() {
                         fetched.push(self.reader.get_bytes(range.clone())?);
                     }
-                    step = pending.feed(fetched, parquet_schema, limits)?;
+                    step = pending.feed(fetched, parquet_schema, limits, codecs)?;
                 }
                 FilterStep::Skip => return Ok(None),
                 FilterStep::Done(plan) => return Ok(Some(plan)),
@@ -840,7 +841,9 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
 
     #[inline(never)]
     fn clear_active(&mut self) {
-        self.active = None;
+        if let Some(finished) = self.active.take() {
+            self.scan.recycle_decoder(finished.decoder);
+        }
     }
 
     #[inline(never)]

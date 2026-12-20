@@ -27,7 +27,7 @@ use parkay::pruning::OffsetIndex;
 pub use self::coalesce::CoalesceConfig;
 use self::coalesce::coalesce_ranges;
 use crate::ArrowError;
-use crate::decoder::{ChunkDataSource, DeferredSpan, RowGroupDecoder};
+use crate::decoder::{ChunkDataSource, DecoderReuse, DeferredSpan, RowGroupDecoder};
 use crate::filter::pipeline::{FilterStep, RowGroupFilterPlan};
 use crate::filter::{BatchPredicate, DynamicRowFilter, RowFilter};
 use crate::reader::{ArrowReaderOptions, ChunkReader, ParquetFile, RowGroupMorsel, common, morsel};
@@ -482,6 +482,7 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
             window,
             prefetch_row_groups: self.prefetch_row_groups,
             active: None,
+            recycled_decoder: None,
             fetch_state,
         })
     }
@@ -536,6 +537,12 @@ enum ActiveRowGroup {
 }
 
 impl ActiveRowGroup {
+    fn into_decoder(self) -> RowGroupDecoder {
+        match self {
+            Self::Direct { decoder, .. } | Self::Deferred { decoder, .. } => decoder,
+        }
+    }
+
     fn next_batch(&mut self, batch_size: usize) -> Result<Option<RecordBatch>, ArrowError> {
         match self {
             Self::Direct { decoder, fetched } => decoder.next_batch(fetched, batch_size),
@@ -582,6 +589,7 @@ pub struct ParquetRecordBatchStream<R: AsyncFileReader + 'static> {
     window: common::RowWindow,
     prefetch_row_groups: bool,
     active: Option<Box<ActiveRowGroup>>,
+    recycled_decoder: Option<DecoderReuse>,
     fetch_state: FetchState<R>,
 }
 
@@ -613,9 +621,12 @@ impl<R: AsyncFileReader + 'static> ParquetRecordBatchStream<R> {
     /// yielding batches, overlapping I/O for row group `i + 1` with CPU decoding of `i`.
     fn drive_prefetch_nonblocking(&mut self, cx: &mut Context<'_>) {
         let mut fut = match std::mem::replace(&mut self.fetch_state, FetchState::Done) {
-            FetchState::Idle(fetcher) => {
+            FetchState::Idle(mut fetcher) => {
                 if fetcher.scan.next_morsel_pos >= fetcher.scan.morsels.len() {
                     return;
+                }
+                if let Some(reuse) = self.recycled_decoder.take() {
+                    fetcher.scan.give_decoder_reuse(reuse);
                 }
                 Box::pin(fetch_next_row_group(fetcher, None))
             }
@@ -638,6 +649,7 @@ impl<R: AsyncFileReader + 'static> ParquetRecordBatchStream<R> {
     /// Transitions the stream to a permanently stopped state after an error.
     fn fail(&mut self) {
         self.active = None;
+        self.recycled_decoder = None;
         self.fetch_state = FetchState::Done;
     }
 
@@ -692,7 +704,9 @@ impl<R: AsyncFileReader + 'static> Stream for ParquetRecordBatchStream<R> {
                         continue;
                     }
                     Ok(None) => {
-                        this.active = None;
+                        if let Some(finished) = this.active.take() {
+                            this.recycled_decoder = Some(finished.into_decoder().into_reuse());
+                        }
                     }
                     Err(err) => {
                         this.fail();
@@ -703,7 +717,10 @@ impl<R: AsyncFileReader + 'static> Stream for ParquetRecordBatchStream<R> {
 
             match std::mem::replace(&mut this.fetch_state, FetchState::Done) {
                 FetchState::Done => return Poll::Ready(None),
-                FetchState::Idle(fetcher) => {
+                FetchState::Idle(mut fetcher) => {
+                    if let Some(reuse) = this.recycled_decoder.take() {
+                        fetcher.scan.give_decoder_reuse(reuse);
+                    }
                     this.fetch_state =
                         FetchState::InFlight(Box::pin(fetch_next_row_group(fetcher, row_budget)));
                 }
@@ -927,6 +944,7 @@ async fn fetch_two_phase_deferred_row_group<R: AsyncFileReader>(
     drop(filter_fetched);
 
     if spans.is_empty() {
+        fetcher.scan.recycle_decoder(decoder);
         return Ok(None);
     }
 
@@ -960,14 +978,15 @@ async fn run_filter_machine<R: AsyncFileReader>(
     sub_range: Option<Range<u32>>,
 ) -> Result<Option<RowGroupFilterPlan>, ArrowError> {
     let file_len = fetcher.reader.len();
-    let (parquet_schema, limits, mut step) =
+    let (parquet_schema, limits, codecs, mut step) =
         match fetcher.scan.start_filter(rg_idx, sub_range, file_len)? {
             common::FilterStart::Unfiltered(plan) => return Ok(Some(plan)),
             common::FilterStart::Active {
                 parquet_schema,
                 limits,
+                codecs,
                 step,
-            } => (parquet_schema, limits, step),
+            } => (parquet_schema, limits, codecs, step),
         };
     loop {
         match step {
@@ -975,7 +994,7 @@ async fn run_filter_machine<R: AsyncFileReader>(
                 let buffers =
                     fetch_coalesced(&mut fetcher.reader, pending.ranges(), fetcher.coalesce)
                         .await?;
-                step = pending.feed(buffers, parquet_schema, limits)?;
+                step = pending.feed(buffers, parquet_schema, limits, codecs)?;
             }
             FilterStep::Skip => return Ok(None),
             FilterStep::Done(plan) => return Ok(Some(plan)),

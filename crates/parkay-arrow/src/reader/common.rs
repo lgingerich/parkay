@@ -10,7 +10,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use bytes::Bytes;
 use parkay::Limits;
-use parkay::column::{ChunkBytes, ReadOptions, RowSelectionMut};
+use parkay::column::{ChunkBytes, Codecs, ReadOptions, RowSelectionMut};
 use parkay::metadata::{
     ChunkFacts, ChunkSlot, Columns, Metadata, PageIndexLocations, Request, Schema as ParquetSchema,
 };
@@ -19,7 +19,7 @@ use parkay::pruning::OffsetIndex;
 use super::morsel::RowGroupMorsel;
 use super::{DEFAULT_BATCH_SIZE, ParquetFile};
 use crate::ArrowError;
-use crate::decoder::{CompiledBatchPredicate, RowGroupDecoder};
+use crate::decoder::{CompiledBatchPredicate, DecoderReuse, RowGroupDecoder};
 use crate::filter::pipeline::{FilterStep, RowGroupFilterController, RowGroupFilterPlan};
 use crate::filter::{
     BatchPredicate, CompiledFilter, DeferredPredicate, DynamicRowFilter, RowFilter,
@@ -242,6 +242,8 @@ impl ReaderBuilderState {
             preloaded_offset_indexes,
             filter,
             batch_predicates,
+            decoder_reuse: None,
+            facts: ChunkFacts::new(),
         })
     }
 }
@@ -254,6 +256,7 @@ pub(crate) enum FilterStart<'a> {
     Active {
         parquet_schema: &'a ParquetSchema,
         limits: &'a Limits,
+        codecs: &'a mut Codecs,
         step: FilterStep<'a>,
     },
 }
@@ -273,9 +276,26 @@ pub(crate) struct RowGroupScanState {
     pub(crate) preloaded_offset_indexes: HashMap<(u32, u32), OffsetIndex>,
     pub(crate) filter: RowGroupFilterController,
     pub(crate) batch_predicates: Vec<CompiledBatchPredicate>,
+    pub(crate) decoder_reuse: Option<DecoderReuse>,
+    pub(crate) facts: ChunkFacts,
 }
 
 impl RowGroupScanState {
+    pub(crate) fn recycle_decoder(&mut self, decoder: RowGroupDecoder) {
+        self.decoder_reuse = Some(decoder.into_reuse());
+    }
+
+    #[cfg(feature = "async")]
+    pub(crate) fn give_decoder_reuse(&mut self, reuse: DecoderReuse) {
+        if self
+            .decoder_reuse
+            .as_ref()
+            .is_none_or(|existing| existing.readers_len() < reuse.readers_len())
+        {
+            self.decoder_reuse = Some(reuse);
+        }
+    }
+
     pub(crate) fn next_morsel(&mut self) -> Option<ResolvedMorsel> {
         let morsel = self.morsels.get(self.next_morsel_pos).cloned()?;
         self.next_morsel_pos += 1;
@@ -303,6 +323,10 @@ impl RowGroupScanState {
                 ..RowGroupFilterPlan::default()
             }));
         };
+        let codecs = &mut self
+            .decoder_reuse
+            .get_or_insert_with(DecoderReuse::new)
+            .codecs;
         let step = filter.start(
             &self.metadata,
             &self.parquet_schema,
@@ -310,10 +334,12 @@ impl RowGroupScanState {
             sub_range,
             file_len,
             &self.limits,
+            codecs,
         )?;
         Ok(FilterStart::Active {
             parquet_schema: &self.parquet_schema,
             limits: &self.limits,
+            codecs,
             step,
         })
     }
@@ -326,6 +352,7 @@ impl RowGroupScanState {
         offset_indexes: &mut HashMap<u32, OffsetIndex>,
     ) -> Result<RowGroupDecoder, ArrowError> {
         seed_preloaded_offset_indexes(&mut self.preloaded_offset_indexes, rg_idx, offset_indexes);
+        let reuse = self.decoder_reuse.take();
         prepare_row_group_decoder(
             Arc::clone(&self.plan),
             Arc::clone(&self.parquet_schema),
@@ -338,6 +365,8 @@ impl RowGroupScanState {
                 batch_predicates: &self.batch_predicates,
                 read_options: self.read_options,
             },
+            reuse,
+            &mut self.facts,
         )
     }
 }
@@ -711,6 +740,10 @@ pub(crate) struct RowGroupDecodeConfig<'a> {
 
 /// Constructs a [`RowGroupDecoder`] for `rg_idx` and attaches any Stage 4a selection
 /// bitmask, Stage 4b deferred filters, and precompiled [`CompiledBatchPredicate`]s.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper wiring scan state, decode config, reuse pool, and facts buffer"
+)]
 pub(crate) fn prepare_row_group_decoder(
     plan: Arc<ArrowSchemaPlan>,
     parquet_schema: Arc<ParquetSchema>,
@@ -718,14 +751,18 @@ pub(crate) fn prepare_row_group_decoder(
     rg_idx: u32,
     limits: &Limits,
     config: RowGroupDecodeConfig<'_>,
+    reuse: Option<DecoderReuse>,
+    facts: &mut ChunkFacts,
 ) -> Result<RowGroupDecoder, ArrowError> {
-    let mut decoder = RowGroupDecoder::try_new_with_read_options(
+    let mut decoder = RowGroupDecoder::try_new_with_reuse(
         plan,
         parquet_schema,
         metadata,
         rg_idx,
         limits,
         config.read_options,
+        reuse,
+        facts,
     )?;
     if let Some(bitmask) = config.selection {
         decoder = decoder.with_row_selection(bitmask)?;

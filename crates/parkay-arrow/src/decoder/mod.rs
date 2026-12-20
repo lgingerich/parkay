@@ -330,6 +330,29 @@ pub(super) struct ValidatedSelection {
     pub(super) total_rows: u32,
 }
 
+/// Reusable per-reader decode scratch (`Codecs`, per-leaf `ColumnReader`s, fixed-width
+/// conversion scratch buffers, and adaptive `BatchSizing` hints) recycled across row groups
+/// so Zstd/Brotli/deflate contexts and page staging buffers are allocated once per reader
+/// instead of once per row group.
+#[derive(Debug, Default)]
+pub(crate) struct DecoderReuse {
+    pub(crate) codecs: Codecs,
+    readers: Vec<ColumnReader>,
+    convert_scratches: Vec<Option<MutableBuffer>>,
+    last_sizings: Vec<Option<BatchSizing>>,
+}
+
+impl DecoderReuse {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    #[cfg(feature = "async")]
+    pub(crate) fn readers_len(&self) -> usize {
+        self.readers.len()
+    }
+}
+
 /// Sans-I/O decoder for one row group of a Parquet file.
 ///
 /// Extracts only the projected columns' chunk metadata (`O(projected)` on wide tables),
@@ -363,24 +386,33 @@ impl RowGroupDecoder {
         row_group: u32,
         limits: &Limits,
     ) -> Result<Self, ArrowError> {
-        Self::try_new_with_read_options(
+        let mut facts = ChunkFacts::new();
+        Self::try_new_with_reuse(
             plan,
             parquet_schema,
             metadata,
             row_group,
             limits,
             parkay::column::ReadOptions::new(),
+            None,
+            &mut facts,
         )
     }
 
     #[inline(never)]
-    pub(crate) fn try_new_with_read_options(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal constructor forwarding borrowed scan metadata, limits, reuse pool, and facts buffer"
+    )]
+    pub(crate) fn try_new_with_reuse(
         plan: Arc<ArrowSchemaPlan>,
         parquet_schema: Arc<ParquetSchema>,
         metadata: &Metadata,
         row_group: u32,
         limits: &Limits,
         runtime_read_options: parkay::column::ReadOptions,
+        reuse: Option<DecoderReuse>,
+        facts: &mut ChunkFacts,
     ) -> Result<Self, ArrowError> {
         let rg_count = metadata.row_group_count();
         let Some(row_group_rows) = metadata.row_group_row_count(row_group) else {
@@ -391,13 +423,17 @@ impl RowGroupDecoder {
         };
 
         let leaf_cols = plan.leaf_columns();
-        let mut facts = ChunkFacts::new();
         if !leaf_cols.is_empty() {
             let request = Request::new(Columns::Indices(leaf_cols), row_group..row_group + 1)
                 .with_location()
                 .with_data_page_encodings();
-            metadata.extract(&request, &mut facts)?;
+            metadata.extract(&request, facts)?;
         }
+
+        let reuse = reuse.unwrap_or_default();
+        let mut reused_readers = reuse.readers.into_iter();
+        let mut reused_scratches = reuse.convert_scratches.into_iter();
+        let mut reused_sizings = reuse.last_sizings.into_iter();
 
         let mut leaves = Vec::with_capacity(plan.leaves().len());
         for leaf_plan in plan.leaves() {
@@ -448,7 +484,7 @@ impl RowGroupDecoder {
                 }
                 _ => (leaf_read_options, LeafDictionary::Materialized),
             };
-            let mut reader = ColumnReader::new();
+            let mut reader = reused_readers.next().unwrap_or_default();
             #[cfg(feature = "encryption")]
             {
                 let decryptor = metadata.column_decryptor(row_group, leaf_plan.column_index)?;
@@ -461,8 +497,8 @@ impl RowGroupDecoder {
                 chunk,
                 reader,
                 dictionary,
-                last_sizing: None,
-                convert_scratch: None,
+                last_sizing: reused_sizings.next().flatten(),
+                convert_scratch: reused_scratches.next().flatten(),
                 rows_consumed: 0,
             });
         }
@@ -471,13 +507,33 @@ impl RowGroupDecoder {
             plan,
             parquet_schema,
             leaves,
-            codecs: Codecs::new(),
+            codecs: reuse.codecs,
             row_group_rows,
             rows_read: 0,
             selection: None,
             offset_indexes: HashMap::new(),
             deferred_plan: DeferredFilterPlan::default(),
         })
+    }
+
+    /// Reclaims reusable codec, column-reader, scratch-buffer, and sizing state from a
+    /// finished row-group decoder so the next row group avoids reallocating them.
+    pub(crate) fn into_reuse(self) -> DecoderReuse {
+        let count = self.leaves.len();
+        let mut readers = Vec::with_capacity(count);
+        let mut convert_scratches = Vec::with_capacity(count);
+        let mut last_sizings = Vec::with_capacity(count);
+        for leaf in self.leaves {
+            readers.push(leaf.reader);
+            convert_scratches.push(leaf.convert_scratch);
+            last_sizings.push(leaf.last_sizing);
+        }
+        DecoderReuse {
+            codecs: self.codecs,
+            readers,
+            convert_scratches,
+            last_sizings,
+        }
     }
 
     /// Prepares a decoder for `morsel` (`row_group` + contiguous row range) under `plan`.
