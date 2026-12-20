@@ -61,6 +61,7 @@ mod format;
 mod options;
 pub mod read;
 mod table;
+pub mod write;
 
 pub use format::{ParkayFormat, ParkayFormatFactory};
 pub use options::ParkayOptions;
@@ -74,10 +75,15 @@ pub use read::{
     ROW_GROUP_INDEX_EXTENSION_NAME, ROW_NUMBER_EXTENSION_NAME, RowGroupAccess,
 };
 pub use table::ParkayTable;
+pub use write::{
+    OBJECT_STORE_WRITER_CHUNK_SIZE_DEFAULT, ObjectStoreWriter, ParkaySink,
+    lex_requirement_to_sorting_columns,
+};
 
 // Keep public types Send + Sync so DataFusion can share them across execution partitions.
 const _: () = {
     const fn movable_and_shareable<T: Send + Sync>() {}
+    const fn movable<T: Send>() {}
     movable_and_shareable::<DefaultParkayFileReaderFactory>();
     movable_and_shareable::<ObjectStoreReader>();
     movable_and_shareable::<ParkayAccessPlan>();
@@ -89,4 +95,6 @@ const _: () = {
     movable_and_shareable::<ParkayTable>();
     movable_and_shareable::<ParkayVirtualColumn>();
     movable_and_shareable::<RowGroupAccess>();
+    movable_and_shareable::<ParkaySink>();
+    movable::<ObjectStoreWriter>();
 };

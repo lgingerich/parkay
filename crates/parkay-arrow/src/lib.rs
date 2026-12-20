@@ -45,6 +45,7 @@ mod error;
 pub mod read;
 mod schema;
 mod variant;
+pub mod write;
 
 pub use error::ArrowError;
 #[cfg(feature = "encryption")]
@@ -62,6 +63,11 @@ pub use read::{
     ParquetRecordBatchStreamBuilder,
 };
 pub use variant::unshred_variant_array;
+pub use write::{
+    ArrowPushEncoder, ArrowWriter, ArrowWriterMetrics, ArrowWriterOptions, FinishedFileMeta,
+};
+#[cfg(feature = "async")]
+pub use write::{AsyncArrowWriter, AsyncFileWriter, WriteBoxFuture};
 
 // Keep public types Send + Sync so callers can move readers/errors freely across threads.
 const _: () = {
@@ -87,6 +93,10 @@ const _: () = {
     movable_and_shareable::<ReadStep>();
     movable_and_shareable::<ParquetRecordBatchReaderBuilder<bytes::Bytes>>();
     movable_and_shareable::<ParquetRecordBatchReader<bytes::Bytes>>();
+    movable_and_shareable::<ArrowWriterMetrics>();
+    movable_and_shareable::<ArrowWriterOptions>();
+    movable_and_shareable::<ArrowPushEncoder>();
+    movable_and_shareable::<ArrowWriter<Vec<u8>>>();
 };
 
 #[cfg(feature = "async")]
@@ -96,4 +106,5 @@ const _: () = {
     movable::<CoalesceConfig>();
     movable::<ParquetRecordBatchStreamBuilder<bytes::Bytes>>();
     unpin_stream::<ParquetRecordBatchStream<bytes::Bytes>>();
+    movable::<AsyncArrowWriter<Vec<u8>>>();
 };

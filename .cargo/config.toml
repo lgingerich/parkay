@@ -5,6 +5,11 @@ CLIPPY_CONF_DIR = { value = ".", relative = true }
 [build]
 rustc-wrapper = "kache"
 
+# `parkay-datafusion`'s combined integration binary links DataFusion + Arrow + Parquet + Parkay,
+# exceeding Apple ld64's 16 MiB compact-unwind `__eh_frame` ceiling in debug builds.
+[target.'cfg(target_os = "macos")']
+rustflags = ["-C", "link-arg=-Wl,-no_compact_unwind"]
+
 # Skip crate versions published in the last 3 days. Bypass once with
 # CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow.
 [registry]

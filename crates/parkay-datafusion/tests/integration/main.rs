@@ -6,6 +6,8 @@ mod differential;
 mod io_contracts;
 #[cfg(test)]
 mod plan_and_metrics;
+#[cfg(test)]
+mod writer;
 
 use std::collections::HashMap;
 use std::fs::File;

@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use datafusion_common::config::{ConfigField, TableParquetOptions};
 use datafusion_common::{
     DEFAULT_PARQUET_EXTENSION, DataFusionError, GetExt, Result as DFResult, Statistics,
+    not_impl_err,
 };
 use datafusion_common_runtime::SpawnedTask;
 use datafusion_datasource::TableSchema;
@@ -18,8 +19,12 @@ use datafusion_datasource::file_format::{
     FileFormat, FileFormatFactory, FileMeta, ensure_unique_field_names,
 };
 use datafusion_datasource::file_scan_config::{FileScanConfig, FileScanConfigBuilder};
+use datafusion_datasource::file_sink_config::FileSinkConfig;
+use datafusion_datasource::sink::DataSinkExec;
 use datafusion_datasource::source::DataSourceExec;
-use datafusion_physical_expr::LexOrdering;
+use datafusion_datasource::write::get_writer_schema;
+use datafusion_expr::dml::InsertOp;
+use datafusion_physical_expr::{LexOrdering, LexRequirement};
 use datafusion_physical_plan::ExecutionPlan;
 use datafusion_session::Session;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
@@ -39,6 +44,7 @@ use crate::read::source::{ParkaySource, parkay_err_to_df};
 use crate::read::stats::{
     ordering_from_parquet_file, statistics_from_parquet_file, unwrap_dictionary_type,
 };
+use crate::write::{ParkaySink, lex_requirement_to_sorting_columns};
 
 /// [`FileFormatFactory`] creating [`ParkayFormat`] instances for SQL `CREATE EXTERNAL TABLE`
 /// and `ListingTable` registration under the `"parquet"` extension.
@@ -475,6 +481,31 @@ impl FileFormat for ParkayFormat {
             .with_source(Arc::new(source))
             .build();
         Ok(DataSourceExec::from_data_source(conf))
+    }
+
+    async fn create_writer_physical_plan(
+        &self,
+        input: Arc<dyn ExecutionPlan>,
+        _state: &dyn Session,
+        conf: FileSinkConfig,
+        order_requirements: Option<LexRequirement>,
+    ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        if conf.insert_op != InsertOp::Append {
+            return not_impl_err!("Overwrites are not implemented yet for Parkay");
+        }
+        if let Some(err) = self.options.write_option_error() {
+            return Err(DataFusionError::Configuration(err.to_owned()));
+        }
+
+        let sorting_columns = order_requirements.as_ref().map_or_else(Vec::new, |reqs| {
+            let writer_schema = get_writer_schema(&conf);
+            lex_requirement_to_sorting_columns(reqs, conf.output_schema(), &writer_schema)
+        });
+
+        let sink = Arc::new(
+            ParkaySink::new(conf, self.options.clone()).with_sorting_columns(sorting_columns),
+        );
+        Ok(Arc::new(DataSinkExec::new(input, sink, order_requirements)))
     }
 
     fn file_source(&self, table_schema: TableSchema) -> Arc<dyn FileSource> {

@@ -50,5 +50,10 @@ name = "arrow_read"
 harness = false
 required-features = ["zstd"]
 
+[[bench]]
+name = "arrow_write"
+harness = false
+required-features = ["zstd"]
+
 [lints]
 workspace = true

@@ -1,0 +1,452 @@
+//! Sans-I/O push-driven Arrow-to-Parquet encoder ([`ArrowPushEncoder`]).
+//!
+//! Mirrors [`ParquetPushDecoder`](crate::ParquetPushDecoder): owns zero I/O traits, zero
+//! async runtimes, and zero background threads. Callers push Arrow [`RecordBatch`]es via
+//! [`ArrowPushEncoder::write`], drain serialized [`Bytes`] chunks via
+//! [`ArrowPushEncoder::take_bytes`] (or [`ArrowPushEncoder::drain_bytes`]), and finalize the
+//! file footer via [`ArrowPushEncoder::finish`].
+
+use std::collections::VecDeque;
+
+use arrow_array::RecordBatch;
+use arrow_schema::SchemaRef;
+use bytes::{Bytes, BytesMut};
+use parkay::schema::Schema as ParquetSchema;
+use parkay::write::{ChunkBuffer, ColumnWriter, Compressors, FileWriter};
+
+use super::array::{WriteScratch, write_leaf_from_batch};
+use super::options::ArrowWriterOptions;
+use crate::ArrowError;
+use crate::schema::ipc::{ARROW_SCHEMA_KEY, encode_arrow_schema_base64};
+use crate::schema::write::{LeafWritePlan, arrow_to_parquet_schema_plan};
+
+/// Metadata summary returned after finalizing a Parquet file in `parkay-arrow`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FinishedFileMeta {
+    num_rows: u64,
+    row_group_count: usize,
+    file_size: u64,
+}
+
+impl FinishedFileMeta {
+    /// Total rows written across all row groups in the file.
+    #[must_use]
+    pub const fn num_rows(self) -> u64 {
+        self.num_rows
+    }
+
+    /// Number of row groups written to the file.
+    #[must_use]
+    pub const fn row_group_count(self) -> usize {
+        self.row_group_count
+    }
+
+    /// Total serialized Parquet file length in bytes (header + row groups + indexes + footer).
+    #[must_use]
+    pub const fn file_size(self) -> u64 {
+        self.file_size
+    }
+}
+
+/// Sans-I/O Parquet encoder accepting Arrow [`RecordBatch`]es and yielding serialized
+/// [`Bytes`] buffers ready for any synchronous, asynchronous, or object-store sink.
+#[derive(Debug)]
+pub struct ArrowPushEncoder {
+    arrow_schema: SchemaRef,
+    parquet_schema: ParquetSchema,
+    options: ArrowWriterOptions,
+    file_writer: Option<FileWriter>,
+    column_writers: Vec<ColumnWriter>,
+    chunk_buffers: Vec<ChunkBuffer>,
+    compressors: Compressors,
+    leaf_plans: Vec<LeafWritePlan>,
+    scratch: WriteScratch,
+    bloom_scratch: Vec<u8>,
+    row_group_open: bool,
+    open_rg_rows: u64,
+    pending_output: VecDeque<Bytes>,
+    pending_output_bytes: usize,
+}
+
+impl ArrowPushEncoder {
+    /// Creates a new sans-I/O [`ArrowPushEncoder`] for `schema` and `options`.
+    ///
+    /// Immediately queues the 4-byte Parquet header magic (`PAR1`) into the pending output
+    /// queue.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArrowError::InvalidBatchSize`] if `options.write_batch_size() == 0`,
+    /// [`ArrowError::UnsupportedType`] / [`ArrowError::IncompatibleSchema`] /
+    /// [`ArrowError::SchemaBuild`] if `schema` cannot be converted to Parquet, or
+    /// [`ArrowError::Write`] if writer options are invalid.
+    pub fn try_new(schema: SchemaRef, options: ArrowWriterOptions) -> Result<Self, ArrowError> {
+        if options.write_batch_size() == 0 {
+            return Err(ArrowError::InvalidBatchSize { batch_size: 0 });
+        }
+        let limits = options.writer_options().limits();
+        let (parquet_schema, leaf_plans) =
+            arrow_to_parquet_schema_plan(schema.as_ref(), options.root_schema_name(), limits)?;
+
+        // Arrow string arrays (`Utf8`, `LargeUtf8`, `Utf8View`) already uphold UTF-8 validity.
+        let mut core_options = options.writer_options().clone().with_validate_utf8(false);
+        if !options.skip_arrow_metadata() {
+            let has_arrow_key = core_options
+                .key_value_metadata()
+                .iter()
+                .any(|(k, _)| k == ARROW_SCHEMA_KEY);
+            if !has_arrow_key {
+                let encoded = encode_arrow_schema_base64(schema.as_ref())?;
+                core_options =
+                    core_options.with_key_value_metadata(ARROW_SCHEMA_KEY, Some(encoded));
+            }
+        }
+
+        let mut column_writers = Vec::with_capacity(leaf_plans.len());
+        let mut chunk_buffers = Vec::with_capacity(leaf_plans.len());
+        for col in 0..parquet_schema.column_count() {
+            column_writers.push(ColumnWriter::new(&parquet_schema, col, &core_options)?);
+            chunk_buffers.push(ChunkBuffer::new());
+        }
+
+        let file_writer = FileWriter::new(parquet_schema.clone(), core_options)?;
+        let header = Bytes::copy_from_slice(file_writer.magic_bytes());
+        let header_len = header.len();
+        if let Some(metrics) = options.metrics() {
+            metrics.record_bytes(header_len as u64);
+        }
+        let mut pending_output = VecDeque::with_capacity(4);
+        pending_output.push_back(header);
+
+        Ok(Self {
+            arrow_schema: schema,
+            parquet_schema,
+            options,
+            file_writer: Some(file_writer),
+            column_writers,
+            chunk_buffers,
+            compressors: Compressors::new(),
+            leaf_plans,
+            scratch: WriteScratch::default(),
+            bloom_scratch: Vec::new(),
+            row_group_open: false,
+            open_rg_rows: 0,
+            pending_output,
+            pending_output_bytes: header_len,
+        })
+    }
+
+    /// The Arrow schema configured on this encoder.
+    #[must_use]
+    pub const fn arrow_schema(&self) -> &SchemaRef {
+        &self.arrow_schema
+    }
+
+    /// The Parquet schema produced for this file.
+    #[must_use]
+    pub const fn parquet_schema(&self) -> &ParquetSchema {
+        &self.parquet_schema
+    }
+
+    /// Rows currently buffered in the open (unflushed) row group.
+    #[must_use]
+    pub const fn open_row_group_rows(&self) -> u64 {
+        self.open_rg_rows
+    }
+
+    /// Estimated memory currently held by the encoder (buffered column chunks + pending
+    /// output bytes).
+    #[must_use]
+    pub fn memory_usage_bytes(&self) -> usize {
+        let open_cols: u64 = self
+            .column_writers
+            .iter()
+            .map(ColumnWriter::estimated_uncompressed_bytes)
+            .sum();
+        let recycled_bufs: usize = self
+            .chunk_buffers
+            .iter()
+            .map(ChunkBuffer::capacity_bytes)
+            .sum();
+        usize::try_from(open_cols)
+            .unwrap_or(usize::MAX)
+            .saturating_add(recycled_bufs)
+            .saturating_add(self.pending_output_bytes)
+    }
+
+    /// Returns `true` if serialized output bytes are waiting to be drained.
+    #[must_use]
+    pub fn has_pending_bytes(&self) -> bool {
+        !self.pending_output.is_empty()
+    }
+
+    /// Removes and returns the next serialized [`Bytes`] chunk ready to be written to the
+    /// underlying sink.
+    pub fn take_bytes(&mut self) -> Option<Bytes> {
+        let bytes = self.pending_output.pop_front()?;
+        self.pending_output_bytes = self.pending_output_bytes.saturating_sub(bytes.len());
+        Some(bytes)
+    }
+
+    /// Drains all currently queued serialized [`Bytes`] chunks in file order.
+    pub fn drain_bytes(&mut self) -> impl Iterator<Item = Bytes> + '_ {
+        self.pending_output_bytes = 0;
+        self.pending_output.drain(..)
+    }
+
+    /// Encodes `batch` into the active row group, flushing one or more completed row groups
+    /// whenever the row-count or byte target is reached.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArrowError::InvalidWriteState`] if [`Self::finish`] was already called,
+    /// [`ArrowError::SchemaMismatch`] if `batch`'s schema does not match [`Self::arrow_schema`],
+    /// or [`ArrowError::Write`] if encoding fails.
+    pub fn write(&mut self, batch: &RecordBatch) -> Result<(), ArrowError> {
+        if self.file_writer.is_none() {
+            return Err(ArrowError::InvalidWriteState {
+                reason: "cannot write batch after finish()".to_owned(),
+            });
+        }
+        validate_batch_schema(self.arrow_schema.as_ref(), batch.schema().as_ref())?;
+        let total_rows = batch.num_rows();
+        if total_rows == 0 {
+            return Ok(());
+        }
+        if let Some(metrics) = self.options.metrics() {
+            metrics.record_batch();
+        }
+
+        let rg_row_limit = self
+            .options
+            .writer_options()
+            .row_group_row_count_limit()
+            .max(1);
+        let rg_byte_target = self.options.row_group_size_target();
+        let max_slice = self.options.write_batch_size();
+
+        let mut offset = 0_usize;
+        while offset < total_rows {
+            let remaining_in_rg = rg_row_limit.saturating_sub(self.open_rg_rows);
+            if remaining_in_rg == 0 {
+                self.flush_row_group()?;
+                continue;
+            }
+            let take_rows = (total_rows - offset)
+                .min(max_slice)
+                .min(usize::try_from(remaining_in_rg).unwrap_or(usize::MAX));
+            let slice = if offset == 0 && take_rows == total_rows {
+                batch.clone()
+            } else {
+                batch.slice(offset, take_rows)
+            };
+
+            self.ensure_row_group_open()?;
+            for (leaf_idx, plan) in self.leaf_plans.iter().enumerate() {
+                if let Err(err) = write_leaf_from_batch(
+                    &slice,
+                    plan,
+                    &mut self.column_writers[leaf_idx],
+                    &mut self.compressors,
+                    &mut self.scratch,
+                ) {
+                    self.abort_open_row_group();
+                    return Err(err);
+                }
+            }
+            self.open_rg_rows += take_rows as u64;
+            offset += take_rows;
+
+            let hit_row_limit = self.open_rg_rows >= rg_row_limit;
+            let hit_byte_target = rg_byte_target.is_some_and(|target| {
+                let est: u64 = self
+                    .column_writers
+                    .iter()
+                    .map(ColumnWriter::estimated_uncompressed_bytes)
+                    .sum();
+                est >= target
+            });
+            if hit_row_limit || hit_byte_target {
+                self.flush_row_group()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Flushes the currently open row group (if any) into serialized [`Bytes`] chunks.
+    ///
+    /// No-op if no rows are currently buffered.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArrowError::Write`] if finishing any column chunk or row group fails.
+    pub fn flush_row_group(&mut self) -> Result<(), ArrowError> {
+        if !self.row_group_open || self.open_rg_rows == 0 {
+            return Ok(());
+        }
+        let num_rows = self.open_rg_rows;
+        let col_count = self.column_writers.len();
+
+        let mut finished_chunks = Vec::with_capacity(col_count);
+        for cw in &mut self.column_writers {
+            match cw.finish_chunk(&mut self.compressors) {
+                Ok(chunk) => finished_chunks.push(chunk),
+                Err(err) => {
+                    for ch in finished_chunks {
+                        let (_, buf) = ch.into_parts();
+                        self.chunk_buffers.push(buf);
+                    }
+                    self.abort_open_row_group();
+                    return Err(ArrowError::Write(err));
+                }
+            }
+        }
+        self.row_group_open = false;
+        self.open_rg_rows = 0;
+
+        let mut total_rg_bytes = 0_usize;
+        for chunk in &finished_chunks {
+            if let Some(dict) = chunk.dictionary_page_bytes() {
+                total_rg_bytes = total_rg_bytes.saturating_add(dict.len());
+            }
+            total_rg_bytes = total_rg_bytes.saturating_add(chunk.data_page_bytes().len());
+        }
+
+        let Some(file_writer) = self.file_writer.as_mut() else {
+            return Err(ArrowError::InvalidWriteState {
+                reason: "cannot flush row group after finish()".to_owned(),
+            });
+        };
+        let mut rg = file_writer.begin_row_group(num_rows)?;
+        let mut rg_buf = BytesMut::with_capacity(total_rg_bytes);
+        for chunk in finished_chunks {
+            if let Some(dict) = chunk.dictionary_page_bytes() {
+                rg_buf.extend_from_slice(dict);
+            }
+            rg_buf.extend_from_slice(chunk.data_page_bytes());
+            let (meta, buf) = chunk.into_parts();
+            self.chunk_buffers.push(buf);
+            rg.add_column_chunk(meta)?;
+        }
+
+        self.bloom_scratch.clear();
+        rg.finish(&mut self.bloom_scratch)?;
+        if !self.bloom_scratch.is_empty() {
+            rg_buf.extend_from_slice(&self.bloom_scratch);
+        }
+
+        let emitted = rg_buf.freeze();
+        let emitted_len = emitted.len();
+        if emitted_len > 0 {
+            self.pending_output_bytes = self.pending_output_bytes.saturating_add(emitted_len);
+            self.pending_output.push_back(emitted);
+        }
+        if let Some(metrics) = self.options.metrics() {
+            metrics.record_row_group(num_rows);
+            metrics.record_bytes(emitted_len as u64);
+        }
+        Ok(())
+    }
+
+    /// Flushes any open row group, encodes the Parquet page indexes and `FileMetaData` tail,
+    /// and queues the final [`Bytes`] chunk.
+    ///
+    /// Callers should drain all remaining bytes via [`Self::take_bytes`] or
+    /// [`Self::drain_bytes`] after calling `finish`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArrowError::InvalidWriteState`] if already finished, or [`ArrowError::Write`]
+    /// if finalization fails.
+    pub fn finish(&mut self) -> Result<FinishedFileMeta, ArrowError> {
+        if self.file_writer.is_none() {
+            return Err(ArrowError::InvalidWriteState {
+                reason: "finish() was already called".to_owned(),
+            });
+        }
+        self.flush_row_group()?;
+        let Some(file_writer) = self.file_writer.take() else {
+            return Err(ArrowError::InvalidWriteState {
+                reason: "finish() was already called".to_owned(),
+            });
+        };
+        let pre_tail_offset = file_writer.file_offset();
+        let num_rows = file_writer.total_rows();
+        let row_group_count = file_writer.row_group_count();
+        let tail_bytes = file_writer.finish()?;
+        let tail = Bytes::from(tail_bytes);
+        let tail_len = tail.len();
+        self.pending_output_bytes = self.pending_output_bytes.saturating_add(tail_len);
+        self.pending_output.push_back(tail);
+        if let Some(metrics) = self.options.metrics() {
+            metrics.record_bytes(tail_len as u64);
+        }
+        Ok(FinishedFileMeta {
+            num_rows,
+            row_group_count,
+            file_size: pre_tail_offset.saturating_add(tail_len as u64),
+        })
+    }
+
+    fn ensure_row_group_open(&mut self) -> Result<(), ArrowError> {
+        if self.row_group_open {
+            return Ok(());
+        }
+        for cw in &mut self.column_writers {
+            let buf = self.chunk_buffers.pop().unwrap_or_default();
+            cw.begin_chunk(buf)?;
+        }
+        self.row_group_open = true;
+        Ok(())
+    }
+
+    fn abort_open_row_group(&mut self) {
+        if !self.row_group_open {
+            return;
+        }
+        for cw in &mut self.column_writers {
+            if let Some(buf) = cw.abort_chunk() {
+                self.chunk_buffers.push(buf);
+            }
+        }
+        self.row_group_open = false;
+        self.open_rg_rows = 0;
+    }
+}
+
+fn validate_batch_schema(
+    expected: &arrow_schema::Schema,
+    actual: &arrow_schema::Schema,
+) -> Result<(), ArrowError> {
+    if expected.fields().len() != actual.fields().len() {
+        return Err(ArrowError::SchemaMismatch {
+            reason: format!(
+                "expected {} columns, got {}",
+                expected.fields().len(),
+                actual.fields().len()
+            ),
+        });
+    }
+    for (idx, (exp_f, act_f)) in expected
+        .fields()
+        .iter()
+        .zip(actual.fields().iter())
+        .enumerate()
+    {
+        if exp_f.data_type() != act_f.data_type() {
+            return Err(ArrowError::SchemaMismatch {
+                reason: format!(
+                    "column {idx} (`{}`): expected type {}, got {}",
+                    exp_f.name(),
+                    exp_f.data_type(),
+                    act_f.data_type()
+                ),
+            });
+        }
+        if !exp_f.is_nullable() && act_f.is_nullable() {
+            // Allow nullable batch field if actual array has zero nulls? Parquet requires
+            // non-null data for REQUIRED columns; ColumnWriter validates runtime nulls.
+        }
+    }
+    Ok(())
+}
