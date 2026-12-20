@@ -40,7 +40,32 @@ impl PhysicalType {
             _ => return None,
         })
     }
+
+    /// The `Type` wire code for this physical type from `parquet.thrift`.
+    pub(crate) const fn to_code(self) -> i32 {
+        match self {
+            Self::Boolean => 0,
+            Self::Int32 => 1,
+            Self::Int64 => 2,
+            Self::Int96 => 3,
+            Self::Float => 4,
+            Self::Double => 5,
+            Self::ByteArray => 6,
+            Self::FixedLenByteArray => 7,
+        }
+    }
 }
+
+const _: () = {
+    let mut code = 0_i32;
+    while code <= 7 {
+        let Some(ty) = PhysicalType::from_code(code) else {
+            panic!("missing PhysicalType code");
+        };
+        assert!(ty.to_code() == code);
+        code += 1;
+    }
+};
 
 /// Whether a field must be present, may be absent, or may repeat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -63,7 +88,27 @@ impl Repetition {
             _ => return None,
         })
     }
+
+    /// The `FieldRepetitionType` wire code for this repetition from `parquet.thrift`.
+    pub(crate) const fn to_code(self) -> i32 {
+        match self {
+            Self::Required => 0,
+            Self::Optional => 1,
+            Self::Repeated => 2,
+        }
+    }
 }
+
+const _: () = {
+    let mut code = 0_i32;
+    while code <= 2 {
+        let Some(rep) = Repetition::from_code(code) else {
+            panic!("missing Repetition code");
+        };
+        assert!(rep.to_code() == code);
+        code += 1;
+    }
+};
 
 /// The unit of a time or a timestamp.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -105,7 +150,29 @@ impl EdgeInterpolationAlgorithm {
             _ => return None,
         })
     }
+
+    /// The `EdgeInterpolationAlgorithm` wire code from `parquet.thrift`.
+    pub(crate) const fn to_code(self) -> i32 {
+        match self {
+            Self::Spherical => 0,
+            Self::Vincenty => 1,
+            Self::Thomas => 2,
+            Self::Andoyer => 3,
+            Self::Karney => 4,
+        }
+    }
 }
+
+const _: () = {
+    let mut code = 0_i32;
+    while code <= 4 {
+        let Some(alg) = EdgeInterpolationAlgorithm::from_code(code) else {
+            panic!("missing EdgeInterpolationAlgorithm code");
+        };
+        assert!(alg.to_code() == code);
+        code += 1;
+    }
+};
 
 /// What the values of a field mean, beyond how they are stored.
 ///
@@ -306,7 +373,32 @@ impl CompressionCodec {
             _ => return None,
         })
     }
+
+    /// The `CompressionCodec` wire code from `parquet.thrift`.
+    pub(crate) const fn to_code(self) -> i32 {
+        match self {
+            Self::Uncompressed => 0,
+            Self::Snappy => 1,
+            Self::Gzip => 2,
+            Self::Lzo => 3,
+            Self::Brotli => 4,
+            Self::Lz4 => 5,
+            Self::Zstd => 6,
+            Self::Lz4Raw => 7,
+        }
+    }
 }
+
+const _: () = {
+    let mut code = 0_i32;
+    while code <= 7 {
+        let Some(codec) = CompressionCodec::from_code(code) else {
+            panic!("missing CompressionCodec code");
+        };
+        assert!(codec.to_code() == code);
+        code += 1;
+    }
+};
 
 /// How values, levels, or dictionary indices are encoded in a page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -368,6 +460,11 @@ impl Encoding {
             _ => return None,
         })
     }
+
+    /// The `Encoding` wire code from `parquet.thrift`.
+    pub(crate) const fn to_code(self) -> i32 {
+        self.code() as i32
+    }
 }
 
 /// The set of bits an [`Encodings`] may hold: one for each encoding the format defines.
@@ -420,7 +517,58 @@ impl Encodings {
             (1 << Encoding::RleDictionary.code()) | (1 << Encoding::PlainDictionary.code());
         self.0 != 0 && (self.0 & !DICT_MASK) == 0
     }
+
+    /// Inserts `encoding` into the set.
+    #[inline]
+    pub(crate) const fn insert(&mut self, encoding: Encoding) {
+        self.0 |= 1_u16 << encoding.code();
+    }
+
+    /// Number of encodings in the set.
+    #[must_use]
+    #[inline]
+    pub const fn len(self) -> usize {
+        self.0.count_ones() as usize
+    }
+
+    /// Whether the set holds no encodings.
+    #[must_use]
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Iterates over every [`Encoding`] present in the set, in wire-code order.
+    pub fn iter(self) -> impl Iterator<Item = Encoding> {
+        EncodingsIter(self.0)
+    }
 }
+
+/// Iterator over the encodings present in an [`Encodings`] bitset.
+struct EncodingsIter(u16);
+
+impl Iterator for EncodingsIter {
+    type Item = Encoding;
+
+    #[inline]
+    fn next(&mut self) -> Option<Encoding> {
+        while self.0 != 0 {
+            let bit = self.0.trailing_zeros();
+            self.0 &= self.0 - 1;
+            if let Some(encoding) = Encoding::from_code(bit.cast_signed()) {
+                return Some(encoding);
+            }
+        }
+        None
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.0.count_ones() as usize;
+        (len, Some(len))
+    }
+}
+
+impl ExactSizeIterator for EncodingsIter {}
 
 /// The `PageType` values of `parquet.thrift`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -442,7 +590,28 @@ impl PageType {
             _ => return None,
         })
     }
+
+    /// The `PageType` wire code from `parquet.thrift`.
+    pub(crate) const fn to_code(self) -> i32 {
+        match self {
+            Self::Data => 0,
+            Self::Index => 1,
+            Self::Dictionary => 2,
+            Self::DataV2 => 3,
+        }
+    }
 }
+
+const _: () = {
+    let mut code = 0_i32;
+    while code <= 3 {
+        let Some(page_type) = PageType::from_code(code) else {
+            panic!("missing PageType code");
+        };
+        assert!(page_type.to_code() == code);
+        code += 1;
+    }
+};
 
 /// How the minimum and maximum of a column's statistics are ordered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -483,7 +652,27 @@ impl BoundaryOrder {
             _ => return None,
         })
     }
+
+    /// The `BoundaryOrder` wire code from `parquet.thrift`.
+    pub(crate) const fn to_code(self) -> i32 {
+        match self {
+            Self::Unordered => 0,
+            Self::Ascending => 1,
+            Self::Descending => 2,
+        }
+    }
 }
+
+const _: () = {
+    let mut code = 0_i32;
+    while code <= 2 {
+        let Some(order) = BoundaryOrder::from_code(code) else {
+            panic!("missing BoundaryOrder code");
+        };
+        assert!(order.to_code() == code);
+        code += 1;
+    }
+};
 
 #[cfg(test)]
 mod tests {

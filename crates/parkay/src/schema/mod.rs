@@ -5,9 +5,12 @@
 //! validated string, and adds what a reader needs from the tree: each node's parent and
 //! the definition and repetition levels of each leaf column.
 
+mod builder;
 mod wire;
 
-pub(crate) use wire::schema_decode;
+pub use crate::errors::SchemaBuildError;
+pub use builder::{GroupBuilder, GroupSpec, LeafSpec, SchemaBuilder};
+pub(crate) use wire::{schema_decode, schema_encode_elements};
 
 use crate::types::{LogicalType, PhysicalType, Repetition};
 

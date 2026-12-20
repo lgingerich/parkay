@@ -5,8 +5,8 @@ use super::{NodeData, Schema, footer_u32};
 use crate::errors::{FooterError, SchemaProblem, Structure};
 use crate::limits::Limits;
 use crate::thrift::{
-    CompactReader, ElementType, FieldCursor, FieldType, Seen, decode_struct,
-    read_enum as thrift_read_enum, read_non_negative_i32,
+    CompactReader, CompactWriter, ElementType, FieldCursor, FieldType, Seen, StructWriter,
+    decode_struct, read_enum as thrift_read_enum, read_non_negative_i32,
 };
 use crate::types::{EdgeInterpolationAlgorithm, LogicalType, PhysicalType, Repetition, TimeUnit};
 
@@ -102,6 +102,235 @@ pub(crate) fn schema_decode(
         builder.push(index, &element)?;
     }
     builder.finish(header.size())
+}
+
+/// Encodes `schema` as a Thrift `list<SchemaElement>` (header + elements) into `writer`.
+#[cfg(test)]
+pub(crate) fn schema_encode(schema: &Schema, writer: &mut CompactWriter<'_>) {
+    writer.write_list_header(ElementType::Struct, schema.nodes.len());
+    schema_encode_elements(schema, writer);
+}
+
+/// Encodes the `SchemaElement` structs of `schema` (without the outer list header) into
+/// `writer`.
+pub(crate) fn schema_encode_elements(schema: &Schema, writer: &mut CompactWriter<'_>) {
+    for index in 0..schema.node_count() {
+        let Some(node) = schema.node(index) else {
+            break;
+        };
+        let is_root = index == 0;
+        writer.write_struct(|s| {
+            // Field 1: type (leaves only)
+            if let Some(physical) = node.physical_type() {
+                s.field_i32(1, physical.to_code());
+            }
+            // Field 2: type_length (FIXED_LEN_BYTE_ARRAY only)
+            if let Some(type_length) = node.type_length() {
+                s.field_i32(2, type_length.cast_signed());
+            }
+            // Field 3: repetition_type (all non-root nodes)
+            if !is_root && let Some(repetition) = node.repetition() {
+                s.field_i32(3, repetition.to_code());
+            }
+            // Field 4: name (required on every SchemaElement)
+            s.field_str(4, node.name());
+            // Field 5: num_children (root and inner groups; omitted on leaves)
+            if node.physical_type().is_none() {
+                s.field_i32(5, node.child_count().cast_signed());
+            }
+            // Field 6: converted_type (legacy compatibility per Parquet spec)
+            if let Some(logical) = node.logical_type() {
+                if let Some(converted_code) = converted_type_code(logical) {
+                    s.field_i32(6, converted_code);
+                }
+                // Fields 7 & 8: scale and precision (for DECIMAL)
+                if let LogicalType::Decimal { scale, precision } = logical {
+                    s.field_i32(7, scale);
+                    s.field_i32(8, precision);
+                }
+            }
+            // Field 9: field_id
+            if let Some(field_id) = node.field_id() {
+                s.field_i32(9, field_id);
+            }
+            // Field 10: logicalType (omitted for Interval / MapKeyValue / Unrecognized)
+            if let Some(logical) = node.logical_type()
+                && has_logical_type_union(logical)
+            {
+                s.field_struct(10, |lt| {
+                    logical_type_encode(logical, node.crs(), lt);
+                });
+            }
+        });
+    }
+}
+
+/// Maps a [`LogicalType`] to its legacy `ConvertedType` code when the Parquet spec defines
+/// a backward-compatible equivalent.
+const fn converted_type_code(logical: LogicalType) -> Option<i32> {
+    Some(match logical {
+        LogicalType::String => 0,
+        LogicalType::Map => 1,
+        LogicalType::MapKeyValue => 2,
+        LogicalType::List => 3,
+        LogicalType::Enum => 4,
+        LogicalType::Decimal { .. } => 5,
+        LogicalType::Date => 6,
+        LogicalType::Time {
+            adjusted_to_utc: true,
+            unit: TimeUnit::Milliseconds,
+        } => 7,
+        LogicalType::Time {
+            adjusted_to_utc: true,
+            unit: TimeUnit::Microseconds,
+        } => 8,
+        LogicalType::Timestamp {
+            adjusted_to_utc: true,
+            unit: TimeUnit::Milliseconds,
+        } => 9,
+        LogicalType::Timestamp {
+            adjusted_to_utc: true,
+            unit: TimeUnit::Microseconds,
+        } => 10,
+        LogicalType::Integer {
+            bit_width: 8,
+            signed: false,
+        } => 11,
+        LogicalType::Integer {
+            bit_width: 16,
+            signed: false,
+        } => 12,
+        LogicalType::Integer {
+            bit_width: 32,
+            signed: false,
+        } => 13,
+        LogicalType::Integer {
+            bit_width: 64,
+            signed: false,
+        } => 14,
+        LogicalType::Integer {
+            bit_width: 8,
+            signed: true,
+        } => 15,
+        LogicalType::Integer {
+            bit_width: 16,
+            signed: true,
+        } => 16,
+        LogicalType::Integer {
+            bit_width: 32,
+            signed: true,
+        } => 17,
+        LogicalType::Integer {
+            bit_width: 64,
+            signed: true,
+        } => 18,
+        LogicalType::Json => 19,
+        LogicalType::Bson => 20,
+        LogicalType::Interval => 21,
+        LogicalType::Time { .. }
+        | LogicalType::Timestamp { .. }
+        | LogicalType::Integer { .. }
+        | LogicalType::Unknown
+        | LogicalType::Uuid
+        | LogicalType::Float16
+        | LogicalType::Geometry
+        | LogicalType::Geography { .. }
+        | LogicalType::Variant { .. }
+        | LogicalType::File
+        | LogicalType::Unrecognized => return None,
+    })
+}
+
+/// Whether `logical` has a union member in `parquet.thrift`'s `LogicalType`.
+const fn has_logical_type_union(logical: LogicalType) -> bool {
+    !matches!(
+        logical,
+        LogicalType::Interval | LogicalType::MapKeyValue | LogicalType::Unrecognized
+    )
+}
+
+/// Encodes one `LogicalType` union member into `lt`.
+fn logical_type_encode(logical: LogicalType, crs: Option<&str>, lt: &mut StructWriter<'_, '_>) {
+    match logical {
+        LogicalType::String => lt.field_struct(1, |_| {}),
+        LogicalType::Map => lt.field_struct(2, |_| {}),
+        LogicalType::List => lt.field_struct(3, |_| {}),
+        LogicalType::Enum => lt.field_struct(4, |_| {}),
+        LogicalType::Decimal { scale, precision } => {
+            lt.field_struct(5, |d| {
+                d.field_i32(1, scale);
+                d.field_i32(2, precision);
+            });
+        }
+        LogicalType::Date => lt.field_struct(6, |_| {}),
+        LogicalType::Time {
+            adjusted_to_utc,
+            unit,
+        } => {
+            lt.field_struct(7, |t| {
+                t.field_bool(1, adjusted_to_utc);
+                t.field_struct(2, |u| time_unit_encode(unit, u));
+            });
+        }
+        LogicalType::Timestamp {
+            adjusted_to_utc,
+            unit,
+        } => {
+            lt.field_struct(8, |t| {
+                t.field_bool(1, adjusted_to_utc);
+                t.field_struct(2, |u| time_unit_encode(unit, u));
+            });
+        }
+        LogicalType::Integer { bit_width, signed } => {
+            lt.field_struct(10, |i| {
+                i.field_i8(1, bit_width.cast_signed());
+                i.field_bool(2, signed);
+            });
+        }
+        LogicalType::Unknown => lt.field_struct(11, |_| {}),
+        LogicalType::Json => lt.field_struct(12, |_| {}),
+        LogicalType::Bson => lt.field_struct(13, |_| {}),
+        LogicalType::Uuid => lt.field_struct(14, |_| {}),
+        LogicalType::Float16 => lt.field_struct(15, |_| {}),
+        LogicalType::Variant {
+            specification_version,
+        } => {
+            lt.field_struct(16, |v| {
+                if let Some(ver) = specification_version {
+                    v.field_i8(1, ver);
+                }
+            });
+        }
+        LogicalType::Geometry => {
+            lt.field_struct(17, |g| {
+                if let Some(crs) = crs {
+                    g.field_str(1, crs);
+                }
+            });
+        }
+        LogicalType::Geography { algorithm } => {
+            lt.field_struct(18, |g| {
+                if let Some(crs) = crs {
+                    g.field_str(1, crs);
+                }
+                if algorithm != EdgeInterpolationAlgorithm::Spherical {
+                    g.field_i32(2, algorithm.to_code());
+                }
+            });
+        }
+        LogicalType::File => lt.field_struct(19, |_| {}),
+        LogicalType::Interval | LogicalType::MapKeyValue | LogicalType::Unrecognized => {
+            debug_assert!(false, "guarded by has_logical_type_union");
+        }
+    }
+}
+
+fn time_unit_encode(unit: TimeUnit, u: &mut StructWriter<'_, '_>) {
+    match unit {
+        TimeUnit::Milliseconds => u.field_struct(1, |_| {}),
+        TimeUnit::Microseconds => u.field_struct(2, |_| {}),
+        TimeUnit::Nanoseconds => u.field_struct(3, |_| {}),
+    }
 }
 
 /// One `SchemaElement` as decoded, before it is placed in the tree.

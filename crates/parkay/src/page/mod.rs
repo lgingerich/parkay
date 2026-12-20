@@ -11,13 +11,14 @@ pub(crate) mod body;
 mod codec;
 pub(crate) mod header;
 mod wire;
+pub(crate) mod write;
 
 pub(crate) use body::{
     LevelsEncoding, PageLayout, V1Levels, V1LevelsFormat, V2LevelsSizes, decompress_section,
     ensure_scratch_arc, frame_v1_body, frame_v2_body, verify_checksum,
 };
 pub(crate) use codec::Codec;
-pub use codec::Codecs;
+pub use codec::{BrotliLevel, Codecs, Compression, Compressors, GzipLevel, ZstdLevel};
 #[cfg(feature = "internals")]
 pub use header::{DataPage, DataPageV2, DictionaryPage, PageHeader, PageKind};
 #[cfg(feature = "internals")]

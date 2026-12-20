@@ -24,6 +24,7 @@ pub(crate) mod test_support;
 mod tests;
 mod types;
 mod wire;
+mod writer;
 
 pub use errors::{ThriftError, VarintTarget};
 pub use marks::Marks;
@@ -34,6 +35,7 @@ pub use types::{ElementType, Field, FieldType};
 pub(crate) use wire::{
     Seen, decode_struct, read_enum, read_list_len, read_non_negative_i32, read_non_negative_i64,
 };
+pub(crate) use writer::{CompactWriter, StructWriter};
 
 /// Maximum container nesting that [`CompactReader::skip`] descends into.
 ///

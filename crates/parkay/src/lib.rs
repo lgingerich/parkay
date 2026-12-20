@@ -59,6 +59,7 @@ pub mod read;
 pub mod schema;
 pub mod types;
 pub mod variant;
+pub mod write;
 
 pub use limits::{
     BLOOM_FILTER_SIZE_MAX_DEFAULT, FOOTER_SIZE_MAX_DEFAULT, Limits, PAGE_HEADER_SIZE_MAX_DEFAULT,
@@ -138,6 +139,21 @@ const _: () = {
     movable_and_shareable::<errors::PageError>();
     movable_and_shareable::<errors::IndexError>();
     movable_and_shareable::<errors::IndexStructure>();
+    movable_and_shareable::<errors::SchemaBuildError>();
+    movable_and_shareable::<errors::WriteError>();
+    movable_and_shareable::<schema::SchemaBuilder>();
+    movable_and_shareable::<schema::LeafSpec>();
+    movable_and_shareable::<schema::GroupSpec>();
+    movable_and_shareable::<write::Compressors>();
+    movable_and_shareable::<write::Compression>();
+    movable_and_shareable::<write::WriterOptions>();
+    movable_and_shareable::<write::ColumnWriterOptions>();
+    movable_and_shareable::<write::ChunkBuffer>();
+    movable_and_shareable::<write::ColumnWriter>();
+    movable_and_shareable::<write::FinishedChunk>();
+    movable_and_shareable::<write::FinishedChunkMeta>();
+    movable_and_shareable::<write::FileWriter>();
+    movable_and_shareable::<write::ColumnInput<'static>>();
     movable_and_shareable::<errors::RleError>();
     movable_and_shareable::<errors::DeltaError>();
     movable_and_shareable::<errors::DeltaByteArrayError>();

@@ -1,0 +1,1473 @@
+//! Sans-I/O single-column Parquet writer with owned [`ChunkBuffer`] handoff.
+
+use crate::encoding::plain::{PlainBoolEncoder, encode_plain_byte_array};
+use crate::encoding::rle::RleEncoder;
+use crate::errors::WriteError;
+use crate::page::Compressors;
+use crate::page::write::{
+    WrittenPageMeta, write_dictionary_page, write_v1_data_page, write_v2_data_page,
+};
+use crate::schema::Schema;
+use crate::types::{CompressionCodec, Encoding, Encodings, LogicalType, PageType, PhysicalType};
+
+use super::dictionary::{DictInsertOutcome, DictionaryTable};
+use super::input::{
+    ColumnInput, DecimalInputWidth, DictionaryKeyWidth, DictionaryValuesInput, NarrowIntInput,
+    ValidityInput, ValuesInput, byte_array32_slot, byte_array64_slot, byte_view_slot, check_utf8,
+    decimal_slot_to_be, validate_values_layout,
+};
+use super::options::{PageVersion, ResolvedColumnOptions, WriterOptions};
+
+/// Reusable owned output buffers for one column chunk.
+///
+/// Storing the dictionary page separately from the incrementally flushed data pages avoids
+/// any full-chunk `memcpy` when emitting `[DictionaryPage][DataPage 0][DataPage 1]...` on
+/// disk and keeps [`ColumnWriter`] lifetime-free and `Send + Sync`.
+#[derive(Debug, Default)]
+pub struct ChunkBuffer {
+    pub(crate) dictionary_page: Vec<u8>,
+    pub(crate) data_pages: Vec<u8>,
+}
+
+impl ChunkBuffer {
+    /// Creates an empty [`ChunkBuffer`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            dictionary_page: Vec::new(),
+            data_pages: Vec::new(),
+        }
+    }
+
+    /// Clears both buffers while retaining their allocated capacities.
+    pub fn clear(&mut self) {
+        self.dictionary_page.clear();
+        self.data_pages.clear();
+    }
+
+    /// Total heap byte capacity currently held by both buffers.
+    #[must_use]
+    pub fn capacity_bytes(&self) -> usize {
+        self.dictionary_page.capacity() + self.data_pages.capacity()
+    }
+}
+
+/// One `PageEncodingStats` entry for `ColumnMetaData.encoding_stats` (field 13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EncodingStat {
+    pub(crate) page_type: PageType,
+    pub(crate) encoding: Encoding,
+    pub(crate) count: i32,
+}
+
+/// Metadata summary of a completed column chunk, passed to
+/// [`super::RowGroupWriter::add_column_chunk`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinishedChunkMeta {
+    pub(crate) column_index: u32,
+    pub(crate) physical_type: PhysicalType,
+    pub(crate) codec: CompressionCodec,
+    pub(crate) encodings: Encodings,
+    pub(crate) encoding_stats: Vec<EncodingStat>,
+    pub(crate) num_values: u64,
+    pub(crate) num_rows: u64,
+    pub(crate) total_uncompressed_size: u64,
+    pub(crate) total_compressed_size: u64,
+    pub(crate) dictionary_page_size: u64,
+    pub(crate) data_pages_size: u64,
+    pub(crate) has_dictionary_page: bool,
+}
+
+impl FinishedChunkMeta {
+    /// Zero-based leaf column index in the schema.
+    #[must_use]
+    pub const fn column_index(&self) -> u32 {
+        self.column_index
+    }
+
+    /// Number of value/level entries recorded in this column chunk.
+    #[must_use]
+    pub const fn num_values(&self) -> u64 {
+        self.num_values
+    }
+
+    /// Number of top-level rows in this column chunk.
+    #[must_use]
+    pub const fn num_rows(&self) -> u64 {
+        self.num_rows
+    }
+
+    /// Total uncompressed bytes (including page headers).
+    #[must_use]
+    pub const fn total_uncompressed_size(&self) -> u64 {
+        self.total_uncompressed_size
+    }
+
+    /// Total compressed/stored bytes (including page headers).
+    #[must_use]
+    pub const fn total_compressed_size(&self) -> u64 {
+        self.total_compressed_size
+    }
+
+    /// Whether a dictionary page was emitted for this chunk.
+    #[must_use]
+    pub const fn has_dictionary_page(&self) -> bool {
+        self.has_dictionary_page
+    }
+}
+
+/// Completed column chunk returned by [`ColumnWriter::finish_chunk`].
+///
+/// Write [`Self::dictionary_page_bytes`] (if `Some`) followed by [`Self::data_page_bytes`]
+/// to your output sink, then call [`Self::into_parts`] to register [`FinishedChunkMeta`]
+/// with [`super::RowGroupWriter`] and recycle [`ChunkBuffer`].
+#[derive(Debug)]
+pub struct FinishedChunk {
+    meta: FinishedChunkMeta,
+    buffer: ChunkBuffer,
+}
+
+impl FinishedChunk {
+    /// Serialized `DictionaryPage` bytes (`[PageHeader][body]`), if this chunk has one.
+    #[must_use]
+    pub fn dictionary_page_bytes(&self) -> Option<&[u8]> {
+        self.meta
+            .has_dictionary_page
+            .then_some(self.buffer.dictionary_page.as_slice())
+    }
+
+    /// Serialized data pages (`[DataPage 0][DataPage 1]...`) in on-disk order.
+    #[must_use]
+    pub fn data_page_bytes(&self) -> &[u8] {
+        &self.buffer.data_pages
+    }
+
+    /// Metadata summary for this column chunk.
+    #[must_use]
+    pub const fn meta(&self) -> &FinishedChunkMeta {
+        &self.meta
+    }
+
+    /// Splits this chunk into its metadata summary and reusable [`ChunkBuffer`].
+    #[must_use]
+    pub fn into_parts(self) -> (FinishedChunkMeta, ChunkBuffer) {
+        (self.meta, self.buffer)
+    }
+}
+
+/// Reusable sans-I/O writer for one leaf column.
+#[derive(Debug)]
+pub struct ColumnWriter {
+    column_index: u32,
+    physical_type: PhysicalType,
+    type_length: Option<u32>,
+    def_level_max: u8,
+    rep_level_max: u8,
+    validate_utf8: bool,
+    options: ResolvedColumnOptions,
+
+    /// Caller-owned output buffer while a chunk is active (`None` when idle or errored).
+    active_buf: Option<ChunkBuffer>,
+    /// Reclaimed buffer held after an error until the caller invokes [`Self::abort_chunk`].
+    aborted_buf: Option<ChunkBuffer>,
+
+    // Dictionary state for the active chunk.
+    dict: Option<DictionaryTable>,
+    dict_active: bool,
+    dict_pages_flushed: u32,
+    /// Cross-batch remap cache for `ValuesInput::Dictionary` (`u32::MAX` = unmapped).
+    dict_remap: Vec<u32>,
+    dict_remap_identity: Option<u64>,
+
+    // Open-page staging buffers (reused across pages and row groups).
+    page_value_count: u32,
+    page_null_count: u32,
+    page_row_count: u32,
+    page_plain_bytes: Vec<u8>,
+    page_bool_encoder: PlainBoolEncoder,
+    page_dict_ids: Vec<u32>,
+    def_level_encoder: RleEncoder,
+    dict_rle_encoder: RleEncoder,
+    dict_page_scratch: Vec<u8>,
+
+    // Chunk-level accumulators.
+    chunk_num_values: u64,
+    chunk_num_rows: u64,
+    chunk_uncompressed_bytes: u64,
+    chunk_compressed_bytes: u64,
+    chunk_encodings: Encodings,
+    chunk_encoding_stats: Vec<EncodingStat>,
+}
+
+impl ColumnWriter {
+    /// Creates a reusable writer for leaf `column_index` of `schema`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WriteError::ColumnOutOfRange`] if `column_index >= schema.column_count()`,
+    /// or [`WriteError::UnsupportedCodec`] / [`WriteError::UnsupportedEncoding`] /
+    /// [`WriteError::InvalidOption`] if the column's resolved options are invalid.
+    pub fn new(
+        schema: &Schema,
+        column_index: u32,
+        options: &WriterOptions,
+    ) -> Result<Self, WriteError> {
+        let Some(node) = schema.column(column_index) else {
+            return Err(WriteError::ColumnOutOfRange {
+                column_index,
+                column_count: schema.column_count(),
+            });
+        };
+        let Some(physical_type) = node.physical_type() else {
+            return Err(WriteError::ColumnOutOfRange {
+                column_index,
+                column_count: schema.column_count(),
+            });
+        };
+        let resolved = options.resolve_column(schema, column_index);
+        resolved.validate_for_column(physical_type)?;
+
+        let validate_utf8 = resolved.validate_utf8
+            && matches!(
+                node.logical_type(),
+                Some(LogicalType::String | LogicalType::Enum | LogicalType::Json)
+            );
+        let dict_enabled = resolved.dictionary_enabled && physical_type != PhysicalType::Boolean;
+        let dict = dict_enabled.then(|| {
+            DictionaryTable::new(
+                physical_type,
+                node.type_length(),
+                resolved.dictionary_page_size_limit,
+                resolved.dictionary_entry_count_limit,
+            )
+        });
+
+        Ok(Self {
+            column_index,
+            physical_type,
+            type_length: node.type_length(),
+            def_level_max: node.definition_level_max(),
+            rep_level_max: node.repetition_level_max(),
+            validate_utf8,
+            options: resolved,
+            active_buf: None,
+            aborted_buf: None,
+            dict,
+            dict_active: false,
+            dict_pages_flushed: 0,
+            dict_remap: Vec::new(),
+            dict_remap_identity: None,
+            page_value_count: 0,
+            page_null_count: 0,
+            page_row_count: 0,
+            page_plain_bytes: Vec::new(),
+            page_bool_encoder: PlainBoolEncoder::new(),
+            page_dict_ids: Vec::new(),
+            def_level_encoder: RleEncoder::new(1),
+            dict_rle_encoder: RleEncoder::new(0),
+            dict_page_scratch: Vec::new(),
+            chunk_num_values: 0,
+            chunk_num_rows: 0,
+            chunk_uncompressed_bytes: 0,
+            chunk_compressed_bytes: 0,
+            chunk_encodings: Encodings::default(),
+            chunk_encoding_stats: Vec::new(),
+        })
+    }
+
+    /// Leaf column index this writer produces chunks for.
+    #[must_use]
+    pub const fn column_index(&self) -> u32 {
+        self.column_index
+    }
+
+    /// Estimated encoded uncompressed bytes accumulated in the active chunk (flushed pages
+    /// + open page + dictionary), used by higher-level writers to decide row-group splits.
+    #[must_use]
+    pub fn estimated_uncompressed_bytes(&self) -> u64 {
+        let open_values = if self.dict_active {
+            (self.page_dict_ids.len() as u64) * 2
+        } else if self.physical_type == PhysicalType::Boolean {
+            self.page_bool_encoder.byte_len() as u64
+        } else {
+            self.page_plain_bytes.len() as u64
+        };
+        let dict_bytes = self.dict.as_ref().map_or(0, DictionaryTable::plain_bytes);
+        self.chunk_uncompressed_bytes
+            .saturating_add(open_values)
+            .saturating_add(dict_bytes)
+    }
+
+    /// Starts a new column chunk, taking ownership of `buf` (cleared while preserving
+    /// capacities).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WriteError::ChunkAlreadyStarted`] if a chunk is already active.
+    pub fn begin_chunk(&mut self, mut buf: ChunkBuffer) -> Result<(), WriteError> {
+        if self.active_buf.is_some() {
+            return Err(WriteError::ChunkAlreadyStarted);
+        }
+        self.aborted_buf = None;
+        buf.clear();
+        self.active_buf = Some(buf);
+        self.reset_chunk_state();
+        Ok(())
+    }
+
+    /// Aborts the active (or previously errored) chunk and returns its [`ChunkBuffer`] so
+    /// capacities can be recycled.
+    pub fn abort_chunk(&mut self) -> Option<ChunkBuffer> {
+        self.reset_chunk_state();
+        self.active_buf.take().or_else(|| self.aborted_buf.take())
+    }
+
+    /// Appends one batch of rows to the active column chunk, flushing completed data pages
+    /// into the active [`ChunkBuffer`] as page size/row limits are reached.
+    ///
+    /// On error, the writer transitions to an idle state so a stray [`Self::finish_chunk`]
+    /// fails cleanly; call [`Self::abort_chunk`] to reclaim the [`ChunkBuffer`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WriteError`] on contract, type, UTF-8, offset, decimal, limit, or
+    /// compression errors.
+    pub fn write_batch(
+        &mut self,
+        input: ColumnInput<'_>,
+        compressors: &mut Compressors,
+    ) -> Result<(), WriteError> {
+        if self.active_buf.is_none() {
+            return Err(WriteError::ChunkNotStarted);
+        }
+        let result = self.write_batch_inner(input, compressors);
+        if result.is_err() {
+            // Transition to idle/error state and stash buffer for `abort_chunk()`.
+            self.aborted_buf = self.active_buf.take();
+            self.reset_chunk_state();
+        }
+        result
+    }
+
+    /// Finalizes the active column chunk, flushing the trailing data page and emitting the
+    /// `DictionaryPage` (if any) into `ChunkBuffer::dictionary_page`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WriteError::ChunkNotStarted`] if no chunk is active, or a page/codec
+    /// error if flushing fails.
+    pub fn finish_chunk(
+        &mut self,
+        compressors: &mut Compressors,
+    ) -> Result<FinishedChunk, WriteError> {
+        if self.active_buf.is_none() {
+            return Err(WriteError::ChunkNotStarted);
+        }
+        let res = self.finish_chunk_inner(compressors);
+        if res.is_err() {
+            self.aborted_buf = self.active_buf.take();
+            self.reset_chunk_state();
+        }
+        res
+    }
+
+    fn reset_chunk_state(&mut self) {
+        if let Some(dict) = &mut self.dict {
+            dict.clear();
+            self.dict_active = true;
+        } else {
+            self.dict_active = false;
+        }
+        self.dict_pages_flushed = 0;
+        self.dict_remap.clear();
+        self.dict_remap_identity = None;
+        self.reset_open_page();
+        self.chunk_num_values = 0;
+        self.chunk_num_rows = 0;
+        self.chunk_uncompressed_bytes = 0;
+        self.chunk_compressed_bytes = 0;
+        self.chunk_encodings = Encodings::default();
+        self.chunk_encoding_stats.clear();
+    }
+
+    fn reset_open_page(&mut self) {
+        self.page_value_count = 0;
+        self.page_null_count = 0;
+        self.page_row_count = 0;
+        self.page_plain_bytes.clear();
+        self.page_bool_encoder.clear();
+        self.page_dict_ids.clear();
+        if self.def_level_max > 0 {
+            self.def_level_encoder.reset(1);
+        }
+    }
+
+    fn record_encoding_stat(&mut self, page_type: PageType, encoding: Encoding) {
+        self.chunk_encodings.insert(encoding);
+        if let Some(stat) = self
+            .chunk_encoding_stats
+            .iter_mut()
+            .find(|s| s.page_type == page_type && s.encoding == encoding)
+        {
+            stat.count = stat.count.saturating_add(1);
+        } else {
+            self.chunk_encoding_stats.push(EncodingStat {
+                page_type,
+                encoding,
+                count: 1,
+            });
+        }
+    }
+
+    fn write_batch_inner(
+        &mut self,
+        input: ColumnInput<'_>,
+        compressors: &mut Compressors,
+    ) -> Result<(), WriteError> {
+        if self.def_level_max > 1 || self.rep_level_max > 0 {
+            return Err(WriteError::InvalidLevels {
+                detail: "nested and repeated columns are not yet enabled in this writer increment",
+            });
+        }
+        if input.definition_levels().is_some() {
+            return Err(WriteError::UnexpectedLevels {
+                level_kind: "definition",
+            });
+        }
+        if input.repetition_levels().is_some() {
+            return Err(WriteError::UnexpectedLevels {
+                level_kind: "repetition",
+            });
+        }
+
+        let row_count = input.row_count() as usize;
+        let validity = if self.def_level_max == 0 {
+            if input.validity().is_some() {
+                return Err(WriteError::UnexpectedValidity);
+            }
+            if matches!(input.values(), ValuesInput::AllNull) && row_count > 0 {
+                return Err(WriteError::UnexpectedValidity);
+            }
+            ValidityInput::AllValid
+        } else {
+            let Some(val) = input.validity() else {
+                return Err(WriteError::MissingValidity);
+            };
+            if let ValidityInput::Bitmap(bits) = val
+                && bits.len() != row_count
+            {
+                return Err(WriteError::InputLengthMismatch {
+                    expected: row_count,
+                    found: bits.len(),
+                });
+            }
+            val
+        };
+
+        validate_values_layout(
+            input.values(),
+            self.physical_type,
+            self.type_length,
+            row_count,
+        )?;
+        if row_count == 0 {
+            return Ok(());
+        }
+
+        // Fast path: all-null batch on an optional column.
+        if matches!(validity, ValidityInput::AllNull)
+            || matches!(input.values(), ValuesInput::AllNull)
+        {
+            if self.def_level_max == 0 {
+                return Err(WriteError::UnexpectedValidity);
+            }
+            return self.write_all_null_rows(row_count, compressors);
+        }
+
+        match input.values() {
+            ValuesInput::AllNull => unreachable!("handled above"),
+            ValuesInput::Dictionary {
+                keys,
+                key_width,
+                dictionary,
+            } => self.write_dictionary_input(
+                keys,
+                key_width,
+                dictionary,
+                validity,
+                row_count,
+                compressors,
+            ),
+            ValuesInput::Bitmap(bits) => {
+                self.write_boolean_batch(bits, validity, row_count, compressors)
+            }
+            ValuesInput::Fixed { values, value_size } => self.write_fixed_batch(
+                values,
+                value_size as usize,
+                validity,
+                row_count,
+                compressors,
+            ),
+            ValuesInput::NarrowInt { values, width } => {
+                self.write_narrow_int_batch(values, width, validity, row_count, compressors)
+            }
+            ValuesInput::Decimal {
+                values,
+                input_width,
+            } => self.write_decimal_batch(values, input_width, validity, row_count, compressors),
+            ValuesInput::ByteArray32 { values, offsets } => {
+                self.write_byte_array32_batch(values, offsets, validity, row_count, compressors)
+            }
+            ValuesInput::ByteArray64 { values, offsets } => {
+                self.write_byte_array64_batch(values, offsets, validity, row_count, compressors)
+            }
+            ValuesInput::ByteView { views, buffers } => {
+                self.write_byte_view_batch(views, buffers, validity, row_count, compressors)
+            }
+        }
+    }
+
+    fn write_all_null_rows(
+        &mut self,
+        row_count: usize,
+        compressors: &mut Compressors,
+    ) -> Result<(), WriteError> {
+        let mut remaining = row_count;
+        while remaining > 0 {
+            let room = self
+                .options
+                .data_page_row_count_limit
+                .saturating_sub(self.page_row_count) as usize;
+            let take = remaining.min(room.max(1));
+            self.def_level_encoder.push_repeated(0, take);
+            self.page_value_count += take as u32;
+            self.page_null_count += take as u32;
+            self.page_row_count += take as u32;
+            remaining -= take;
+            if self.should_flush_page() {
+                self.flush_open_page(compressors)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_boolean_batch(
+        &mut self,
+        bits: super::input::BitSlice<'_>,
+        validity: ValidityInput<'_>,
+        row_count: usize,
+        compressors: &mut Compressors,
+    ) -> Result<(), WriteError> {
+        match validity {
+            ValidityInput::AllValid => {
+                let mut offset = 0_usize;
+                while offset < row_count {
+                    let room = self.rows_until_page_limit();
+                    let take = (row_count - offset).min(room);
+                    if self.def_level_max > 0 {
+                        self.def_level_encoder.push_repeated(1, take);
+                    }
+                    self.page_bool_encoder.push_bits(
+                        bits.bytes(),
+                        bits.bit_offset() + offset,
+                        take,
+                    );
+                    self.page_value_count += take as u32;
+                    self.page_row_count += take as u32;
+                    offset += take;
+                    if self.should_flush_page() {
+                        self.flush_open_page(compressors)?;
+                    }
+                }
+            }
+            ValidityInput::Bitmap(val_bits) => {
+                let mut offset = 0_usize;
+                while offset < row_count {
+                    let room = self.rows_until_page_limit();
+                    let take = (row_count - offset).min(room);
+                    self.def_level_encoder.push_bitmap_1bit(
+                        val_bits.bytes(),
+                        val_bits.bit_offset() + offset,
+                        take,
+                    );
+                    for i in offset..offset + take {
+                        if val_bits.is_set(i) {
+                            self.page_bool_encoder.push_bit(bits.is_set(i));
+                        } else {
+                            self.page_null_count += 1;
+                        }
+                    }
+                    self.page_value_count += take as u32;
+                    self.page_row_count += take as u32;
+                    offset += take;
+                    if self.should_flush_page() {
+                        self.flush_open_page(compressors)?;
+                    }
+                }
+            }
+            ValidityInput::AllNull => unreachable!("handled above"),
+        }
+        Ok(())
+    }
+
+    fn write_fixed_batch(
+        &mut self,
+        values: &[u8],
+        value_size: usize,
+        validity: ValidityInput<'_>,
+        row_count: usize,
+        compressors: &mut Compressors,
+    ) -> Result<(), WriteError> {
+        // Bulk PLAIN fast path when dictionary is disabled/abandoned.
+        if !self.dict_active {
+            return self.write_fixed_plain_bulk(
+                values,
+                value_size,
+                validity,
+                row_count,
+                compressors,
+            );
+        }
+
+        for slot in 0..row_count {
+            if validity.is_valid(slot) {
+                let raw = &values[slot * value_size..(slot + 1) * value_size];
+                self.push_valid_fixed(raw, compressors)?;
+            } else {
+                if self.def_level_max > 0 {
+                    self.def_level_encoder.push(0);
+                }
+                self.page_value_count += 1;
+                self.page_null_count += 1;
+                self.page_row_count += 1;
+            }
+            if self.should_flush_page() {
+                self.flush_open_page(compressors)?;
+                if !self.dict_active && slot + 1 < row_count {
+                    return self.write_fixed_plain_bulk_from(
+                        values,
+                        value_size,
+                        validity,
+                        slot + 1,
+                        row_count,
+                        compressors,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn write_fixed_plain_bulk(
+        &mut self,
+        values: &[u8],
+        value_size: usize,
+        validity: ValidityInput<'_>,
+        row_count: usize,
+        compressors: &mut Compressors,
+    ) -> Result<(), WriteError> {
+        self.write_fixed_plain_bulk_from(values, value_size, validity, 0, row_count, compressors)
+    }
+
+    fn write_fixed_plain_bulk_from(
+        &mut self,
+        values: &[u8],
+        value_size: usize,
+        validity: ValidityInput<'_>,
+        mut offset: usize,
+        row_count: usize,
+        compressors: &mut Compressors,
+    ) -> Result<(), WriteError> {
+        let max_by_bytes = (self.options.data_page_size_target as usize / value_size.max(1)).max(1);
+        match validity {
+            ValidityInput::AllValid => {
+                while offset < row_count {
+                    let by_rows = self.rows_until_page_limit();
+                    let bytes_left = (self.options.data_page_size_target as usize)
+                        .saturating_sub(self.page_plain_bytes.len());
+                    let by_bytes = (bytes_left / value_size.max(1)).max(1).min(max_by_bytes);
+                    let take = (row_count - offset).min(by_rows).min(by_bytes);
+                    if self.def_level_max > 0 {
+                        self.def_level_encoder.push_repeated(1, take);
+                    }
+                    self.page_plain_bytes.extend_from_slice(
+                        &values[offset * value_size..(offset + take) * value_size],
+                    );
+                    self.page_value_count += take as u32;
+                    self.page_row_count += take as u32;
+                    offset += take;
+                    if self.should_flush_page() {
+                        self.flush_open_page(compressors)?;
+                    }
+                }
+            }
+            ValidityInput::Bitmap(val_bits) => {
+                while offset < row_count {
+                    let by_rows = self.rows_until_page_limit();
+                    let bytes_left = (self.options.data_page_size_target as usize)
+                        .saturating_sub(self.page_plain_bytes.len());
+                    let by_bytes = (bytes_left / value_size.max(1)).max(1).min(max_by_bytes);
+                    let take = (row_count - offset).min(by_rows).min(by_bytes);
+                    self.def_level_encoder.push_bitmap_1bit(
+                        val_bits.bytes(),
+                        val_bits.bit_offset() + offset,
+                        take,
+                    );
+                    for i in offset..offset + take {
+                        if val_bits.is_set(i) {
+                            self.page_plain_bytes
+                                .extend_from_slice(&values[i * value_size..(i + 1) * value_size]);
+                        } else {
+                            self.page_null_count += 1;
+                        }
+                    }
+                    self.page_value_count += take as u32;
+                    self.page_row_count += take as u32;
+                    offset += take;
+                    if self.should_flush_page() {
+                        self.flush_open_page(compressors)?;
+                    }
+                }
+            }
+            ValidityInput::AllNull => unreachable!("handled above"),
+        }
+        Ok(())
+    }
+
+    fn write_narrow_int_batch(
+        &mut self,
+        values: &[u8],
+        width: NarrowIntInput,
+        validity: ValidityInput<'_>,
+        row_count: usize,
+        compressors: &mut Compressors,
+    ) -> Result<(), WriteError> {
+        for slot in 0..row_count {
+            if validity.is_valid(slot) {
+                let raw = width.read_i32(values, slot).to_le_bytes();
+                self.push_valid_fixed(&raw, compressors)?;
+            } else {
+                if self.def_level_max > 0 {
+                    self.def_level_encoder.push(0);
+                }
+                self.page_value_count += 1;
+                self.page_null_count += 1;
+                self.page_row_count += 1;
+            }
+            if self.should_flush_page() {
+                self.flush_open_page(compressors)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_decimal_batch(
+        &mut self,
+        values: &[u8],
+        input_width: DecimalInputWidth,
+        validity: ValidityInput<'_>,
+        row_count: usize,
+        compressors: &mut Compressors,
+    ) -> Result<(), WriteError> {
+        match (input_width, self.physical_type) {
+            (DecimalInputWidth::Decimal32, PhysicalType::Int32) => {
+                return self.write_fixed_batch(values, 4, validity, row_count, compressors);
+            }
+            (DecimalInputWidth::Decimal64, PhysicalType::Int64) => {
+                return self.write_fixed_batch(values, 8, validity, row_count, compressors);
+            }
+            _ => {}
+        }
+        let mut scratch = [0_u8; 32];
+        for slot in 0..row_count {
+            if validity.is_valid(slot) {
+                let bytes = decimal_slot_to_be(
+                    values,
+                    input_width,
+                    self.physical_type,
+                    self.type_length,
+                    slot,
+                    &mut scratch,
+                )?;
+                if self.physical_type == PhysicalType::ByteArray {
+                    self.push_valid_byte_array(bytes, compressors)?;
+                } else {
+                    self.push_valid_fixed(bytes, compressors)?;
+                }
+            } else {
+                if self.def_level_max > 0 {
+                    self.def_level_encoder.push(0);
+                }
+                self.page_value_count += 1;
+                self.page_null_count += 1;
+                self.page_row_count += 1;
+            }
+            if self.should_flush_page() {
+                self.flush_open_page(compressors)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_byte_array32_batch(
+        &mut self,
+        values: &[u8],
+        offsets: &[u8],
+        validity: ValidityInput<'_>,
+        row_count: usize,
+        compressors: &mut Compressors,
+    ) -> Result<(), WriteError> {
+        for slot in 0..row_count {
+            if validity.is_valid(slot) {
+                let bytes = byte_array32_slot(values, offsets, slot)?;
+                check_utf8(bytes, slot, self.validate_utf8)?;
+                self.push_valid_byte_array(bytes, compressors)?;
+            } else {
+                if self.def_level_max > 0 {
+                    self.def_level_encoder.push(0);
+                }
+                self.page_value_count += 1;
+                self.page_null_count += 1;
+                self.page_row_count += 1;
+            }
+            if self.should_flush_page() {
+                self.flush_open_page(compressors)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_byte_array64_batch(
+        &mut self,
+        values: &[u8],
+        offsets: &[u8],
+        validity: ValidityInput<'_>,
+        row_count: usize,
+        compressors: &mut Compressors,
+    ) -> Result<(), WriteError> {
+        for slot in 0..row_count {
+            if validity.is_valid(slot) {
+                let bytes = byte_array64_slot(values, offsets, slot)?;
+                check_utf8(bytes, slot, self.validate_utf8)?;
+                self.push_valid_byte_array(bytes, compressors)?;
+            } else {
+                if self.def_level_max > 0 {
+                    self.def_level_encoder.push(0);
+                }
+                self.page_value_count += 1;
+                self.page_null_count += 1;
+                self.page_row_count += 1;
+            }
+            if self.should_flush_page() {
+                self.flush_open_page(compressors)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_byte_view_batch(
+        &mut self,
+        views: &[u8],
+        buffers: &[&[u8]],
+        validity: ValidityInput<'_>,
+        row_count: usize,
+        compressors: &mut Compressors,
+    ) -> Result<(), WriteError> {
+        for slot in 0..row_count {
+            if validity.is_valid(slot) {
+                let bytes = byte_view_slot(views, buffers, slot)?;
+                check_utf8(bytes, slot, self.validate_utf8)?;
+                self.push_valid_byte_array(bytes, compressors)?;
+            } else {
+                if self.def_level_max > 0 {
+                    self.def_level_encoder.push(0);
+                }
+                self.page_value_count += 1;
+                self.page_null_count += 1;
+                self.page_row_count += 1;
+            }
+            if self.should_flush_page() {
+                self.flush_open_page(compressors)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_dictionary_input(
+        &mut self,
+        keys: &[u8],
+        key_width: DictionaryKeyWidth,
+        dictionary: DictionaryValuesInput<'_>,
+        validity: ValidityInput<'_>,
+        row_count: usize,
+        compressors: &mut Compressors,
+    ) -> Result<(), WriteError> {
+        let dict_len = dictionary.len();
+        // Reset cross-batch remap table unless the caller provided a matching identity.
+        let reuse_remap = self.dict_active
+            && dictionary.identity().is_some()
+            && dictionary.identity() == self.dict_remap_identity
+            && self.dict_remap.len() == dict_len as usize;
+        if self.dict_active && !reuse_remap {
+            self.dict_remap.clear();
+            self.dict_remap.resize(dict_len as usize, u32::MAX);
+            self.dict_remap_identity = dictionary.identity();
+        }
+
+        let mut dec_scratch = [0_u8; 32];
+        for slot in 0..row_count {
+            if validity.is_valid(slot) {
+                let key = key_width.read_validated_key(keys, slot, dict_len)?;
+                // Arrow allows null entries inside `DictionaryArray::values()`. Fold them
+                // into logical nulls on optional columns; reject on required columns.
+                if !dictionary.validity().is_valid(key as usize) {
+                    if self.def_level_max == 0 {
+                        return Err(WriteError::UnexpectedValidity);
+                    }
+                    self.def_level_encoder.push(0);
+                    self.page_value_count += 1;
+                    self.page_null_count += 1;
+                    self.page_row_count += 1;
+                } else if self.dict_active {
+                    let cached = self.dict_remap[key as usize];
+                    if cached == u32::MAX {
+                        self.insert_dictionary_value_slot(
+                            *dictionary.values(),
+                            key as usize,
+                            &mut dec_scratch,
+                            compressors,
+                        )?;
+                        if self.dict_active
+                            && let Some(&mapped_id) = self.page_dict_ids.last()
+                        {
+                            self.dict_remap[key as usize] = mapped_id;
+                        }
+                    } else {
+                        if self.def_level_max > 0 {
+                            self.def_level_encoder.push(1);
+                        }
+                        self.page_dict_ids.push(cached);
+                        self.page_value_count += 1;
+                        self.page_row_count += 1;
+                    }
+                } else {
+                    self.materialize_dictionary_value_slot(
+                        *dictionary.values(),
+                        key as usize,
+                        &mut dec_scratch,
+                    )?;
+                }
+            } else {
+                if self.def_level_max > 0 {
+                    self.def_level_encoder.push(0);
+                }
+                self.page_value_count += 1;
+                self.page_null_count += 1;
+                self.page_row_count += 1;
+            }
+            if self.should_flush_page() {
+                self.flush_open_page(compressors)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn insert_dictionary_value_slot(
+        &mut self,
+        dict_values: ValuesInput<'_>,
+        dict_slot: usize,
+        dec_scratch: &mut [u8; 32],
+        compressors: &mut Compressors,
+    ) -> Result<(), WriteError> {
+        match dict_values {
+            ValuesInput::Fixed { values, value_size } => {
+                let sz = value_size as usize;
+                let raw = &values[dict_slot * sz..(dict_slot + 1) * sz];
+                self.push_valid_fixed_inner(raw, false, compressors)
+            }
+            ValuesInput::NarrowInt { values, width } => {
+                let raw = width.read_i32(values, dict_slot).to_le_bytes();
+                self.push_valid_fixed_inner(&raw, false, compressors)
+            }
+            ValuesInput::Decimal {
+                values,
+                input_width,
+            } => match (input_width, self.physical_type) {
+                (DecimalInputWidth::Decimal32, PhysicalType::Int32) => {
+                    let raw = &values[dict_slot * 4..(dict_slot + 1) * 4];
+                    self.push_valid_fixed_inner(raw, false, compressors)
+                }
+                (DecimalInputWidth::Decimal64, PhysicalType::Int64) => {
+                    let raw = &values[dict_slot * 8..(dict_slot + 1) * 8];
+                    self.push_valid_fixed_inner(raw, false, compressors)
+                }
+                _ => {
+                    let bytes = decimal_slot_to_be(
+                        values,
+                        input_width,
+                        self.physical_type,
+                        self.type_length,
+                        dict_slot,
+                        dec_scratch,
+                    )?;
+                    if self.physical_type == PhysicalType::ByteArray {
+                        self.push_valid_byte_array_inner(bytes, false, compressors)
+                    } else {
+                        self.push_valid_fixed_inner(bytes, false, compressors)
+                    }
+                }
+            },
+            ValuesInput::ByteArray32 { values, offsets } => {
+                let bytes = byte_array32_slot(values, offsets, dict_slot)?;
+                check_utf8(bytes, dict_slot, self.validate_utf8)?;
+                self.push_valid_byte_array_inner(bytes, false, compressors)
+            }
+            ValuesInput::ByteArray64 { values, offsets } => {
+                let bytes = byte_array64_slot(values, offsets, dict_slot)?;
+                check_utf8(bytes, dict_slot, self.validate_utf8)?;
+                self.push_valid_byte_array_inner(bytes, false, compressors)
+            }
+            ValuesInput::ByteView { views, buffers } => {
+                let bytes = byte_view_slot(views, buffers, dict_slot)?;
+                check_utf8(bytes, dict_slot, self.validate_utf8)?;
+                self.push_valid_byte_array_inner(bytes, false, compressors)
+            }
+            ValuesInput::Bitmap(_) | ValuesInput::AllNull | ValuesInput::Dictionary { .. } => {
+                unreachable!("validated or non-dictionary physical type")
+            }
+        }
+    }
+
+    fn materialize_dictionary_value_slot(
+        &mut self,
+        dict_values: ValuesInput<'_>,
+        dict_slot: usize,
+        dec_scratch: &mut [u8; 32],
+    ) -> Result<(), WriteError> {
+        if self.def_level_max > 0 {
+            self.def_level_encoder.push(1);
+        }
+        match dict_values {
+            ValuesInput::Bitmap(bits) => {
+                self.page_bool_encoder.push_bit(bits.is_set(dict_slot));
+            }
+            ValuesInput::Fixed { values, value_size } => {
+                let sz = value_size as usize;
+                self.page_plain_bytes
+                    .extend_from_slice(&values[dict_slot * sz..(dict_slot + 1) * sz]);
+            }
+            ValuesInput::NarrowInt { values, width } => {
+                let raw = width.read_i32(values, dict_slot).to_le_bytes();
+                self.page_plain_bytes.extend_from_slice(&raw);
+            }
+            ValuesInput::Decimal {
+                values,
+                input_width,
+            } => match (input_width, self.physical_type) {
+                (DecimalInputWidth::Decimal32, PhysicalType::Int32) => {
+                    self.page_plain_bytes
+                        .extend_from_slice(&values[dict_slot * 4..(dict_slot + 1) * 4]);
+                }
+                (DecimalInputWidth::Decimal64, PhysicalType::Int64) => {
+                    self.page_plain_bytes
+                        .extend_from_slice(&values[dict_slot * 8..(dict_slot + 1) * 8]);
+                }
+                _ => {
+                    let bytes = decimal_slot_to_be(
+                        values,
+                        input_width,
+                        self.physical_type,
+                        self.type_length,
+                        dict_slot,
+                        dec_scratch,
+                    )?;
+                    if self.physical_type == PhysicalType::ByteArray {
+                        encode_plain_byte_array(&mut self.page_plain_bytes, bytes);
+                    } else {
+                        self.page_plain_bytes.extend_from_slice(bytes);
+                    }
+                }
+            },
+            ValuesInput::ByteArray32 { values, offsets } => {
+                let bytes = byte_array32_slot(values, offsets, dict_slot)?;
+                check_utf8(bytes, dict_slot, self.validate_utf8)?;
+                encode_plain_byte_array(&mut self.page_plain_bytes, bytes);
+            }
+            ValuesInput::ByteArray64 { values, offsets } => {
+                let bytes = byte_array64_slot(values, offsets, dict_slot)?;
+                check_utf8(bytes, dict_slot, self.validate_utf8)?;
+                encode_plain_byte_array(&mut self.page_plain_bytes, bytes);
+            }
+            ValuesInput::ByteView { views, buffers } => {
+                let bytes = byte_view_slot(views, buffers, dict_slot)?;
+                check_utf8(bytes, dict_slot, self.validate_utf8)?;
+                encode_plain_byte_array(&mut self.page_plain_bytes, bytes);
+            }
+            ValuesInput::AllNull | ValuesInput::Dictionary { .. } => {
+                unreachable!("validated")
+            }
+        }
+        self.page_value_count += 1;
+        self.page_row_count += 1;
+        Ok(())
+    }
+
+    #[inline]
+    fn push_valid_fixed(
+        &mut self,
+        raw: &[u8],
+        compressors: &mut Compressors,
+    ) -> Result<(), WriteError> {
+        self.push_valid_fixed_inner(raw, true, compressors)
+    }
+
+    #[inline]
+    fn push_valid_fixed_inner(
+        &mut self,
+        raw: &[u8],
+        allow_checkpoint1: bool,
+        compressors: &mut Compressors,
+    ) -> Result<(), WriteError> {
+        if self.dict_active
+            && let Some(dict) = self.dict.as_mut()
+        {
+            let outcome = match raw.len() {
+                4 => dict.insert_u32(u32::from_le_bytes(raw.try_into().unwrap_or([0; 4]))),
+                8 => dict.insert_u64(u64::from_le_bytes(raw.try_into().unwrap_or([0; 8]))),
+                _ => dict.insert_bytes(raw),
+            };
+            match outcome {
+                DictInsertOutcome::Id(id) => {
+                    if self.def_level_max > 0 {
+                        self.def_level_encoder.push(1);
+                    }
+                    self.page_dict_ids.push(id);
+                    self.page_value_count += 1;
+                    self.page_row_count += 1;
+                    if allow_checkpoint1
+                        && self.dict_pages_flushed == 0
+                        && self
+                            .dict
+                            .as_ref()
+                            .is_some_and(DictionaryTable::should_abandon_checkpoint1)
+                    {
+                        self.abandon_dictionary_on_page_zero();
+                    }
+                    return Ok(());
+                }
+                DictInsertOutcome::LimitReached => {
+                    self.handle_dictionary_limit_reached(compressors)?;
+                }
+            }
+        }
+        if self.def_level_max > 0 {
+            self.def_level_encoder.push(1);
+        }
+        self.page_plain_bytes.extend_from_slice(raw);
+        self.page_value_count += 1;
+        self.page_row_count += 1;
+        Ok(())
+    }
+
+    #[inline]
+    fn push_valid_byte_array(
+        &mut self,
+        bytes: &[u8],
+        compressors: &mut Compressors,
+    ) -> Result<(), WriteError> {
+        self.push_valid_byte_array_inner(bytes, true, compressors)
+    }
+
+    #[inline]
+    fn push_valid_byte_array_inner(
+        &mut self,
+        bytes: &[u8],
+        allow_checkpoint1: bool,
+        compressors: &mut Compressors,
+    ) -> Result<(), WriteError> {
+        if self.dict_active
+            && let Some(dict) = self.dict.as_mut()
+        {
+            let outcome = dict.insert_bytes(bytes);
+            match outcome {
+                DictInsertOutcome::Id(id) => {
+                    if self.def_level_max > 0 {
+                        self.def_level_encoder.push(1);
+                    }
+                    self.page_dict_ids.push(id);
+                    self.page_value_count += 1;
+                    self.page_row_count += 1;
+                    if allow_checkpoint1
+                        && self.dict_pages_flushed == 0
+                        && self
+                            .dict
+                            .as_ref()
+                            .is_some_and(DictionaryTable::should_abandon_checkpoint1)
+                    {
+                        self.abandon_dictionary_on_page_zero();
+                    }
+                    return Ok(());
+                }
+                DictInsertOutcome::LimitReached => {
+                    self.handle_dictionary_limit_reached(compressors)?;
+                }
+            }
+        }
+        if self.def_level_max > 0 {
+            self.def_level_encoder.push(1);
+        }
+        encode_plain_byte_array(&mut self.page_plain_bytes, bytes);
+        self.page_value_count += 1;
+        self.page_row_count += 1;
+        Ok(())
+    }
+
+    /// Abandons dictionary encoding before any dictionary data page has been flushed,
+    /// re-encoding buffered page-0 IDs into `PLAIN` and freeing dictionary memory so no
+    /// orphan `DictionaryPage` is ever emitted.
+    fn abandon_dictionary_on_page_zero(&mut self) {
+        debug_assert_eq!(self.dict_pages_flushed, 0);
+        if let Some(dict) = &mut self.dict {
+            dict.reencode_ids_as_plain(&self.page_dict_ids, &mut self.page_plain_bytes);
+            dict.release_memory();
+        }
+        self.page_dict_ids.clear();
+        self.dict_active = false;
+        self.dict_remap.clear();
+        self.dict_remap_identity = None;
+    }
+
+    /// Handles dictionary page-size or entry-count cap hit:
+    /// - On page 0 (`dict_pages_flushed == 0`): rewrites page 0 to `PLAIN` and frees dict.
+    /// - On page `K > 0`: flushes the open partial page as dictionary-encoded first, then
+    ///   switches to `PLAIN` for the current and subsequent values.
+    fn handle_dictionary_limit_reached(
+        &mut self,
+        compressors: &mut Compressors,
+    ) -> Result<(), WriteError> {
+        if self.dict_pages_flushed == 0 {
+            self.abandon_dictionary_on_page_zero();
+            return Ok(());
+        }
+        if self.page_value_count > 0 {
+            self.flush_open_page(compressors)?;
+        }
+        self.dict_active = false;
+        self.dict_remap.clear();
+        self.dict_remap_identity = None;
+        Ok(())
+    }
+
+    #[inline]
+    fn rows_until_page_limit(&self) -> usize {
+        self.options
+            .data_page_row_count_limit
+            .saturating_sub(self.page_row_count)
+            .max(1) as usize
+    }
+
+    #[inline]
+    fn should_flush_page(&self) -> bool {
+        if self.page_row_count >= self.options.data_page_row_count_limit {
+            return true;
+        }
+        let target = self.options.data_page_size_target as usize;
+        if self.dict_active {
+            // Conservative uncompressed estimate for dictionary IDs (~2 bytes/ID).
+            self.page_dict_ids.len().saturating_mul(2) >= target
+        } else if self.physical_type == PhysicalType::Boolean {
+            self.page_bool_encoder.byte_len() >= target
+        } else {
+            self.page_plain_bytes.len() >= target
+        }
+    }
+
+    fn prepare_open_page_values(&mut self) -> (Encoding, bool) {
+        let dict_bw = if self.dict_active {
+            self.dict
+                .as_ref()
+                .filter(|d| !d.is_empty())
+                .map(DictionaryTable::bit_width)
+        } else {
+            None
+        };
+        if let Some(bw) = dict_bw {
+            self.dict_rle_encoder.reset(bw);
+            self.dict_rle_encoder.push_slice_u32(&self.page_dict_ids);
+            self.page_plain_bytes.clear();
+            self.dict_rle_encoder
+                .finish_with_bit_width(&mut self.page_plain_bytes);
+            (self.options.dictionary_data_encoding(), true)
+        } else {
+            (Encoding::Plain, false)
+        }
+    }
+
+    fn flush_open_page(&mut self, compressors: &mut Compressors) -> Result<(), WriteError> {
+        if self.page_value_count == 0 {
+            return Ok(());
+        }
+
+        let (encoding, use_dict_page) = self.prepare_open_page_values();
+        let has_def = self.def_level_max > 0;
+        let def_bytes_slice: &[u8] = if has_def {
+            self.def_level_encoder.finish()
+        } else {
+            &[]
+        };
+        let values_bytes: &[u8] = if !use_dict_page && self.physical_type == PhysicalType::Boolean {
+            self.page_bool_encoder.as_bytes()
+        } else {
+            self.page_plain_bytes.as_slice()
+        };
+
+        let Some(active_buf) = self.active_buf.as_mut() else {
+            return Err(WriteError::ChunkNotStarted);
+        };
+        let out_buf = &mut active_buf.data_pages;
+
+        let page_meta: WrittenPageMeta = match self.options.page_version {
+            PageVersion::V1 => write_v1_data_page(
+                &[],
+                def_bytes_slice,
+                values_bytes,
+                self.page_value_count,
+                encoding,
+                false,
+                has_def,
+                self.options.compression,
+                self.options.write_checksums,
+                &self.options.limits,
+                compressors,
+                out_buf,
+            )?,
+            PageVersion::V2 => write_v2_data_page(
+                &[],
+                def_bytes_slice,
+                values_bytes,
+                self.page_value_count,
+                self.page_null_count,
+                self.page_row_count,
+                encoding,
+                self.options.compression,
+                self.options.write_checksums,
+                &self.options.limits,
+                compressors,
+                out_buf,
+            )?,
+        };
+
+        let page_type = match self.options.page_version {
+            PageVersion::V1 => PageType::Data,
+            PageVersion::V2 => PageType::DataV2,
+        };
+        self.record_encoding_stat(page_type, encoding);
+        // V1 data pages always use RLE for definition/repetition levels in `ColumnMetaData.encodings`.
+        if self.options.page_version == PageVersion::V1 {
+            self.chunk_encodings.insert(Encoding::Rle);
+        }
+        if use_dict_page {
+            self.dict_pages_flushed += 1;
+            // Checkpoint 2: check marginal uniqueness at page boundary.
+            if self
+                .dict
+                .as_mut()
+                .is_some_and(DictionaryTable::check_page_boundary_abandon)
+            {
+                self.dict_active = false;
+                self.dict_remap.clear();
+                self.dict_remap_identity = None;
+            }
+        }
+
+        self.chunk_num_values = self
+            .chunk_num_values
+            .checked_add(u64::from(self.page_value_count))
+            .ok_or(WriteError::RowGroupTooLarge)?;
+        self.chunk_num_rows = self
+            .chunk_num_rows
+            .checked_add(u64::from(self.page_row_count))
+            .ok_or(WriteError::RowGroupTooLarge)?;
+        self.chunk_uncompressed_bytes = self
+            .chunk_uncompressed_bytes
+            .checked_add(page_meta.total_uncompressed_bytes)
+            .ok_or(WriteError::RowGroupTooLarge)?;
+        self.chunk_compressed_bytes = self
+            .chunk_compressed_bytes
+            .checked_add(u64::from(page_meta.total_compressed_bytes))
+            .ok_or(WriteError::RowGroupTooLarge)?;
+
+        self.reset_open_page();
+        Ok(())
+    }
+
+    fn finish_chunk_inner(
+        &mut self,
+        compressors: &mut Compressors,
+    ) -> Result<FinishedChunk, WriteError> {
+        if self.page_value_count > 0 {
+            self.flush_open_page(compressors)?;
+        }
+
+        let mut has_dictionary_page = false;
+        let mut dictionary_page_size = 0_u64;
+        if self.dict_pages_flushed > 0
+            && let Some(dict) = &self.dict
+            && !dict.is_empty()
+        {
+            dict.encode_plain_dictionary(&mut self.dict_page_scratch);
+            let dict_encoding = self.options.dictionary_page_encoding();
+            let Some(active_buf) = self.active_buf.as_mut() else {
+                return Err(WriteError::ChunkNotStarted);
+            };
+            let dict_out = &mut active_buf.dictionary_page;
+            let dict_meta = write_dictionary_page(
+                &self.dict_page_scratch,
+                dict.len(),
+                dict_encoding,
+                self.options.compression,
+                self.options.write_checksums,
+                &self.options.limits,
+                compressors,
+                dict_out,
+            )?;
+            dictionary_page_size = dict_out.len() as u64;
+            has_dictionary_page = true;
+            self.record_encoding_stat(PageType::Dictionary, dict_encoding);
+            self.chunk_uncompressed_bytes = self
+                .chunk_uncompressed_bytes
+                .checked_add(dict_meta.total_uncompressed_bytes)
+                .ok_or(WriteError::RowGroupTooLarge)?;
+            self.chunk_compressed_bytes = self
+                .chunk_compressed_bytes
+                .checked_add(u64::from(dict_meta.total_compressed_bytes))
+                .ok_or(WriteError::RowGroupTooLarge)?;
+        }
+
+        let Some(buffer) = self.active_buf.take() else {
+            return Err(WriteError::ChunkNotStarted);
+        };
+        let data_pages_size = buffer.data_pages.len() as u64;
+        debug_assert_eq!(
+            dictionary_page_size + data_pages_size,
+            self.chunk_compressed_bytes
+        );
+
+        let meta = FinishedChunkMeta {
+            column_index: self.column_index,
+            physical_type: self.physical_type,
+            codec: self.options.compression.codec(),
+            encodings: self.chunk_encodings,
+            encoding_stats: self.chunk_encoding_stats.clone(),
+            num_values: self.chunk_num_values,
+            num_rows: self.chunk_num_rows,
+            total_uncompressed_size: self.chunk_uncompressed_bytes,
+            total_compressed_size: self.chunk_compressed_bytes,
+            dictionary_page_size,
+            data_pages_size,
+            has_dictionary_page,
+        };
+        self.reset_chunk_state();
+        Ok(FinishedChunk { meta, buffer })
+    }
+}

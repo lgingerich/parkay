@@ -172,6 +172,140 @@ pub(crate) fn eval_plain_byte_arrays(
     Ok(())
 }
 
+/// Appends one PLAIN `BYTE_ARRAY` value (`[len: u32 LE][bytes]`) into `out`.
+#[inline]
+pub(crate) fn encode_plain_byte_array(out: &mut Vec<u8>, bytes: &[u8]) {
+    debug_assert!(i32::try_from(bytes.len()).is_ok());
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+/// Streaming LSB-first PLAIN `BOOLEAN` bit-packer supporting arbitrary multi-batch appends
+/// and arbitrary input `bit_offset` slices with zero per-bit work on aligned inputs.
+#[derive(Debug, Default)]
+pub(crate) struct PlainBoolEncoder {
+    bytes: Vec<u8>,
+    bit_len: usize,
+}
+
+impl PlainBoolEncoder {
+    /// Creates an empty encoder.
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            bit_len: 0,
+        }
+    }
+
+    /// Clears encoded bits while retaining buffer capacity.
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.bytes.clear();
+        self.bit_len = 0;
+    }
+
+    /// Current byte size of the encoded bitmap.
+    #[must_use]
+    #[inline]
+    pub(crate) fn byte_len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Encoded PLAIN boolean bytes (trailing unused bits in the final byte are zeroed).
+    #[must_use]
+    #[inline]
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Appends one boolean bit.
+    #[inline]
+    pub(crate) fn push_bit(&mut self, value: bool) {
+        let bit_in_byte = self.bit_len & 7;
+        if bit_in_byte == 0 {
+            self.bytes.push(u8::from(value));
+        } else if value {
+            let last = self.bytes.len() - 1;
+            self.bytes[last] |= 1_u8 << bit_in_byte;
+        }
+        self.bit_len += 1;
+    }
+
+    /// Appends `len` bits starting at `bit_offset` in `src`.
+    pub(crate) fn push_bits(&mut self, src: &[u8], bit_offset: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        debug_assert!(bit_offset.saturating_add(len).div_ceil(8) <= src.len());
+
+        let mut remaining = len;
+        let mut src_bit = bit_offset;
+
+        // Finish any partially filled tail byte in `self.bytes`.
+        let dst_rem = self.bit_len & 7;
+        if dst_rem != 0 {
+            let take = remaining.min(8 - dst_rem);
+            let word = bits_at(src, src_bit);
+            let mask = (1_u8 << take) - 1;
+            let last = self.bytes.len() - 1;
+            self.bytes[last] |= ((word as u8) & mask) << dst_rem;
+            self.bit_len += take;
+            src_bit += take;
+            remaining -= take;
+        }
+
+        if remaining == 0 {
+            return;
+        }
+        debug_assert_eq!(self.bit_len & 7, 0);
+
+        // Fast path: source is also byte-aligned.
+        if src_bit.trailing_zeros() >= 3 {
+            let byte_start = src_bit >> 3;
+            let full_bytes = remaining >> 3;
+            self.bytes
+                .extend_from_slice(&src[byte_start..byte_start + full_bytes]);
+            self.bit_len += full_bytes << 3;
+            let tail_bits = remaining & 7;
+            if tail_bits != 0 {
+                let mask = (1_u8 << tail_bits) - 1;
+                self.bytes.push(src[byte_start + full_bytes] & mask);
+                self.bit_len += tail_bits;
+            }
+            return;
+        }
+
+        // Unaligned source, byte-aligned destination: copy 64 bits at a time via shifted loads.
+        while remaining >= 64 {
+            let word = bits_at(src, src_bit);
+            self.bytes.extend_from_slice(&word.to_le_bytes());
+            self.bit_len += 64;
+            src_bit += 64;
+            remaining -= 64;
+        }
+        while remaining >= 8 {
+            let byte_idx = src_bit >> 3;
+            let shift = src_bit & 7;
+            let lo = src[byte_idx] >> shift;
+            let hi = src[byte_idx + 1] << (8 - shift);
+            self.bytes.push(lo | hi);
+            self.bit_len += 8;
+            src_bit += 8;
+            remaining -= 8;
+        }
+        if remaining != 0 {
+            let mut last = 0_u8;
+            for i in 0..remaining {
+                let bit = (src[(src_bit + i) >> 3] >> ((src_bit + i) & 7)) & 1;
+                last |= bit << i;
+            }
+            self.bytes.push(last);
+            self.bit_len += remaining;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

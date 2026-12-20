@@ -25,6 +25,7 @@ mod metadata;
 mod page;
 mod pruning;
 mod variant;
+mod writer;
 
 pub use crate::thrift::{ThriftError, VarintTarget};
 pub use column::{ChunkError, ColumnUnsupported, PageReadError, ReadError};
@@ -37,3 +38,4 @@ pub use metadata::{
 pub use page::{PageError, PageStructure};
 pub use pruning::{IndexError, IndexStructure};
 pub use variant::VariantError;
+pub use writer::{SchemaBuildError, WriteError};

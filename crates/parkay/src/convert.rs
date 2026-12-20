@@ -162,3 +162,137 @@ pub(crate) fn decimal256_from_word(word: &[u8; DECIMAL256_SIZE], value_size: usi
         decimal256_large_from_word(word, ((DECIMAL256_SIZE - value_size) * 8) as u32)
     }
 }
+
+/// Encodes a signed `i128` as two's-complement big-endian into `dst` (`1..=32` bytes),
+/// returning `false` if any truncated high bytes are not pure sign extension of the
+/// remaining value.
+#[inline]
+pub(crate) fn i128_to_be_fixed_bytes(value: i128, dst: &mut [u8]) -> bool {
+    let target = dst.len();
+    debug_assert!((1..=32).contains(&target));
+    let be = value.to_be_bytes();
+    let sign_byte = if value < 0 { 0xFF_u8 } else { 0x00_u8 };
+    if target >= 16 {
+        let pad = target - 16;
+        dst[..pad].fill(sign_byte);
+        dst[pad..].copy_from_slice(&be);
+        return true;
+    }
+    let drop = 16 - target;
+    // Every dropped leading byte must equal `sign_byte`, AND the MSB of the first kept
+    // byte must match the sign bit so two's-complement sign extension recovers `value`.
+    if be[..drop].iter().any(|&b| b != sign_byte) {
+        return false;
+    }
+    let sign_bit_matches = ((be[drop] & 0x80) != 0) == (value < 0);
+    if !sign_bit_matches {
+        return false;
+    }
+    dst.copy_from_slice(&be[drop..]);
+    true
+}
+
+/// Encodes a signed `i128` as minimal (`1..=16` bytes) two's-complement big-endian into
+/// `dst[..len]`, returning `len`.
+#[inline]
+pub(crate) fn i128_to_be_minimal_bytes(value: i128, dst: &mut [u8; 32]) -> usize {
+    let be = value.to_be_bytes();
+    let sign_byte = if value < 0 { 0xFF_u8 } else { 0x00_u8 };
+    let sign_bit = if value < 0 { 0x80_u8 } else { 0x00_u8 };
+    let mut start = 0_usize;
+    while start + 1 < 16 && be[start] == sign_byte && (be[start + 1] & 0x80) == sign_bit {
+        start += 1;
+    }
+    let len = 16 - start;
+    dst[..len].copy_from_slice(&be[start..]);
+    len
+}
+
+/// Encodes a 32-byte little-endian signed `Decimal256` into `dst` (`1..=32` bytes) as
+/// big-endian two's complement, returning `false` if dropped high bytes are not pure sign
+/// extension.
+#[inline]
+pub(crate) fn i256_to_be_fixed_bytes(le_bytes: &[u8; 32], dst: &mut [u8]) -> bool {
+    let target = dst.len();
+    debug_assert!((1..=32).contains(&target));
+    let is_neg = (le_bytes[31] & 0x80) != 0;
+    let sign_byte = if is_neg { 0xFF_u8 } else { 0x00_u8 };
+    // High bytes in little-endian sit at `le_bytes[target..32]`.
+    if le_bytes[target..].iter().any(|&b| b != sign_byte) {
+        return false;
+    }
+    if ((le_bytes[target - 1] & 0x80) != 0) != is_neg {
+        return false;
+    }
+    for (i, slot) in dst.iter_mut().enumerate() {
+        *slot = le_bytes[target - 1 - i];
+    }
+    true
+}
+
+/// Encodes a 32-byte little-endian signed `Decimal256` as minimal (`1..=32` bytes)
+/// big-endian two's complement into `dst[..len]`, returning `len`.
+#[inline]
+pub(crate) fn i256_to_be_minimal_bytes(le_bytes: &[u8; 32], dst: &mut [u8; 32]) -> usize {
+    let is_neg = (le_bytes[31] & 0x80) != 0;
+    let sign_byte = if is_neg { 0xFF_u8 } else { 0x00_u8 };
+    let sign_bit = if is_neg { 0x80_u8 } else { 0x00_u8 };
+    let mut len = 32_usize;
+    while len > 1 && le_bytes[len - 1] == sign_byte && (le_bytes[len - 2] & 0x80) == sign_bit {
+        len -= 1;
+    }
+    for (i, slot) in dst[..len].iter_mut().enumerate() {
+        *slot = le_bytes[len - 1 - i];
+    }
+    len
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decimal128_and_decimal256_be_roundtrip_with_reader_converters() {
+        let cases: &[i128] = &[
+            0,
+            1,
+            -1,
+            127,
+            -128,
+            128,
+            -129,
+            32_767,
+            -32_768,
+            i128::from(i64::MAX),
+            i128::from(i64::MIN),
+            i128::MAX,
+            i128::MIN,
+        ];
+        let mut scratch = [0_u8; 32];
+        for &val in cases {
+            let min_len = i128_to_be_minimal_bytes(val, &mut scratch);
+            assert!((1..=16).contains(&min_len));
+            let word = decimal_tail_word::<DECIMAL128_SIZE>(&scratch[..min_len]);
+            let decoded = i128::from_le_bytes(decimal128_from_word(&word, min_len));
+            assert_eq!(decoded, val, "minimal i128={val}");
+
+            let mut fixed = [0_u8; 16];
+            assert!(i128_to_be_fixed_bytes(val, &mut fixed));
+            let decoded_fixed = i128::from_le_bytes(decimal128_from_word(&fixed, 16));
+            assert_eq!(decoded_fixed, val, "fixed16 i128={val}");
+
+            // Promote to 256-bit LE and verify i256 fixed & minimal round-trips.
+            let mut le256 = [if val < 0 { 0xFF } else { 0x00 }; 32];
+            le256[..16].copy_from_slice(&val.to_le_bytes());
+            let min256 = i256_to_be_minimal_bytes(&le256, &mut scratch);
+            let word256 = decimal_tail_word::<DECIMAL256_SIZE>(&scratch[..min256]);
+            assert_eq!(decimal256_from_word(&word256, min256), le256);
+        }
+        // Overflow detection: 128 does not fit in 1 signed byte (-128..=127).
+        let mut one_byte = [0_u8; 1];
+        assert!(!i128_to_be_fixed_bytes(128, &mut one_byte));
+        assert!(!i128_to_be_fixed_bytes(-129, &mut one_byte));
+        assert!(i128_to_be_fixed_bytes(127, &mut one_byte));
+        assert!(i128_to_be_fixed_bytes(-128, &mut one_byte));
+    }
+}

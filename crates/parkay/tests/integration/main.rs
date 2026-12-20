@@ -18,6 +18,7 @@ mod metadata;
 mod pruning;
 mod raw_pages;
 mod variant;
+mod writer;
 
 /// Loads a fixture file from the pinned `testdata/parquet-testing/data/` submodule.
 pub(crate) fn parquet_testing_file(name: &str) -> Vec<u8> {

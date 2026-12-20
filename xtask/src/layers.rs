@@ -150,7 +150,7 @@ const RULES: &[Rule] = &[
         allow: &[&[
             "types::**",
             "limits::**",
-            "errors::{PageError, PageStructure}",
+            "errors::{PageError, PageStructure, WriteError}",
             "thrift::**",
             "crypto::**",
         ]],

@@ -13,6 +13,7 @@ mod bit;
 mod bit_packed_msb;
 mod byte;
 mod core;
+mod encode;
 mod int;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -21,6 +22,7 @@ pub(crate) use bit::BitRleDecoder;
 pub(crate) use bit_packed_msb::BitPackedMsb;
 pub(crate) use byte::{BitPackedRun, ByteRleDecoder, ByteRun, ByteRunSink, compact_plane};
 pub(crate) use core::RepeatedRun;
+pub(crate) use encode::RleEncoder;
 pub(crate) use int::{IntRleDecoder, RleChunk, RleRawChunk};
 
 /// Minimum bit width (`0..=8`) needed to represent `0..=max_value`.
