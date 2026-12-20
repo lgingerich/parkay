@@ -138,6 +138,67 @@ fn decode_byte_stream_split_words<const W: usize>(lanes: &[&[u8]; W], dst: &mut 
     }
 }
 
+/// Encodes `values` (`N` fixed-width values of `width` bytes back to back) into
+/// `BYTE_STREAM_SPLIT` layout (`width` contiguous streams of `N` bytes) appended to `out`.
+///
+/// Uses blocked stack transposes (`64` values per block) for widths `2, 4, 8, 16` so every
+/// byte-plane write stays L1-resident without stride-induced cache conflicts.
+pub(crate) fn encode_byte_stream_split(values: &[u8], width: usize, out: &mut Vec<u8>) {
+    debug_assert!(width > 0);
+    debug_assert!(values.len().is_multiple_of(width));
+    if values.is_empty() {
+        return;
+    }
+    match width {
+        1 => out.extend_from_slice(values),
+        2 => encode_byte_stream_split_const::<2>(values, out),
+        4 => encode_byte_stream_split_const::<4>(values, out),
+        8 => encode_byte_stream_split_const::<8>(values, out),
+        16 => encode_byte_stream_split_const::<16>(values, out),
+        _ => encode_byte_stream_split_width(values, width, out),
+    }
+}
+
+/// Const-generic blocked stack transpose for `BYTE_STREAM_SPLIT` widths `2, 4, 8, 16`.
+fn encode_byte_stream_split_const<const W: usize>(values: &[u8], out: &mut Vec<u8>) {
+    const BLOCK: usize = 64;
+    let count = values.len() / W;
+    let start = out.len();
+    out.resize(start + values.len(), 0);
+    let dst = &mut out[start..];
+
+    let (items, _) = values.as_chunks::<W>();
+    let mut offset = 0_usize;
+    let mut tile = [[0_u8; BLOCK]; W];
+    while offset < count {
+        let take = (count - offset).min(BLOCK);
+        let chunk = &items[offset..offset + take];
+        for (i, item) in chunk.iter().enumerate() {
+            for plane in 0..W {
+                tile[plane][i] = item[plane];
+            }
+        }
+        for (plane, lane) in tile.iter().enumerate() {
+            let dst_off = plane * count + offset;
+            dst[dst_off..dst_off + take].copy_from_slice(&lane[..take]);
+        }
+        offset += take;
+    }
+}
+
+/// Runtime-width `BYTE_STREAM_SPLIT` encoder for arbitrary `FIXED_LEN_BYTE_ARRAY` widths.
+fn encode_byte_stream_split_width(values: &[u8], width: usize, out: &mut Vec<u8>) {
+    let count = values.len() / width;
+    let start = out.len();
+    out.resize(start + values.len(), 0);
+    let dst = &mut out[start..];
+    for (i, item) in values.chunks_exact(width).enumerate() {
+        for (plane, &byte) in item.iter().enumerate() {
+            dst[plane * count + i] = byte;
+        }
+    }
+}
+
 /// Decodes the `dst.len() / width` values from value `start` of `streams`, `width`
 /// streams of `streams.len() / width` bytes, into `dst`: the counterpart of
 /// [`decode_byte_stream_split`] for a width known only at run time.

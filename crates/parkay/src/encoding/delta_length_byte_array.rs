@@ -5,7 +5,7 @@
 //! offsets and decimal conversions) lives in `column::layout`, and the per-page cursor in
 //! `column::page::values`.
 
-use super::delta_binary_packed::{DeltaDecoder, DeltaValueType};
+use super::delta_binary_packed::{DeltaDecoder, DeltaValueType, encode_delta_binary_packed_i32};
 use super::{
     DeltaValuesError, LENGTH_BLOCK_COUNT, first_negative_length, sum_delta_lengths, sum_lengths,
 };
@@ -234,6 +234,45 @@ impl DeltaLengthByteArrayDecoder {
             .checked_add(consumed_u32)
             .ok_or(DeltaByteArrayError::Truncated)?;
         Ok(())
+    }
+}
+
+/// Encodes a sequence of `PLAIN`-encoded `BYTE_ARRAY` values (`[len: u32 LE][bytes]...`)
+/// into `DELTA_LENGTH_BYTE_ARRAY` appended to `out`, reusing `lengths_scratch`.
+pub(crate) fn encode_delta_length_byte_array_plain(
+    plain_values: &[u8],
+    out: &mut Vec<u8>,
+    lengths_scratch: &mut Vec<i32>,
+) {
+    lengths_scratch.clear();
+    let mut pos = 0_usize;
+    let mut payload_bytes = 0_usize;
+    while pos < plain_values.len() {
+        let len = u32::from_le_bytes([
+            plain_values[pos],
+            plain_values[pos + 1],
+            plain_values[pos + 2],
+            plain_values[pos + 3],
+        ]);
+        debug_assert!(i32::try_from(len).is_ok());
+        lengths_scratch.push(len.cast_signed());
+        pos += 4 + len as usize;
+        payload_bytes += len as usize;
+    }
+    debug_assert_eq!(pos, plain_values.len());
+    encode_delta_binary_packed_i32(lengths_scratch, out);
+    out.reserve(payload_bytes);
+    pos = 0;
+    while pos < plain_values.len() {
+        let len = u32::from_le_bytes([
+            plain_values[pos],
+            plain_values[pos + 1],
+            plain_values[pos + 2],
+            plain_values[pos + 3],
+        ]) as usize;
+        pos += 4;
+        out.extend_from_slice(&plain_values[pos..pos + len]);
+        pos += len;
     }
 }
 

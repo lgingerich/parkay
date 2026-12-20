@@ -272,11 +272,66 @@ pub(crate) fn write_v1_data_page(
     })
 }
 
+/// Minimum V2 values byte length worth compressing (below this, emit `is_compressed = false`).
+const V2_COMPRESS_MIN_BYTES: usize = 64;
+/// Minimum V2 values byte length that counts toward the incompressible circuit breaker.
+const V2_BACKOFF_PAGE_MIN_BYTES: usize = 16 * 1024;
+
+/// Adaptive V2 incompressible-page circuit breaker.
+///
+/// After 2 consecutive unshrunk pages (`values.len() >= 16 KiB` where compressed size
+/// `>= 99%` of uncompressed), skips calling the compressor for `4 -> 8 -> 16 -> 32` pages
+/// before re-probing 1 page, resetting to `0` if any probe shrinks.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct V2CompressionBackoff {
+    consecutive_unshrunk: u8,
+    backoff_limit: u8,
+    skip_remaining: u8,
+}
+
+impl V2CompressionBackoff {
+    /// Resets circuit-breaker state for a new column chunk.
+    pub(crate) fn reset(&mut self) {
+        self.consecutive_unshrunk = 0;
+        self.backoff_limit = 0;
+        self.skip_remaining = 0;
+    }
+
+    fn should_try_compress(&mut self, values_len: usize) -> bool {
+        if values_len < V2_COMPRESS_MIN_BYTES {
+            return false;
+        }
+        if self.skip_remaining > 0 {
+            self.skip_remaining -= 1;
+            return false;
+        }
+        true
+    }
+
+    fn record_outcome(&mut self, values_len: usize, shrunk: bool) {
+        if shrunk {
+            self.reset();
+        } else if values_len >= V2_BACKOFF_PAGE_MIN_BYTES {
+            self.consecutive_unshrunk = self.consecutive_unshrunk.saturating_add(1);
+            if self.consecutive_unshrunk >= 2 {
+                self.backoff_limit = match self.backoff_limit {
+                    0 => 4,
+                    4 => 8,
+                    8 => 16,
+                    _ => 32,
+                };
+                self.skip_remaining = self.backoff_limit;
+            }
+        }
+    }
+}
+
 /// Emits one V2 `DATA_PAGE_V2` into `out`.
 ///
 /// Levels (`rep_levels`, `def_levels`) remain uncompressed at the front of the body;
-/// only `values` are compressed when `compression != Compression::Uncompressed` and
-/// `!values.is_empty()`.
+/// only `values` are compressed when `compression != Compression::Uncompressed`,
+/// `values.len() >= 64`, not in incompressible backoff, and compression shrinks the buffer
+/// below 99% of its uncompressed size.
 #[expect(
     clippy::too_many_arguments,
     reason = "internal page framing helper passing explicit wire fields"
@@ -293,6 +348,7 @@ pub(crate) fn write_v2_data_page(
     write_checksum: bool,
     limits: &Limits,
     compressors: &mut Compressors,
+    backoff: Option<&mut V2CompressionBackoff>,
     out: &mut Vec<u8>,
 ) -> Result<WrittenPageMeta, WriteError> {
     let levels_len = rep_levels.len().saturating_add(def_levels.len());
@@ -301,16 +357,30 @@ pub(crate) fn write_v2_data_page(
     let rep_size = rep_levels.len() as u32;
     let def_size = def_levels.len() as u32;
 
-    // When `values` is empty (e.g. an all-null page) or codec is `Uncompressed`, store
-    // uncompressed with `is_compressed = false` and 0 value bytes so
-    // `compressed_size == uncompressed_size`.
-    let (is_compressed, stored_values_len) =
-        if compression == Compression::Uncompressed || values.is_empty() {
-            (false, values.len())
-        } else {
-            let compressed_len = compressors.compress_into_scratch(compression, values)?;
+    // When `values` is empty/tiny, codec is `Uncompressed`, backoff is active, or
+    // compression fails to shrink below 99%, store uncompressed (`is_compressed = false`).
+    let mut backoff = backoff;
+    let try_compress = compression != Compression::Uncompressed
+        && !values.is_empty()
+        && backoff
+            .as_deref_mut()
+            .map_or(values.len() >= V2_COMPRESS_MIN_BYTES, |b| {
+                b.should_try_compress(values.len())
+            });
+    let (is_compressed, stored_values_len) = if try_compress {
+        let compressed_len = compressors.compress_into_scratch(compression, values)?;
+        let shrunk = compressed_len.saturating_mul(100) < values.len().saturating_mul(99);
+        if let Some(b) = backoff {
+            b.record_outcome(values.len(), shrunk);
+        }
+        if shrunk {
             (true, compressed_len)
-        };
+        } else {
+            (false, values.len())
+        }
+    } else {
+        (false, values.len())
+    };
     let stored_values = if is_compressed {
         &compressors.compress_scratch[..stored_values_len]
     } else {
@@ -433,6 +503,7 @@ mod tests {
             true,
             &limits,
             &mut compressors,
+            None,
             &mut out,
         )
         .unwrap();
@@ -452,5 +523,29 @@ mod tests {
                 is_compressed: false,
             })
         );
+    }
+
+    #[test]
+    fn v2_compression_backoff_skips_incompressible_and_resets_on_shrink() {
+        let mut backoff = V2CompressionBackoff::default();
+        assert!(!backoff.should_try_compress(32));
+        // 2 consecutive unshrunk >= 16 KiB pages trigger 4-page backoff.
+        assert!(backoff.should_try_compress(16 * 1024));
+        backoff.record_outcome(16 * 1024, false);
+        assert!(backoff.should_try_compress(16 * 1024));
+        backoff.record_outcome(16 * 1024, false);
+        for _ in 0..4 {
+            assert!(!backoff.should_try_compress(16 * 1024));
+        }
+        // Probe page 5 tries again; if unshrunk, backs off for 8 pages.
+        assert!(backoff.should_try_compress(16 * 1024));
+        backoff.record_outcome(16 * 1024, false);
+        for _ in 0..8 {
+            assert!(!backoff.should_try_compress(16 * 1024));
+        }
+        // Probe succeeds -> resets backoff completely.
+        assert!(backoff.should_try_compress(16 * 1024));
+        backoff.record_outcome(16 * 1024, true);
+        assert!(backoff.should_try_compress(16 * 1024));
     }
 }

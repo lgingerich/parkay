@@ -14,6 +14,7 @@ mod dictionary;
 mod file;
 mod input;
 mod options;
+mod selector;
 mod stats;
 
 pub use crate::errors::WriteError;

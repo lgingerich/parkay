@@ -175,7 +175,6 @@ pub(crate) fn pack_group_u32(group: &[u32; 8], out: &mut [u8], bit_width: u8) {
 /// Packs `src.len()` `u32` values (`src.len()` must be a multiple of 8) at `bit_width`
 /// (`0..=32`) bits per value into `dst`, which must have length
 /// `(src.len() / 8) * usize::from(bit_width)`.
-#[cfg(test)]
 pub(crate) fn pack_groups_u32(src: &[u32], dst: &mut [u8], bit_width: u8) {
     let width = usize::from(bit_width);
     debug_assert!(bit_width <= 32);
@@ -192,7 +191,6 @@ pub(crate) fn pack_groups_u32(src: &[u32], dst: &mut [u8], bit_width: u8) {
 }
 
 /// Packs one 8-value group of `u64` at `bit_width` (`1..=63`) bits per value into `out`.
-#[cfg(test)]
 #[inline]
 fn pack_group_u64_general(group: &[u64; 8], out: &mut [u8], bit_width: u8) {
     let width = usize::from(bit_width);
@@ -238,7 +236,6 @@ fn pack_group_u64_general(group: &[u64; 8], out: &mut [u8], bit_width: u8) {
 /// Packs `src.len()` `u64` values (`src.len()` must be a multiple of 8) at `bit_width`
 /// (`0..=64`) bits per value into `dst`, which must have length
 /// `(src.len() / 8) * usize::from(bit_width)`.
-#[cfg(test)]
 pub(crate) fn pack_groups_u64(src: &[u64], dst: &mut [u8], bit_width: u8) {
     let width = usize::from(bit_width);
     debug_assert!(bit_width <= 64);

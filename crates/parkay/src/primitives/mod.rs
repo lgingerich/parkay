@@ -20,10 +20,10 @@ pub(crate) use bitmap::{
 };
 pub(crate) use bitpack::{
     PackedU32Sink, PackedU32SinkFactory, PackedU64Sink, PackedU64SinkFactory, drive_packed_u32,
-    drive_packed_u64, unpack_group_padded, unpack_groups_checked_le_bytes_u16,
-    unpack_groups_checked_le_bytes_u32, unpack_groups_checked_u8, unpack_groups_checked_u32,
-    unpack_groups_le_bytes_u16, unpack_groups_le_bytes_u32, unpack_groups_u8, unpack_groups_u32,
-    unpack_groups_u64,
+    drive_packed_u64, pack_groups_u32, pack_groups_u64, unpack_group_padded,
+    unpack_groups_checked_le_bytes_u16, unpack_groups_checked_le_bytes_u32,
+    unpack_groups_checked_u8, unpack_groups_checked_u32, unpack_groups_le_bytes_u16,
+    unpack_groups_le_bytes_u32, unpack_groups_u8, unpack_groups_u32, unpack_groups_u64,
 };
 #[cfg(test)]
 pub(crate) use bitpack::{pack_lsb_u32, pack_lsb_u64};
