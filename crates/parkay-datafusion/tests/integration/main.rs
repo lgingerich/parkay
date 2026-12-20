@@ -2663,6 +2663,99 @@ mod tests {
         assert!(merged_fields.find("only_a").unwrap().1.is_nullable());
         assert!(merged_fields.find("only_b").unwrap().1.is_nullable());
 
+        // End-to-end scan across both evolved struct files must synthesize NULL for each
+        // file's absent subfield via DefaultPhysicalExprAdapter + nested struct casting.
+        ctx.register_table("nested_evolved", Arc::new(table))?;
+        let batches = ctx
+            .sql(
+                "SELECT s['x'] AS x, s['only_a'] AS a, s['only_b'] AS b \
+                 FROM nested_evolved ORDER BY s['x']",
+            )
+            .await?
+            .collect()
+            .await?;
+        let mut rows = Vec::new();
+        for b in &batches {
+            let xs = b.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+            let as_ = b.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+            let bs = b.column(2).as_any().downcast_ref::<Int64Array>().unwrap();
+            for i in 0..b.num_rows() {
+                rows.push((
+                    xs.value(i),
+                    as_.is_valid(i).then(|| as_.value(i)),
+                    bs.is_valid(i).then(|| bs.value(i)),
+                ));
+            }
+        }
+        assert_eq!(
+            rows,
+            vec![
+                (1, Some(10), None),
+                (2, Some(20), None),
+                (3, None, Some(30)),
+                (4, None, Some(40)),
+            ]
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn morselizer_handles_hive_partitions_and_input_file_name() -> DFResult<()> {
+        use datafusion::datasource::listing::{
+            ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
+        };
+        use parkay_datafusion::ParkayFormat;
+
+        let dir = TempDir::new()?;
+        let us_dir = dir.path().join("region=us");
+        let eu_dir = dir.path().join("region=eu");
+        std::fs::create_dir_all(&us_dir)?;
+        std::fs::create_dir_all(&eu_dir)?;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let b_us = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![1, 2]))],
+        )?;
+        let b_eu = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![3, 4]))],
+        )?;
+        write_parquet_file(&us_dir.join("part-0.parquet"), &[b_us], 2)?;
+        write_parquet_file(&eu_dir.join("part-1.parquet"), &[b_eu], 2)?;
+
+        let ctx = SessionContext::new();
+        let table_url = ListingTableUrl::parse(
+            dir.path()
+                .to_str()
+                .ok_or_else(|| DataFusionError::Internal("non-UTF-8 path".to_owned()))?,
+        )?;
+        let listing_options = ListingOptions::new(Arc::new(ParkayFormat::new()))
+            .with_file_extension(".parquet")
+            .with_table_partition_cols(vec![("region".to_owned(), DataType::Utf8)]);
+        let config = ListingTableConfig::new(table_url)
+            .with_listing_options(listing_options)
+            .infer_schema(&ctx.state())
+            .await?;
+        let table = ListingTable::try_new(config)?;
+        ctx.register_table("partitioned", Arc::new(table))?;
+
+        let batches = ctx
+            .sql("SELECT id, region FROM partitioned WHERE region = 'us' ORDER BY id")
+            .await?
+            .collect()
+            .await?;
+        assert_eq!(collect_i64_col(&batches, 0)?, vec![1, 2]);
+        let regions: Vec<&str> = batches
+            .iter()
+            .flat_map(|b| {
+                let arr = b.column(1).as_any().downcast_ref::<StringArray>().unwrap();
+                (0..arr.len()).map(|i| arr.value(i))
+            })
+            .collect();
+        assert_eq!(regions, vec!["us", "us"]);
+
         Ok(())
     }
 }

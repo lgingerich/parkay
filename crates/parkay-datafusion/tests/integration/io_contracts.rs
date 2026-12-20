@@ -556,3 +556,72 @@ async fn io_page_index_toggle_controls_page_pruning_bytes() -> DFResult<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn io_nested_struct_subfield_pruning_skips_unused_leaves() -> DFResult<()> {
+    use arrow_array::StructArray;
+    use arrow_schema::Fields;
+
+    let dir = TempDir::new()?;
+    let file_name = "wide_struct.parquet";
+    let path = dir.path().join(file_name);
+
+    let rows = 4_000_usize;
+    let struct_fields = Fields::from(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("pad_a", DataType::Utf8, false),
+        Field::new("pad_b", DataType::Utf8, false),
+        Field::new("pad_c", DataType::Utf8, false),
+    ]);
+    let id = Arc::new(Int64Array::from_iter_values(
+        (0..rows).map(|i| i64::try_from(i).unwrap_or(0)),
+    ));
+    let make_pad = |tag: &str| -> ArrayRef {
+        Arc::new(StringArray::from_iter_values((0..rows).map(|r| {
+            format!("{tag}-{r:06}-padding-0123456789abcdef-0123456789abcdef-0123456789abcdef")
+        })))
+    };
+    let s_arr = StructArray::try_new(
+        struct_fields.clone(),
+        vec![id, make_pad("aaa"), make_pad("bbb"), make_pad("ccc")],
+        None,
+    )?;
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "s",
+        DataType::Struct(struct_fields),
+        false,
+    )]));
+    let batch = RecordBatch::try_new(schema, vec![Arc::new(s_arr)])?;
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .set_compression(Compression::UNCOMPRESSED)
+        .build();
+    let file_size = write_parquet(&path, &batch, props)?;
+
+    let (ctx, spy) = register_spy_table(dir.path(), file_name, ParkayOptions::new()).await?;
+    spy.reset();
+
+    let batches = ctx
+        .sql("SELECT SUM(s['id']) FROM t")
+        .await?
+        .collect()
+        .await?;
+    let sum = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or_else(|| DataFusionError::Internal("expected Int64Array".to_owned()))?
+        .value(0);
+    let expected: i64 = (0..i64::try_from(rows).unwrap_or(0)).sum();
+    assert_eq!(sum, expected);
+
+    let stats = spy.snapshot();
+    assert!(
+        stats.total_bytes_fetched < file_size / 4,
+        "nested struct subfield query fetched {} bytes out of {} (expected < {})",
+        stats.total_bytes_fetched,
+        file_size,
+        file_size / 4
+    );
+    Ok(())
+}

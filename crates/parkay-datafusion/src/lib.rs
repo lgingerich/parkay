@@ -48,9 +48,12 @@
     clippy::print_stdout
 )]
 
+mod coercion;
 mod filter;
 mod format;
+mod morsel;
 mod options;
+mod projection;
 mod reader;
 mod source;
 mod stats;

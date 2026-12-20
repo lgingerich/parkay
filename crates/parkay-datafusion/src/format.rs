@@ -94,14 +94,12 @@ impl FileMetadata for CachedParkayMetadata {
     }
 }
 
-/// Opens a [`ParquetFile`] using `DataFusion`'s shared [`FileMetadataCache`] when present,
-/// returning `(file, cache_hit)`.
-pub(crate) async fn open_parquet_file_cached(
-    reader: &mut ObjectStoreReader,
+/// Looks up `meta` in `DataFusion`'s shared [`FileMetadataCache`] without performing any I/O.
+pub(crate) fn try_get_cached_parquet_file(
     meta: &ObjectMeta,
     options: &ArrowReaderOptions,
     cache: Option<&Arc<FileMetadataCache>>,
-) -> Result<(ParquetFile, bool), ArrowError> {
+) -> Result<Option<ParquetFile>, ArrowError> {
     if let Some(cache) = cache
         && let Some(entry) = cache.get(&meta.location)
         && entry.is_valid_for(meta)
@@ -116,6 +114,20 @@ pub(crate) async fn open_parquet_file_cached(
             Arc::clone(&cached.parquet_schema),
             options,
         )?;
+        return Ok(Some(file));
+    }
+    Ok(None)
+}
+
+/// Opens a [`ParquetFile`] using `DataFusion`'s shared [`FileMetadataCache`] when present,
+/// returning `(file, cache_hit)`.
+pub(crate) async fn open_parquet_file_cached(
+    reader: &mut ObjectStoreReader,
+    meta: &ObjectMeta,
+    options: &ArrowReaderOptions,
+    cache: Option<&Arc<FileMetadataCache>>,
+) -> Result<(ParquetFile, bool), ArrowError> {
+    if let Some(file) = try_get_cached_parquet_file(meta, options, cache)? {
         return Ok((file, true));
     }
 

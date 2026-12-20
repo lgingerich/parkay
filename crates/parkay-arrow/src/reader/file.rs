@@ -214,6 +214,40 @@ impl ParquetFile {
         self.plan.base().flat_leaf_value_type(arrow_field_name)
     }
 
+    /// Returns all Parquet leaf column indices under top-level Arrow field `field_index`,
+    /// without triggering full-schema dictionary inspection.
+    #[must_use]
+    pub fn field_leaf_columns(&self, field_index: usize) -> Option<Vec<u32>> {
+        self.plan.base().field_leaf_columns(field_index)
+    }
+
+    /// Resolves a nested struct field path beneath top-level Arrow field `field_index` to
+    /// its Parquet leaf column indices, without triggering full-schema dictionary inspection.
+    #[must_use]
+    pub fn field_path_leaf_columns(
+        &self,
+        field_index: usize,
+        struct_path: &[&str],
+    ) -> Option<Vec<u32>> {
+        self.plan
+            .base()
+            .field_path_leaf_columns(field_index, struct_path)
+    }
+
+    /// Computes the pruned Parquet leaf column indices under top-level Arrow field
+    /// `field_index` when cast to a narrower nested `target_type`, without triggering
+    /// full-schema dictionary inspection.
+    #[must_use]
+    pub fn field_clipped_leaf_columns(
+        &self,
+        field_index: usize,
+        target_type: &DataType,
+    ) -> Option<Vec<u32>> {
+        self.plan
+            .base()
+            .field_clipped_leaf_columns(field_index, target_type)
+    }
+
     /// Number of row groups in this file.
     #[must_use]
     pub fn row_group_count(&self) -> u32 {

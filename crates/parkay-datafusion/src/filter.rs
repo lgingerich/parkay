@@ -2,19 +2,18 @@
 //! [`DynamicRowFilter`], and [`BatchPredicate`] evaluators.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex};
 
 use arrow_array::{BooleanArray, RecordBatch};
-use arrow_schema::{DataType, Schema};
-use datafusion_common::tree_node::{Transformed, TreeNode};
+use arrow_schema::{DataType, FieldRef, Schema};
 use datafusion_common::{DataFusionError, Result as DFResult, ScalarValue};
 use datafusion_expr::Operator;
 use datafusion_physical_expr::expressions::{
     BinaryExpr, CastExpr, Column, DynamicFilterPhysicalExpr, InListExpr, IsNotNullExpr, IsNullExpr,
     LikeExpr, Literal,
 };
-use datafusion_physical_expr::utils::{collect_columns, split_conjunction};
+use datafusion_physical_expr::utils::{collect_columns, reassign_expr_columns, split_conjunction};
 use datafusion_physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use parkay::metadata::Schema as ParquetSchema;
 use parkay::types::{LogicalType, PhysicalType, TimeUnit};
@@ -1003,17 +1002,15 @@ pub(crate) struct DataFusionBatchPredicate {
 }
 
 impl DataFusionBatchPredicate {
-    /// Compiles `expr` (whose `Column` indices are relative to the unprojected file schema)
-    /// into a [`BatchPredicate`] indexed against `read_file_indices` (the columns projected
-    /// by the underlying `ParquetRecordBatchStream`).
+    /// Compiles `expr` (already adapted to the file's physical schema) into a
+    /// [`BatchPredicate`] indexed against `stream_schema` (the projected schema emitted by
+    /// `ParquetRecordBatchStream`).
     pub(crate) fn try_new(
         expr: &Arc<dyn PhysicalExpr>,
-        read_file_indices: &[usize],
-        file_schema: &Schema,
+        stream_schema: &Schema,
     ) -> Option<Arc<dyn BatchPredicate>> {
-        let (field_indices, file_to_local) =
-            resolve_predicate_columns(expr, read_file_indices, file_schema)?;
-        let remapped = remap_expr_columns(Arc::clone(expr), &file_to_local).ok()?;
+        let (field_indices, mini_schema) = build_stream_mini_schema(expr, stream_schema)?;
+        let remapped = reassign_expr_columns(Arc::clone(expr), &mini_schema).ok()?;
         Some(Arc::new(Self {
             field_indices,
             expr: remapped,
@@ -1150,91 +1147,51 @@ impl DynamicRowFilter for DataFusionDynamicRowFilter {
     }
 }
 
-#[derive(Debug)]
-enum DynamicExprCache {
-    Uninitialized,
-    AlwaysTrue {
-        generation: u64,
-    },
-    Expr {
-        generation: u64,
-        expr: Arc<dyn PhysicalExpr>,
-    },
+fn current_non_trivial_dynamic_expr(
+    dyn_expr: &DynamicFilterPhysicalExpr,
+) -> Result<Option<Arc<dyn PhysicalExpr>>, ArrowError> {
+    let current = dyn_expr
+        .current()
+        .map_err(|err| ArrowError::InvalidFilter {
+            reason: format!("dynamic batch predicate current() error: {err}"),
+        })?;
+    if let Some(lit) = current.downcast_ref::<Literal>()
+        && matches!(lit.value(), ScalarValue::Boolean(Some(true)))
+    {
+        return Ok(None);
+    }
+    Ok(Some(current))
 }
 
-/// Resolves and caches the current remapped expression of `dyn_expr` keyed by
-/// `snapshot_generation()`, returning `Ok(None)` when the snapshot is `lit(true)`.
-fn resolve_dynamic_expr(
-    dyn_expr: &Arc<DynamicFilterPhysicalExpr>,
-    file_to_local: &HashMap<usize, usize>,
-    cached: &Mutex<DynamicExprCache>,
-) -> Result<Option<Arc<dyn PhysicalExpr>>, ArrowError> {
-    let generation = dyn_expr.snapshot_generation();
-    let mut guard = cached.lock().map_err(|err| ArrowError::InvalidFilter {
-        reason: format!("dynamic batch predicate cache lock poisoned: {err}"),
-    })?;
-    match &*guard {
-        DynamicExprCache::AlwaysTrue {
-            generation: cached_gen,
-        } if *cached_gen == generation => Ok(None),
-        DynamicExprCache::Expr {
-            generation: cached_gen,
-            expr,
-        } if *cached_gen == generation => Ok(Some(Arc::clone(expr))),
-        _ => {
-            let current = dyn_expr
-                .current()
-                .map_err(|err| ArrowError::InvalidFilter {
-                    reason: format!("dynamic batch predicate current() error: {err}"),
-                })?;
-            let remapped = if let Some(lit) = current.downcast_ref::<Literal>()
-                && matches!(lit.value(), ScalarValue::Boolean(Some(true)))
-            {
-                None
-            } else {
-                Some(remap_expr_columns(current, file_to_local)?)
-            };
-            *guard = match &remapped {
-                Some(expr) => DynamicExprCache::Expr {
-                    generation,
-                    expr: Arc::clone(expr),
-                },
-                None => DynamicExprCache::AlwaysTrue { generation },
-            };
-            Ok(remapped)
-        }
-    }
+fn downcast_dynamic_filter(expr: Arc<dyn PhysicalExpr>) -> Option<Arc<DynamicFilterPhysicalExpr>> {
+    let any_arc: Arc<dyn std::any::Any + Send + Sync> = expr;
+    Arc::downcast::<DynamicFilterPhysicalExpr>(any_arc).ok()
 }
 
 /// Bridges a `DataFusion` [`DynamicFilterPhysicalExpr`] to Parkay's [`BatchPredicate`]
-/// (Stage 4b), caching remapped expressions by `snapshot_generation()` and short-circuiting
-/// `lit(true)`.
+/// (Stage 4b), leveraging `DynamicFilterPhysicalExpr`'s built-in generation-cached child
+/// remapping and short-circuiting `lit(true)`.
 #[derive(Debug)]
 pub(crate) struct DynamicBatchPredicate {
     field_indices: Vec<usize>,
-    file_to_local: HashMap<usize, usize>,
     dyn_expr: Arc<DynamicFilterPhysicalExpr>,
     exact_rg_generation: Arc<ExactGeneration>,
-    cached: Mutex<DynamicExprCache>,
 }
 
 impl DynamicBatchPredicate {
     pub(crate) fn try_new(
         dyn_expr: Arc<DynamicFilterPhysicalExpr>,
         exact_rg_generation: Arc<ExactGeneration>,
-        read_file_indices: &[usize],
-        file_schema: &Schema,
+        stream_schema: &Schema,
     ) -> Option<Arc<dyn BatchPredicate>> {
-        let cloned = Arc::clone(&dyn_expr);
-        let dyn_as_phys: Arc<dyn PhysicalExpr> = cloned;
-        let (field_indices, file_to_local) =
-            resolve_predicate_columns(&dyn_as_phys, read_file_indices, file_schema)?;
+        let dyn_as_phys: Arc<dyn PhysicalExpr> = dyn_expr;
+        let (field_indices, mini_schema) = build_stream_mini_schema(&dyn_as_phys, stream_schema)?;
+        let rebased = reassign_expr_columns(dyn_as_phys, &mini_schema).ok()?;
+        let rebased_dyn = downcast_dynamic_filter(rebased)?;
         Some(Arc::new(Self {
             field_indices,
-            file_to_local,
-            dyn_expr,
+            dyn_expr: rebased_dyn,
             exact_rg_generation,
-            cached: Mutex::new(DynamicExprCache::Uninitialized),
         }))
     }
 }
@@ -1249,10 +1206,7 @@ impl BatchPredicate for DynamicBatchPredicate {
         if self.exact_rg_generation.matches(current_gen) {
             return true;
         }
-        matches!(
-            resolve_dynamic_expr(&self.dyn_expr, &self.file_to_local, &self.cached),
-            Ok(None)
-        )
+        matches!(current_non_trivial_dynamic_expr(&self.dyn_expr), Ok(None))
     }
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<BooleanArray, ArrowError> {
@@ -1263,7 +1217,7 @@ impl BatchPredicate for DynamicBatchPredicate {
                 None,
             ));
         }
-        match resolve_dynamic_expr(&self.dyn_expr, &self.file_to_local, &self.cached)? {
+        match current_non_trivial_dynamic_expr(&self.dyn_expr)? {
             Some(expr) => evaluate_boolean_expr(&expr, batch),
             None => Ok(BooleanArray::new(
                 datafusion_common::arrow::buffer::BooleanBuffer::new_set(batch.num_rows()),
@@ -1276,39 +1230,35 @@ impl BatchPredicate for DynamicBatchPredicate {
 #[derive(Debug)]
 enum PostFilterKind {
     Static(Arc<dyn PhysicalExpr>),
-    Dynamic {
-        dyn_expr: Arc<DynamicFilterPhysicalExpr>,
-        table_to_eval: HashMap<usize, usize>,
-        cached: Mutex<DynamicExprCache>,
-    },
+    Dynamic(Arc<DynamicFilterPhysicalExpr>),
 }
 
-/// Post-decode filter evaluated on schema-adapted `RecordBatch`es for predicates that
-/// cannot run inside Parkay's native filter pipeline (0-column conjuncts, `DataType::Null`
-/// or nested predicates passed via `with_predicate`, or predicates touching evolved columns
-/// missing from or differently typed in a particular file).
+/// Post-decode filter evaluated directly on the Parquet decoder's projected `RecordBatch`es
+/// (before `DecoderProjection`) for predicates that cannot run inside Parkay's Stage 4b
+/// `BatchPredicate` path (0-column conjuncts, `DataType::Null`, or nested predicates).
 #[derive(Debug)]
 pub(crate) struct PostFilter(PostFilterKind);
 
 impl PostFilter {
     pub(crate) fn try_new_static(
         expr: Arc<dyn PhysicalExpr>,
-        table_to_eval: &HashMap<usize, usize>,
+        stream_schema: &Schema,
     ) -> DFResult<Self> {
-        let remapped = remap_expr_columns(expr, table_to_eval)
-            .map_err(|err| DataFusionError::External(Box::new(err)))?;
-        Ok(Self(PostFilterKind::Static(remapped)))
+        let rebased = reassign_expr_columns(expr, stream_schema)?;
+        Ok(Self(PostFilterKind::Static(rebased)))
     }
 
-    pub(crate) fn new_dynamic(
+    pub(crate) fn try_new_dynamic(
         dyn_expr: Arc<DynamicFilterPhysicalExpr>,
-        table_to_eval: HashMap<usize, usize>,
-    ) -> Self {
-        Self(PostFilterKind::Dynamic {
-            dyn_expr,
-            table_to_eval,
-            cached: Mutex::new(DynamicExprCache::Uninitialized),
-        })
+        stream_schema: &Schema,
+    ) -> DFResult<Self> {
+        let dyn_as_phys: Arc<dyn PhysicalExpr> = dyn_expr;
+        let rebased = reassign_expr_columns(dyn_as_phys, stream_schema)?;
+        if let Some(rebased_dyn) = downcast_dynamic_filter(Arc::clone(&rebased)) {
+            Ok(Self(PostFilterKind::Dynamic(rebased_dyn)))
+        } else {
+            Ok(Self(PostFilterKind::Static(rebased)))
+        }
     }
 
     /// Evaluates this filter against `batch`, returning `Ok(None)` when a dynamic filter is
@@ -1318,12 +1268,8 @@ impl PostFilter {
             PostFilterKind::Static(expr) => evaluate_boolean_expr(expr, batch)
                 .map(Some)
                 .map_err(|err| DataFusionError::External(Box::new(err))),
-            PostFilterKind::Dynamic {
-                dyn_expr,
-                table_to_eval,
-                cached,
-            } => {
-                let active = resolve_dynamic_expr(dyn_expr, table_to_eval, cached)
+            PostFilterKind::Dynamic(dyn_expr) => {
+                let active = current_non_trivial_dynamic_expr(dyn_expr)
                     .map_err(|err| DataFusionError::External(Box::new(err)))?;
                 match active {
                     Some(expr) => evaluate_boolean_expr(&expr, batch)
@@ -1366,67 +1312,34 @@ pub(crate) fn split_static_and_dynamic_filters(
     (static_exprs, dynamic_exprs)
 }
 
-/// Maps every file column referenced by `expr` to its projected index in `read_file_indices`
-/// and builds the sorted `field_indices` + `file_idx -> mini_batch_local_idx` map.
-fn resolve_predicate_columns(
+/// Resolves every column referenced by `expr` against `stream_schema`, returning the sorted
+/// unique `field_indices` in `stream_schema` together with the mini-batch [`Schema`] passed
+/// to [`BatchPredicate::evaluate`].
+fn build_stream_mini_schema(
     expr: &Arc<dyn PhysicalExpr>,
-    read_file_indices: &[usize],
-    file_schema: &Schema,
-) -> Option<(Vec<usize>, HashMap<usize, usize>)> {
+    stream_schema: &Schema,
+) -> Option<(Vec<usize>, Schema)> {
     let cols = collect_columns(expr);
     if cols.is_empty() {
         return None;
     }
 
-    let mut proj_pairs: Vec<(usize, usize)> = Vec::with_capacity(cols.len());
+    let mut field_indices: Vec<usize> = Vec::with_capacity(cols.len());
     for col in cols {
-        let file_idx = col.index();
-        let field = file_schema.fields().get(file_idx)?;
+        let pos = stream_schema.index_of(col.name()).ok()?;
+        let field = stream_schema.field(pos);
         if !is_pushdown_column_type(field.data_type()) {
             return None;
         }
-        let proj_pos = read_file_indices.iter().position(|&idx| idx == file_idx)?;
-        if !proj_pairs.iter().any(|&(p, _)| p == proj_pos) {
-            proj_pairs.push((proj_pos, file_idx));
-        }
+        field_indices.push(pos);
     }
-
-    proj_pairs.sort_unstable_by_key(|&(proj_pos, _)| proj_pos);
-    let mut field_indices = Vec::with_capacity(proj_pairs.len());
-    let mut file_to_local = HashMap::with_capacity(proj_pairs.len());
-    for (local_idx, (proj_pos, file_idx)) in proj_pairs.into_iter().enumerate() {
-        field_indices.push(proj_pos);
-        file_to_local.insert(file_idx, local_idx);
-    }
-
-    Some((field_indices, file_to_local))
-}
-
-fn remap_expr_columns(
-    expr: Arc<dyn PhysicalExpr>,
-    file_to_local: &HashMap<usize, usize>,
-) -> Result<Arc<dyn PhysicalExpr>, ArrowError> {
-    let transformed = expr
-        .transform_down(|node| {
-            if let Some(col) = node.downcast_ref::<Column>() {
-                let Some(&local_idx) = file_to_local.get(&col.index()) else {
-                    return Err(DataFusionError::Plan(format!(
-                        "column `{}` (index {}) missing from remapped batch schema",
-                        col.name(),
-                        col.index()
-                    )));
-                };
-                return Ok(Transformed::yes(Arc::new(Column::new(
-                    col.name(),
-                    local_idx,
-                ))));
-            }
-            Ok(Transformed::no(node))
-        })
-        .map_err(|err| ArrowError::InvalidFilter {
-            reason: format!("predicate column remap error: {err}"),
-        })?;
-    Ok(transformed.data)
+    field_indices.sort_unstable();
+    field_indices.dedup();
+    let mini_fields: Vec<FieldRef> = field_indices
+        .iter()
+        .map(|&idx| Arc::clone(&stream_schema.fields()[idx]))
+        .collect();
+    Some((field_indices, Schema::new(mini_fields)))
 }
 
 fn evaluate_boolean_expr(

@@ -834,6 +834,72 @@ impl ArrowSchemaPlan {
         })
     }
 
+    /// Returns all Parquet leaf column indices belonging to top-level Arrow field
+    /// `field_index`, or `None` if `field_index` is out of bounds.
+    ///
+    /// Returns an empty `Vec` for zero-leaf fields such as `DataType::Null` without a
+    /// backing Parquet leaf or virtual columns.
+    #[must_use]
+    pub fn field_leaf_columns(&self, field_index: usize) -> Option<Vec<u32>> {
+        let plan = self.fields.get(field_index)?;
+        let mut out = Vec::new();
+        collect_field_plan_leaves(plan, &self.leaves, &mut out, 0);
+        Some(out)
+    }
+
+    /// Resolves a nested struct field path (for example `["outer", "inner"]`) beneath
+    /// top-level Arrow field `field_index` to its Parquet leaf column indices.
+    ///
+    /// Returns `None` if `field_index` is out of bounds or any path component does not
+    /// resolve through a `Struct` field.
+    #[must_use]
+    pub fn field_path_leaf_columns(
+        &self,
+        field_index: usize,
+        struct_path: &[&str],
+    ) -> Option<Vec<u32>> {
+        let mut current = self.fields.get(field_index)?;
+        for &segment in struct_path {
+            let FieldPlan::Struct { children, .. } = current else {
+                return None;
+            };
+            current = children
+                .iter()
+                .find(|child| child.field().name() == segment)?;
+        }
+        let mut out = Vec::new();
+        collect_field_plan_leaves(current, &self.leaves, &mut out, 0);
+        Some(out)
+    }
+
+    /// Computes the subset of Parquet leaf column indices under top-level Arrow field
+    /// `field_index` consumed when casting that field to a narrower nested `target_type`
+    /// (for example `List<Struct<a, b, c>>` cast to `List<Struct<a>>`).
+    ///
+    /// Returns `Some(kept)` only when clipping is safe and strictly reduces the number of
+    /// leaves read; returns `None` when every leaf is needed or the types cannot be clipped.
+    #[must_use]
+    pub fn field_clipped_leaf_columns(
+        &self,
+        field_index: usize,
+        target_type: &DataType,
+    ) -> Option<Vec<u32>> {
+        let plan = self.fields.get(field_index)?;
+        let mut full = Vec::new();
+        collect_field_plan_leaves(plan, &self.leaves, &mut full, 0);
+        if full.len() <= 1 {
+            return None;
+        }
+        let mut kept = Vec::new();
+        if !collect_clipped_plan_leaves(plan, target_type, &self.leaves, &mut kept, 0) {
+            return None;
+        }
+        if kept.is_empty() || kept.len() >= full.len() {
+            return None;
+        }
+        Some(kept)
+    }
+
     /// Returns a copy of this plan with a virtual non-null `Int64` column appended that
     /// reports each surviving row's 0-based file-wide row index.
     ///
@@ -1161,6 +1227,101 @@ fn promote_field_plan_dictionaries(
                 false
             }
         }
+    }
+}
+
+fn collect_field_plan_leaves(
+    plan: &FieldPlan,
+    leaves: &[LeafPlan],
+    out: &mut Vec<u32>,
+    depth: u16,
+) {
+    if depth >= SCHEMA_DEPTH_MAX {
+        return;
+    }
+    match plan {
+        FieldPlan::Leaf { leaf_id, .. } => out.push(leaves[*leaf_id].column_index),
+        FieldPlan::Null {
+            leaf_id: Some(id), ..
+        } => out.push(leaves[*id].column_index),
+        FieldPlan::Null { leaf_id: None, .. }
+        | FieldPlan::FileRowIndex { .. }
+        | FieldPlan::RowGroupIndex { .. } => {}
+        FieldPlan::Struct { children, .. } => {
+            for child in children {
+                collect_field_plan_leaves(child, leaves, out, depth + 1);
+            }
+        }
+        FieldPlan::List { item, .. } | FieldPlan::FixedSizeList { item, .. } => {
+            collect_field_plan_leaves(item, leaves, out, depth + 1);
+        }
+        FieldPlan::Map { key, value, .. } => {
+            collect_field_plan_leaves(key, leaves, out, depth + 1);
+            collect_field_plan_leaves(value, leaves, out, depth + 1);
+        }
+    }
+}
+
+/// Walks `plan` and `target` in parallel, pushing Parquet leaves consumed by a name-based
+/// nested cast into `kept`. Returns `false` if any level cannot be safely clipped (for
+/// example, a struct with zero overlapping fields or an unsupported wrapper mismatch).
+fn collect_clipped_plan_leaves(
+    plan: &FieldPlan,
+    target: &DataType,
+    leaves: &[LeafPlan],
+    kept: &mut Vec<u32>,
+    depth: u16,
+) -> bool {
+    if depth >= SCHEMA_DEPTH_MAX {
+        return false;
+    }
+    match (plan, target) {
+        (FieldPlan::Struct { children, .. }, DataType::Struct(target_fields)) => {
+            let before = kept.len();
+            for child in children {
+                let Some(target_child) = target_fields
+                    .iter()
+                    .find(|tf| tf.name() == child.field().name())
+                else {
+                    continue;
+                };
+                let child_before = kept.len();
+                if !collect_clipped_plan_leaves(
+                    child,
+                    target_child.data_type(),
+                    leaves,
+                    kept,
+                    depth + 1,
+                ) {
+                    return false;
+                }
+                if kept.len() == child_before {
+                    return false;
+                }
+            }
+            kept.len() > before
+        }
+        (
+            FieldPlan::List { item, .. },
+            DataType::List(t_item)
+            | DataType::LargeList(t_item)
+            | DataType::ListView(t_item)
+            | DataType::LargeListView(t_item),
+        ) => collect_clipped_plan_leaves(item, t_item.data_type(), leaves, kept, depth + 1),
+        (FieldPlan::FixedSizeList { item, size, .. }, DataType::FixedSizeList(t_item, t_size))
+            if *size == *t_size =>
+        {
+            collect_clipped_plan_leaves(item, t_item.data_type(), leaves, kept, depth + 1)
+        }
+        (FieldPlan::Leaf { leaf_id, .. }, _) => {
+            kept.push(leaves[*leaf_id].column_index);
+            true
+        }
+        (FieldPlan::Null { .. } | FieldPlan::Map { .. }, _) => {
+            collect_field_plan_leaves(plan, leaves, kept, depth);
+            true
+        }
+        _ => false,
     }
 }
 
