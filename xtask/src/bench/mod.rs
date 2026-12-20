@@ -70,11 +70,19 @@ pub enum BenchTarget {
     Column,
     /// Page-index/Bloom pruning, row selection, and predicate filtering (`benches/pruning.rs`).
     Pruning,
+    /// End-to-end `parkay-arrow` record-batch reads (`crates/parkay-arrow/benches/arrow_read.rs`).
+    Arrow,
 }
 
 impl BenchTarget {
     /// Every bench target.
-    pub const ALL: [Self; 4] = [Self::Metadata, Self::Thrift, Self::Column, Self::Pruning];
+    pub const ALL: [Self; 5] = [
+        Self::Metadata,
+        Self::Thrift,
+        Self::Column,
+        Self::Pruning,
+        Self::Arrow,
+    ];
 
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -82,6 +90,33 @@ impl BenchTarget {
             Self::Thrift => "thrift",
             Self::Column => "column",
             Self::Pruning => "pruning",
+            Self::Arrow => "arrow",
+        }
+    }
+
+    /// Workspace package that defines this bench target.
+    pub const fn cargo_package(self) -> &'static str {
+        match self {
+            Self::Metadata | Self::Thrift | Self::Column | Self::Pruning => "parkay",
+            Self::Arrow => "parkay-arrow",
+        }
+    }
+
+    /// Cargo `--bench` target name inside [`Self::cargo_package`].
+    pub const fn cargo_bench_name(self) -> &'static str {
+        match self {
+            Self::Arrow => "arrow_read",
+            Self::Metadata | Self::Thrift | Self::Column | Self::Pruning => self.as_str(),
+        }
+    }
+
+    /// Repository-relative path to this target's bench source file.
+    pub fn source_path(self) -> String {
+        match self {
+            Self::Arrow => "crates/parkay-arrow/benches/arrow_read.rs".to_owned(),
+            Self::Metadata | Self::Thrift | Self::Column | Self::Pruning => {
+                format!("crates/parkay/benches/{}.rs", self.as_str())
+            }
         }
     }
 
@@ -97,6 +132,7 @@ impl BenchTarget {
             Self::Thrift => "thrift_",
             Self::Column => "column_",
             Self::Pruning => "pruning_",
+            Self::Arrow => "arrow_",
         }
     }
 
@@ -107,6 +143,8 @@ impl BenchTarget {
             Self::Column
         } else if name.starts_with(Self::Pruning.group_prefix()) {
             Self::Pruning
+        } else if name.starts_with(Self::Arrow.group_prefix()) {
+            Self::Arrow
         } else {
             Self::Metadata
         }
@@ -119,6 +157,7 @@ impl BenchTarget {
             Self::Thrift => "cargo xtask bench --reference --bench thrift",
             Self::Column => "cargo xtask bench --reference --bench column",
             Self::Pruning => "cargo xtask bench --reference --bench pruning",
+            Self::Arrow => "cargo xtask bench --reference --bench arrow",
         }
     }
 }
@@ -753,6 +792,7 @@ pub fn filter_regex(
         BenchTarget::Thrift => "(?:thrift_)?",
         BenchTarget::Column => "(?:column_)?",
         BenchTarget::Pruning => "(?:pruning_)?",
+        BenchTarget::Arrow => "(?:arrow_)?",
     };
     match (entries, workloads) {
         (Some(entries), Some(workloads)) => Ok(Some(format!(
@@ -885,11 +925,17 @@ pub fn build_bench(
     bench: BenchTarget,
     log: &Path,
 ) -> Result<PathBuf, String> {
-    let bench_name = bench.as_str();
+    let bench_name = bench.cargo_bench_name();
     let mut command = cargo();
-    command
-        .current_dir(package)
-        .args(["bench", "--locked", "--no-run", "--bench", bench_name]);
+    command.current_dir(package).args([
+        "bench",
+        "--locked",
+        "--no-run",
+        "-p",
+        bench.cargo_package(),
+        "--bench",
+        bench_name,
+    ]);
     if let Some(profile) = profile {
         command.args(["--profile", profile]);
     }
@@ -1235,6 +1281,18 @@ mod tests {
             filter_regex(Some("medium,nested"), Some("skip"), BenchTarget::Thrift),
             Ok(Some("^(?:thrift_)?(?:medium|nested)/(?:skip)$".to_owned()))
         );
+        assert_eq!(
+            filter_regex(Some("flat_numeric_zstd"), Some("read"), BenchTarget::Arrow),
+            Ok(Some(
+                "^(?:arrow_)?(?:flat_numeric_zstd)/(?:read)$".to_owned()
+            ))
+        );
+        assert_eq!(
+            BenchTarget::from_benchmark_name("arrow_flat_numeric_zstd/read"),
+            BenchTarget::Arrow
+        );
+        assert_eq!(BenchTarget::Arrow.cargo_package(), "parkay-arrow");
+        assert_eq!(BenchTarget::Arrow.cargo_bench_name(), "arrow_read");
         assert_eq!(filter_regex(None, None, BenchTarget::Metadata), Ok(None));
     }
 

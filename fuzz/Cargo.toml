@@ -12,11 +12,14 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
+arrow-array = "60.2.0"
+arrow-schema = "60.2.0"
 bytes = "1.12.2"
 libfuzzer-sys = "0.4.13"
 parkay = { path = "../crates/parkay", features = ["internals"] }
+parkay-arrow = { path = "../crates/parkay-arrow" }
 # The baseline the differential targets compare against, as in `bench-support` and tests.
-parquet = { version = "60.2.0", default-features = false, features = ["snap", "zstd", "lz4", "crc", "flate2", "flate2-zlib-rs", "brotli"] }
+parquet = { version = "60.2.0", default-features = false, features = ["arrow", "snap", "zstd", "lz4", "crc", "flate2", "flate2-zlib-rs", "brotli"] }
 
 [[bin]]
 name = "thrift_consistency"
@@ -77,6 +80,13 @@ bench = false
 [[bin]]
 name = "column_selected_filter_diff"
 path = "fuzz_targets/column_selected_filter_diff.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "arrow_read_diff"
+path = "fuzz_targets/arrow_read_diff.rs"
 test = false
 doc = false
 bench = false

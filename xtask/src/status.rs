@@ -35,6 +35,7 @@ pub(crate) fn status() {
         (BenchTarget::Thrift, "ref thrift:"),
         (BenchTarget::Column, "ref column:"),
         (BenchTarget::Pruning, "ref pruning:"),
+        (BenchTarget::Arrow, "ref arrow:"),
     ] {
         println!("{label:<12} {}", reference_line(bench, tree.as_ref()));
     }

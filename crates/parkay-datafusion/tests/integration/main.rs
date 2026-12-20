@@ -1,5 +1,12 @@
 //! End-to-end SQL integration tests for `parkay-datafusion`.
 
+#[cfg(test)]
+mod differential;
+#[cfg(test)]
+mod io_contracts;
+#[cfg(test)]
+mod plan_and_metrics;
+
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;

@@ -1,13 +1,23 @@
 //! End-to-end Arrow read benchmarks comparing `parkay-arrow` against `arrow-rs`'s
-//! `parquet` reader across 6 representative workloads:
+//! `parquet` reader across 11 representative workloads:
 //!
-//! 1. `flat_numeric_zstd` — 100k rows of `(Int64, Float64, Int32)` (Zstd).
-//! 2. `nullable_utf8_and_view` — 100k rows of nullable `Utf8` + `Utf8View`.
-//! 3. `dictionary_preserved` — 100k rows of `Dictionary(Int32, Utf8)`.
-//! 4. `nested_list_struct` — 25k rows of `List<Struct { id: Int32, tag: Utf8View }>`.
-//! 5. `wide_100_project_3` — 50k rows x 100 columns projecting 3 columns.
-//! 6. `selective_filter_1pct` — 100k rows (4 RGs, page indexes) with 1% predicate
+//! 1. `arrow_flat_numeric_zstd` — 100k rows of `(Int64, Float64, Int32)` (Zstd).
+//! 2. `arrow_nullable_utf8_and_view` — 100k rows of nullable `Utf8` + `Utf8View`.
+//! 3. `arrow_dictionary_preserved` — 100k rows of `Dictionary(Int32, Utf8)` (preserved).
+//! 4. `arrow_nested_list_struct` — 25k rows of `List<Struct { id: Int32, tag: Utf8View }>`.
+//! 5. `arrow_wide_100_project_3` — 50k rows x 100 columns projecting 3 columns.
+//! 6. `arrow_selective_filter_1pct` — 100k rows (4 RGs, page indexes) with 1% predicate
 //!    pushdown and late materialization.
+//! 7. `arrow_multi_rg_zstd_32rg` — 131k rows across 32 Zstd row groups (codec & reader reuse).
+//! 8. `arrow_dict_filter_in_list` — 100k rows of dictionary `Utf8` with a 16-value `IN`
+//!    predicate across multiple batches (dictionary eval & bloom reuse).
+//! 9. `arrow_stage4a_page_pruned` — 100k rows (4 RGs, small pages + page indexes) with
+//!    non-projected filter columns (Stage 4a page-pruned fetching & filter reordering).
+//! 10. `arrow_wide_200_dict_preserve` — 10k rows x 200 dictionary columns projecting 3 with
+//!     `DictionaryPolicy::Preserve` (lazy per-projected dictionary detection).
+//! 11. `arrow_nested_struct_subfield` — 50k rows of 5-field `Struct` projecting 1 leaf.
+//!
+//! Run with `cargo xtask bench --bench arrow` or `cargo bench -p parkay-arrow --bench arrow_read`.
 
 #![expect(
     clippy::unwrap_used,
@@ -16,6 +26,7 @@
     reason = "benchmarks construct synthetic fixtures and unwrap invariant-checked builders"
 )]
 
+use std::collections::HashSet;
 use std::hint::black_box;
 use std::sync::Arc;
 
@@ -24,14 +35,15 @@ use arrow_array::builder::{
 };
 use arrow_array::types::Int32Type;
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray,
-    StringViewArray,
+    Array, ArrayRef, BooleanArray, DictionaryArray, Float64Array, Int32Array, Int64Array,
+    RecordBatch, StringArray, StringViewArray, StructArray,
 };
 use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
-use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use parkay_arrow::{
-    ColumnFilter, ParquetRecordBatchReaderBuilder as ParkayBuilder, Projection, RowFilter,
+    ArrowReaderOptions, ArrowSchemaOptions, ColumnFilter, DictionaryPolicy,
+    ParquetRecordBatchReaderBuilder as ParkayBuilder, Projection, RowFilter,
 };
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::ProjectionMask;
@@ -44,6 +56,12 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersi
 
 const BATCH_SIZE: usize = 8192;
 
+/// One compute-bound pass over `bytes` (counting bytes with the high bit set), used as
+/// the `scan` drift-control workload by `cargo xtask bench`.
+fn scan_bytes(bytes: &[u8]) -> usize {
+    bytes.iter().filter(|&&byte| byte & 0x80 != 0).count()
+}
+
 fn write_parquet(batch: &RecordBatch, props: WriterProperties) -> Bytes {
     let mut buf = Vec::new();
     let mut writer = ArrowWriter::try_new(&mut buf, batch.schema(), Some(props)).unwrap();
@@ -54,10 +72,11 @@ fn write_parquet(batch: &RecordBatch, props: WriterProperties) -> Bytes {
 
 fn read_all_parkay(
     bytes: Bytes,
+    options: ArrowReaderOptions,
     projection: Option<&Projection>,
     filter: Option<&RowFilter>,
 ) -> usize {
-    let mut builder = ParkayBuilder::try_new(bytes)
+    let mut builder = ParkayBuilder::try_new_with_options(bytes, options)
         .unwrap()
         .with_batch_size(BATCH_SIZE);
     if let Some(proj) = projection {
@@ -92,7 +111,7 @@ fn read_all_arrow_rs(bytes: Bytes, leaf_projection: Option<&[usize]>) -> usize {
     rows
 }
 
-fn fixture_flat_numeric(rows: usize) -> Bytes {
+fn fixture_flat_numeric(rows: usize, max_row_group_rows: Option<usize>) -> Bytes {
     let schema = Arc::new(Schema::new(vec![
         Field::new("a", DataType::Int64, false),
         Field::new("b", DataType::Float64, true),
@@ -102,10 +121,12 @@ fn fixture_flat_numeric(rows: usize) -> Bytes {
     let b = Float64Array::from_iter((0..rows).map(|i| (i % 11 != 0).then_some(i as f64 * 0.25)));
     let c = Int32Array::from_iter_values((0..rows).map(|i| (i % 256) as i32));
     let batch = RecordBatch::try_new(schema, vec![Arc::new(a), Arc::new(b), Arc::new(c)]).unwrap();
-    let props = WriterProperties::builder()
-        .set_compression(Compression::ZSTD(ZstdLevel::default()))
-        .build();
-    write_parquet(&batch, props)
+    let mut props =
+        WriterProperties::builder().set_compression(Compression::ZSTD(ZstdLevel::default()));
+    if let Some(rg_rows) = max_row_group_rows {
+        props = props.set_max_row_group_row_count(Some(rg_rows));
+    }
+    write_parquet(&batch, props.build())
 }
 
 fn fixture_utf8_and_view(rows: usize) -> Bytes {
@@ -157,6 +178,31 @@ fn fixture_dictionary(rows: usize) -> Bytes {
     )]));
     let batch = RecordBatch::try_new(schema, vec![col]).unwrap();
     let props = WriterProperties::builder()
+        .set_dictionary_enabled(true)
+        .set_compression(Compression::SNAPPY)
+        .build();
+    write_parquet(&batch, props)
+}
+
+fn fixture_dict_filter_in_list(rows: usize) -> Bytes {
+    let palette: Vec<String> = (0..512).map(|k| format!("tenant-segment-{k:04}")).collect();
+    let mut builder = StringDictionaryBuilder::<Int32Type>::new();
+    for i in 0..rows {
+        if i % 31 == 0 {
+            builder.append_null();
+        } else {
+            builder.append_value(&palette[(i * 7) % palette.len()]);
+        }
+    }
+    let cat: ArrayRef = Arc::new(builder.finish());
+    let metric = Int64Array::from_iter_values((0..rows).map(|i| (i as i64) * 3));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("cat", cat.data_type().clone(), true),
+        Field::new("metric", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(schema, vec![cat, Arc::new(metric)]).unwrap();
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(rows / 2))
         .set_dictionary_enabled(true)
         .set_compression(Compression::SNAPPY)
         .build();
@@ -216,6 +262,46 @@ fn fixture_nested_list_struct(rows: usize) -> Bytes {
     write_parquet(&batch, props)
 }
 
+fn fixture_nested_struct_subfield(rows: usize) -> Bytes {
+    let fields = Fields::from(vec![
+        Field::new("a", DataType::Int64, false),
+        Field::new("b", DataType::Utf8, false),
+        Field::new("c", DataType::Float64, false),
+        Field::new("d", DataType::Int64, false),
+        Field::new("e", DataType::Utf8, false),
+    ]);
+    let col_a: ArrayRef = Arc::new(Int64Array::from_iter_values(0..rows as i64));
+    let col_b: ArrayRef = Arc::new(StringArray::from_iter_values(
+        (0..rows).map(|i| format!("nested-field-b-value-{i:08}")),
+    ));
+    let col_c: ArrayRef = Arc::new(Float64Array::from_iter_values(
+        (0..rows).map(|i| i as f64 * 0.5),
+    ));
+    let col_d: ArrayRef = Arc::new(Int64Array::from_iter_values(
+        (0..rows).map(|i| (i as i64).wrapping_mul(13)),
+    ));
+    let col_e: ArrayRef = Arc::new(StringArray::from_iter_values(
+        (0..rows).map(|i| format!("nested-field-e-payload-{i:08}-padding")),
+    ));
+    let struct_arr = StructArray::try_new(
+        fields.clone(),
+        vec![col_a, col_b, col_c, col_d, col_e],
+        None,
+    )
+    .unwrap();
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "s",
+        DataType::Struct(fields),
+        false,
+    )]));
+    let batch = RecordBatch::try_new(schema, vec![Arc::new(struct_arr)]).unwrap();
+    let props = WriterProperties::builder()
+        .set_compression(Compression::SNAPPY)
+        .set_writer_version(WriterVersion::PARQUET_2_0)
+        .build();
+    write_parquet(&batch, props)
+}
+
 fn fixture_wide_100(rows: usize) -> Bytes {
     let mut fields = Vec::with_capacity(100);
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(100);
@@ -227,6 +313,33 @@ fn fixture_wide_100(rows: usize) -> Bytes {
     let schema = Arc::new(Schema::new(fields));
     let batch = RecordBatch::try_new(schema, columns).unwrap();
     let props = WriterProperties::builder()
+        .set_compression(Compression::SNAPPY)
+        .build();
+    write_parquet(&batch, props)
+}
+
+fn fixture_wide_200_dict(rows: usize) -> Bytes {
+    let palette: Vec<String> = (0..32).map(|k| format!("val-{k:02}")).collect();
+    let mut fields = Vec::with_capacity(200);
+    let mut columns: Vec<ArrayRef> = Vec::with_capacity(200);
+    for c in 0..200 {
+        let mut builder = StringDictionaryBuilder::<Int32Type>::new();
+        for r in 0..rows {
+            builder.append_value(&palette[(r + c) % palette.len()]);
+        }
+        let col: ArrayRef = Arc::new(builder.finish());
+        fields.push(Field::new(
+            format!("col_{c:03}"),
+            col.data_type().clone(),
+            false,
+        ));
+        columns.push(col);
+    }
+    let schema = Arc::new(Schema::new(fields));
+    let batch = RecordBatch::try_new(schema, columns).unwrap();
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(rows / 2))
+        .set_dictionary_enabled(true)
         .set_compression(Compression::SNAPPY)
         .build();
     write_parquet(&batch, props)
@@ -261,37 +374,55 @@ fn fixture_selective_filter(rows: usize) -> Bytes {
 
 fn bench_pair(
     c: &mut Criterion,
-    name: &str,
+    group_name: &str,
     rows: usize,
     data: &Bytes,
+    options: &ArrowReaderOptions,
     proj: Option<&Projection>,
     leaves: Option<&[usize]>,
 ) {
-    let mut group = c.benchmark_group(name);
+    let mut group = c.benchmark_group(group_name);
     group.throughput(Throughput::Elements(rows as u64));
-    group.bench_function(BenchmarkId::new("parkay-arrow", rows), |b| {
-        b.iter(|| read_all_parkay(data.clone(), proj, None));
+    group.bench_function("read", |b| {
+        b.iter(|| read_all_parkay(data.clone(), options.clone(), proj, None));
     });
-    group.bench_function(BenchmarkId::new("arrow-rs", rows), |b| {
+    group.bench_function("arrow_read", |b| {
         b.iter(|| read_all_arrow_rs(data.clone(), leaves));
+    });
+    group.bench_function("scan", |b| {
+        b.iter(|| black_box(scan_bytes(black_box(data))));
     });
     group.finish();
 }
 
-fn bench_selective_filter(c: &mut Criterion) {
+fn bench_selective_filter(c: &mut Criterion, group_name: &str, filter_status_first: bool) {
     let rows = 100_000_usize;
     let data = fixture_selective_filter(rows);
     let threshold = (rows as i64) - 4_000; // 4% range * 25% ("hot") = 1% selectivity
     let parkay_proj = Projection::Names(vec!["payload".into()]);
-    let parkay_filter = RowFilter::single(ColumnFilter::gt_eq("key", threshold))
-        .and(ColumnFilter::eq("status", "hot"));
+    let parkay_filter = if filter_status_first {
+        // Put the larger/slower non-pruning string filter first to exercise filter reordering
+        // and Stage 4a page-pruned fetching on the surviving pages.
+        RowFilter::single(ColumnFilter::eq("status", "hot"))
+            .and(ColumnFilter::gt_eq("key", threshold))
+    } else {
+        RowFilter::single(ColumnFilter::gt_eq("key", threshold))
+            .and(ColumnFilter::eq("status", "hot"))
+    };
 
-    let mut group = c.benchmark_group("arrow/selective_filter_1pct");
+    let mut group = c.benchmark_group(group_name);
     group.throughput(Throughput::Elements(rows as u64));
-    group.bench_function(BenchmarkId::new("parkay-arrow", rows), |b| {
-        b.iter(|| read_all_parkay(data.clone(), Some(&parkay_proj), Some(&parkay_filter)));
+    group.bench_function("read", |b| {
+        b.iter(|| {
+            read_all_parkay(
+                data.clone(),
+                ArrowReaderOptions::new(),
+                Some(&parkay_proj),
+                Some(&parkay_filter),
+            )
+        });
     });
-    group.bench_function(BenchmarkId::new("arrow-rs", rows), |b| {
+    group.bench_function("arrow_read", |b| {
         b.iter(|| {
             let builder = ArrowRsBuilder::try_new(data.clone())
                 .unwrap()
@@ -320,7 +451,13 @@ fn bench_selective_filter(c: &mut Criterion) {
                     (0..col.len()).map(|i| Some(col.value(i) == "hot")),
                 ))
             });
-            let row_filter = ArrowRsRowFilter::new(vec![Box::new(pred_key), Box::new(pred_status)]);
+            let preds: Vec<Box<dyn parquet::arrow::arrow_reader::ArrowPredicate>> =
+                if filter_status_first {
+                    vec![Box::new(pred_status), Box::new(pred_key)]
+                } else {
+                    vec![Box::new(pred_key), Box::new(pred_status)]
+                };
+            let row_filter = ArrowRsRowFilter::new(preds);
             let reader = builder
                 .with_projection(payload_mask)
                 .with_row_filter(row_filter)
@@ -335,53 +472,177 @@ fn bench_selective_filter(c: &mut Criterion) {
             total
         });
     });
+    group.bench_function("scan", |b| {
+        b.iter(|| black_box(scan_bytes(black_box(&data))));
+    });
+    group.finish();
+}
+
+fn bench_dict_filter_in_list(c: &mut Criterion) {
+    let rows = 100_000_usize;
+    let data = fixture_dict_filter_in_list(rows);
+    let targets: Vec<String> = (0..16)
+        .map(|k| format!("tenant-segment-{:04}", k * 19))
+        .collect();
+    let target_set: Arc<HashSet<String>> = Arc::new(targets.iter().cloned().collect());
+    let parkay_proj = Projection::Names(vec!["cat".into(), "metric".into()]);
+    let parkay_filter = RowFilter::single(ColumnFilter::is_in(
+        "cat",
+        targets.iter().map(String::as_str),
+    ));
+    let preserve_opts = ArrowReaderOptions::new().with_schema_options(
+        ArrowSchemaOptions::new().with_dictionary_policy(DictionaryPolicy::Preserve),
+    );
+
+    let mut group = c.benchmark_group("arrow_dict_filter_in_list");
+    group.throughput(Throughput::Elements(rows as u64));
+    group.bench_function("read", |b| {
+        b.iter(|| {
+            read_all_parkay(
+                data.clone(),
+                preserve_opts.clone(),
+                Some(&parkay_proj),
+                Some(&parkay_filter),
+            )
+        });
+    });
+    group.bench_function("arrow_read", |b| {
+        b.iter(|| {
+            let builder = ArrowRsBuilder::try_new(data.clone())
+                .unwrap()
+                .with_batch_size(BATCH_SIZE);
+            let parquet_schema = builder.parquet_schema().clone();
+            let cat_mask = ProjectionMask::leaves(&parquet_schema, [0]);
+            let out_mask = ProjectionMask::leaves(&parquet_schema, [0, 1]);
+            let target_lookup = Arc::clone(&target_set);
+            let pred_cat = ArrowPredicateFn::new(cat_mask, move |batch| {
+                let col = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<DictionaryArray<Int32Type>>()
+                    .unwrap();
+                let values = col.values().as_any().downcast_ref::<StringArray>().unwrap();
+                Ok(BooleanArray::from_iter((0..col.len()).map(|i| {
+                    if col.is_null(i) {
+                        None
+                    } else {
+                        let key = usize::try_from(col.keys().value(i)).unwrap();
+                        Some(target_lookup.contains(values.value(key)))
+                    }
+                })))
+            });
+            let row_filter = ArrowRsRowFilter::new(vec![Box::new(pred_cat)]);
+            let reader = builder
+                .with_projection(out_mask)
+                .with_row_filter(row_filter)
+                .build()
+                .unwrap();
+            let mut total = 0_usize;
+            for batch in reader {
+                let batch = batch.unwrap();
+                total += batch.num_rows();
+                black_box(&batch);
+            }
+            total
+        });
+    });
+    group.bench_function("scan", |b| {
+        b.iter(|| black_box(scan_bytes(black_box(&data))));
+    });
     group.finish();
 }
 
 fn bench_arrow_read(c: &mut Criterion) {
+    let default_opts = ArrowReaderOptions::new();
+    let preserve_dict_opts = ArrowReaderOptions::new().with_schema_options(
+        ArrowSchemaOptions::new().with_dictionary_policy(DictionaryPolicy::Preserve),
+    );
+
     bench_pair(
         c,
-        "arrow/flat_numeric_zstd",
+        "arrow_flat_numeric_zstd",
         100_000,
-        &fixture_flat_numeric(100_000),
+        &fixture_flat_numeric(100_000, None),
+        &default_opts,
         None,
         None,
     );
     bench_pair(
         c,
-        "arrow/nullable_utf8_and_view",
+        "arrow_nullable_utf8_and_view",
         100_000,
         &fixture_utf8_and_view(100_000),
+        &default_opts,
         None,
         None,
     );
     bench_pair(
         c,
-        "arrow/dictionary_preserved",
+        "arrow_dictionary_preserved",
         100_000,
         &fixture_dictionary(100_000),
+        &preserve_dict_opts,
         None,
         None,
     );
     bench_pair(
         c,
-        "arrow/nested_list_struct",
+        "arrow_nested_list_struct",
         25_000,
         &fixture_nested_list_struct(25_000),
+        &default_opts,
         None,
         None,
     );
-    let proj = Projection::Columns(vec![0, 50, 99]);
-    let leaves = [0_usize, 50, 99];
+    let proj_100 = Projection::Columns(vec![0, 50, 99]);
+    let leaves_100 = [0_usize, 50, 99];
     bench_pair(
         c,
-        "arrow/wide_100_project_3",
+        "arrow_wide_100_project_3",
         50_000,
         &fixture_wide_100(50_000),
-        Some(&proj),
-        Some(&leaves),
+        &default_opts,
+        Some(&proj_100),
+        Some(&leaves_100),
     );
-    bench_selective_filter(c);
+    bench_selective_filter(c, "arrow_selective_filter_1pct", false);
+
+    // Cliff workloads covering Phase A–D targets.
+    bench_pair(
+        c,
+        "arrow_multi_rg_zstd_32rg",
+        131_072,
+        &fixture_flat_numeric(131_072, Some(4_096)),
+        &default_opts,
+        None,
+        None,
+    );
+    bench_dict_filter_in_list(c);
+    bench_selective_filter(c, "arrow_stage4a_page_pruned", true);
+
+    let proj_200 = Projection::Columns(vec![0, 100, 199]);
+    let leaves_200 = [0_usize, 100, 199];
+    bench_pair(
+        c,
+        "arrow_wide_200_dict_preserve",
+        10_000,
+        &fixture_wide_200_dict(10_000),
+        &preserve_dict_opts,
+        Some(&proj_200),
+        Some(&leaves_200),
+    );
+
+    let proj_struct_leaf = Projection::Leaves(vec![0]);
+    let leaves_struct = [0_usize];
+    bench_pair(
+        c,
+        "arrow_nested_struct_subfield",
+        50_000,
+        &fixture_nested_struct_subfield(50_000),
+        &default_opts,
+        Some(&proj_struct_leaf),
+        Some(&leaves_struct),
+    );
 }
 
 criterion_group!(benches, bench_arrow_read);

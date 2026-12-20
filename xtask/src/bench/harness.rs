@@ -39,7 +39,7 @@ fn harness_paths(bench: BenchTarget) -> [String; 4] {
     [
         "Cargo.lock".to_owned(),
         "bench-support".to_owned(),
-        format!("crates/parkay/benches/{bench}.rs"),
+        bench.source_path(),
         TESTDATA_PATH.to_owned(),
     ]
 }
@@ -82,7 +82,9 @@ const fn fixture_probe(bench: BenchTarget) -> Option<FixtureProbe> {
             generator: "bench-support/src/columns.rs",
             main: COLUMN_PROBE_MAIN,
         }),
-        BenchTarget::Metadata | BenchTarget::Thrift | BenchTarget::Pruning => None,
+        BenchTarget::Metadata | BenchTarget::Thrift | BenchTarget::Pruning | BenchTarget::Arrow => {
+            None
+        }
     }
 }
 
