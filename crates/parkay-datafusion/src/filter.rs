@@ -1,7 +1,7 @@
 //! Translation of `DataFusion` [`PhysicalExpr`] predicates into Parkay [`RowFilter`],
 //! [`DynamicRowFilter`], and [`BatchPredicate`] evaluators.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
@@ -386,6 +386,9 @@ fn scalar_to_int64(scalar: &ScalarValue, logical: Option<LogicalType>) -> Option
 pub(crate) struct LeafResolver {
     parquet_schema: Arc<ParquetSchema>,
     arrow_name_to_leaf: HashMap<String, (u32, DataType)>,
+    /// Parquet leaf indices guaranteed non-null for the current scan (either via
+    /// file-level `null_count == 0` statistics or an existing null-rejecting static filter).
+    non_null_leaves: HashSet<u32>,
 }
 
 impl LeafResolver {
@@ -402,6 +405,7 @@ impl LeafResolver {
         Self {
             parquet_schema,
             arrow_name_to_leaf,
+            non_null_leaves: HashSet::new(),
         }
     }
 
@@ -425,7 +429,20 @@ impl LeafResolver {
         Self {
             parquet_schema,
             arrow_name_to_leaf,
+            non_null_leaves: HashSet::new(),
         }
+    }
+
+    pub(crate) fn mark_non_null_leaf(&mut self, leaf_idx: u32) {
+        self.non_null_leaves.insert(leaf_idx);
+    }
+
+    fn is_leaf_non_null(&self, leaf_idx: u32) -> bool {
+        self.non_null_leaves.contains(&leaf_idx)
+            || self
+                .parquet_schema
+                .column(leaf_idx)
+                .is_some_and(|node| node.definition_level_max() == 0)
     }
 
     fn resolve(
@@ -558,6 +575,10 @@ pub(crate) fn translate_phys_expr_to_column_filters(
                 continue;
             }
             if *bin.op() == Operator::Or {
+                if let Some(other) = unwrap_impossible_is_null_or(bin, leaf_resolver) {
+                    stack.push(other);
+                    continue;
+                }
                 if !translate_or_to_in_list(bin, leaf_resolver, out) {
                     all_exact = false;
                 }
@@ -770,6 +791,38 @@ fn translate_binary_comparison(
     };
     out.push(ColumnFilter::by_leaf(leaf_idx, pred).with_float_order(float_order));
     true
+}
+
+/// Simplifies `col IS NULL OR rhs` (and `lhs OR col IS NULL`) to the other branch whenever
+/// `col` is proven non-null for this scan (Parquet `REQUIRED` column, file-level
+/// `null_count == 0`, or an existing null-rejecting static filter on the same leaf).
+///
+/// `DataFusion`'s `TopK` dynamic filter for `ORDER BY col DESC` (default `NULLS FIRST`)
+/// emits `col IS NULL OR col > threshold`; unwrapping the impossible `IS NULL` branch lets
+/// Parkay push the threshold all the way through Stages 1–4a (row-group statistics, page
+/// indexes, and encoded filtering).
+fn unwrap_impossible_is_null_or(
+    bin: &BinaryExpr,
+    leaf_resolver: &LeafResolver,
+) -> Option<Arc<dyn PhysicalExpr>> {
+    let is_impossible_null = |expr: &Arc<dyn PhysicalExpr>| -> bool {
+        let Some(is_null) = expr.downcast_ref::<IsNullExpr>() else {
+            return false;
+        };
+        let Some(col) = unwrap_lossless_column(is_null.arg(), leaf_resolver) else {
+            return false;
+        };
+        leaf_resolver
+            .resolve(col.name())
+            .is_some_and(|(leaf_idx, _, _, _)| leaf_resolver.is_leaf_non_null(leaf_idx))
+    };
+    if is_impossible_null(bin.left()) {
+        Some(Arc::clone(bin.right()))
+    } else if is_impossible_null(bin.right()) {
+        Some(Arc::clone(bin.left()))
+    } else {
+        None
+    }
 }
 
 enum OrBranch<'a> {
@@ -2411,5 +2464,86 @@ mod tests {
         // Mismatched float orders on leaf 3 must not be coalesced.
         assert_eq!(filters[3].leaf_index(), Some(3));
         assert_eq!(filters[4].leaf_index(), Some(3));
+    }
+
+    #[test]
+    fn translates_impossible_is_null_or_for_non_null_leaves_only() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("req_ts", DataType::Int64, false),
+            Field::new("opt_ts", DataType::Int64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![10_i64, 20])),
+                Arc::new(Int64Array::from(vec![Some(10_i64), None])),
+            ],
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        {
+            let mut writer = ArrowWriter::try_new(&mut buf, Arc::clone(&schema), None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+        let file = ParquetFile::open(&Bytes::from(buf), &ArrowReaderOptions::new()).unwrap();
+        let mut resolver = LeafResolver::from_columns(
+            Arc::clone(file.parquet_schema_arc()),
+            ["req_ts", "opt_ts"],
+            |name| {
+                let leaf_idx = file.flat_leaf_column(name)?;
+                let value_type = file.flat_leaf_value_type(name)?;
+                Some((leaf_idx, value_type.clone()))
+            },
+        );
+
+        let make_is_null_or_gt = |name: &str, idx: usize| -> Arc<dyn PhysicalExpr> {
+            Arc::new(BinaryExpr::new(
+                Arc::new(IsNullExpr::new(Arc::new(Column::new(name, idx)))),
+                Operator::Or,
+                Arc::new(BinaryExpr::new(
+                    Arc::new(Column::new(name, idx)),
+                    Operator::Gt,
+                    Arc::new(Literal::new(ScalarValue::Int64(Some(15)))),
+                )),
+            ))
+        };
+
+        // Parquet REQUIRED column (`definition_level_max() == 0`) unwraps losslessly.
+        let mut out = Vec::new();
+        assert!(translate_phys_expr_to_column_filters(
+            &make_is_null_or_gt("req_ts", 0),
+            &resolver,
+            &mut out
+        ));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].leaf_index(), Some(0));
+        assert_eq!(
+            out[0].predicate(),
+            &FilterPredicate::Gt(FilterValue::Int64(15))
+        );
+
+        // Nullable column without non-null proof must NOT unwrap.
+        out.clear();
+        assert!(!translate_phys_expr_to_column_filters(
+            &make_is_null_or_gt("opt_ts", 1),
+            &resolver,
+            &mut out
+        ));
+        assert_eq!(out, []);
+
+        // Once marked non-null (e.g. via file null_count == 0 or static filter), unwraps losslessly.
+        resolver.mark_non_null_leaf(1);
+        assert!(translate_phys_expr_to_column_filters(
+            &make_is_null_or_gt("opt_ts", 1),
+            &resolver,
+            &mut out
+        ));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].leaf_index(), Some(1));
+        assert_eq!(
+            out[0].predicate(),
+            &FilterPredicate::Gt(FilterValue::Int64(15))
+        );
     }
 }

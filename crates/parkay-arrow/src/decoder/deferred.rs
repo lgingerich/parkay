@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 
-use arrow_array::{Array, ArrayRef, RecordBatch};
+use arrow_array::{Array, ArrayRef, BinaryViewArray, RecordBatch, StringViewArray};
 use parkay::column::{Codecs, RowSelection, Stopped};
 
 use super::collect_selected_page_ranges;
@@ -864,7 +864,24 @@ fn compact_window_array(
     window_rows: u32,
 ) -> Result<ArrayRef, ArrowError> {
     let rel = build_relative_filter_mask(decoded_mask, window_mask, window_rows, array.len());
-    Ok(arrow_select::filter::filter(array, &rel)?)
+    let filtered = arrow_select::filter::filter(array, &rel)?;
+    // When a selective filter keeps <= 25% of rows from a `StringViewArray` /
+    // `BinaryViewArray`, release references to the large zero-copy decompressed Parquet
+    // page buffers immediately via `gc()` so `PageScratch` can reuse its buffers in place
+    // instead of allocating and zero-filling a fresh page buffer on every subsequent page.
+    if filtered.len().saturating_mul(4) <= array.len() {
+        if let Some(sv) = filtered.as_any().downcast_ref::<StringViewArray>()
+            && !sv.data_buffers().is_empty()
+        {
+            return Ok(Arc::new(sv.gc()));
+        }
+        if let Some(bv) = filtered.as_any().downcast_ref::<BinaryViewArray>()
+            && !bv.data_buffers().is_empty()
+        {
+            return Ok(Arc::new(bv.gc()));
+        }
+    }
+    Ok(filtered)
 }
 
 /// Computes the next skip step when jumping across `gap` unselected rows with an
@@ -1113,5 +1130,43 @@ mod tests {
             max_step,
         );
         assert_eq!(step, max_step as u32);
+    }
+
+    #[test]
+    fn compact_window_array_gcs_sparse_string_view() {
+        use arrow_array::{Array, StringViewArray};
+
+        let values: Vec<String> = (0..100)
+            .map(|i| format!("long-out-of-line-log-body-entry-{i:04}-payload"))
+            .collect();
+        let sv = StringViewArray::from(values);
+        let orig_bytes: usize = sv
+            .data_buffers()
+            .iter()
+            .map(arrow_buffer::Buffer::len)
+            .sum();
+        assert!(orig_bytes > 2000);
+
+        let mut window_mask = vec![0_u8; 13];
+        window_mask[0] = 1;
+        let compacted = super::compact_window_array(&sv, None, &window_mask, 100).unwrap();
+        let out_sv = compacted
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .expect("StringViewArray");
+        assert_eq!(out_sv.len(), 1);
+        assert_eq!(
+            out_sv.value(0),
+            "long-out-of-line-log-body-entry-0000-payload"
+        );
+        let new_bytes: usize = out_sv
+            .data_buffers()
+            .iter()
+            .map(arrow_buffer::Buffer::len)
+            .sum();
+        assert!(
+            new_bytes < orig_bytes / 10,
+            "expected GC to release oversized page buffer: new={new_bytes}, orig={orig_bytes}"
+        );
     }
 }

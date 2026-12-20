@@ -510,6 +510,7 @@ fn plan_scan(ctx: Arc<ParkayMorselizer>, scan: PlanScanState) -> DFResult<Option
         active_predicate.as_ref(),
         watching_dynamic,
         file.range.is_some(),
+        file.statistics.as_deref(),
         access_plan,
         &arrow_metrics,
         &file_metrics,
@@ -526,13 +527,6 @@ fn plan_scan(ctx: Arc<ParkayMorselizer>, scan: PlanScanState) -> DFResult<Option
         builder = builder.with_prefetch_row_groups(false);
     }
 
-    builder = apply_sort_or_reverse(
-        builder,
-        &physical_file_schema,
-        sort_leaf,
-        ctx.reverse_row_groups,
-    );
-
     let effective_range = access_plan
         .is_none()
         .then_some(file.range.as_ref())
@@ -541,6 +535,8 @@ fn plan_scan(ctx: Arc<ParkayMorselizer>, scan: PlanScanState) -> DFResult<Option
         ctx,
         effective_range,
         file.object_meta.size,
+        physical_file_schema,
+        sort_leaf,
         builder,
         post_filters,
         decoder_projection,
@@ -559,6 +555,8 @@ fn finalize_scan_plan(
     ctx: Arc<ParkayMorselizer>,
     range: Option<&datafusion_datasource::FileRange>,
     file_size_bytes: u64,
+    physical_file_schema: SchemaRef,
+    sort_leaf: Option<(u32, usize, bool)>,
     builder: ParquetRecordBatchStreamBuilder<Box<dyn AsyncFileReader>>,
     post_filters: Vec<PostFilter>,
     decoder_projection: DecoderProjection,
@@ -575,6 +573,15 @@ fn finalize_scan_plan(
                 .with_byte_range(start..end)
                 .await
                 .map_err(parkay_err_to_df)?;
+            // Apply sort / reverse row-group ordering AFTER `with_byte_range` because
+            // `with_byte_range` replaces the builder's row-group selection with byte-range
+            // morsels in ascending row-group order.
+            let builder = apply_sort_or_reverse(
+                builder,
+                &physical_file_schema,
+                sort_leaf,
+                ctx.reverse_row_groups,
+            );
             let stream = build_output_stream(
                 builder,
                 post_filters,
@@ -594,6 +601,12 @@ fn finalize_scan_plan(
         return Ok(Some(MorselPlan::new().with_pending_planner(io_future)));
     }
 
+    let builder = apply_sort_or_reverse(
+        builder,
+        &physical_file_schema,
+        sort_leaf,
+        ctx.reverse_row_groups,
+    );
     let stream = build_output_stream(
         builder,
         post_filters,
@@ -662,12 +675,13 @@ fn prepare_file_filters(
     parquet_file: &ParquetFile,
     physical_file_schema: &SchemaRef,
     predicate: Option<&Arc<dyn PhysicalExpr>>,
+    file_statistics: Option<&datafusion_common::Statistics>,
     file_metrics: &ParkayFileMetrics,
     ctx: &ParkayMorselizer,
 ) -> Option<PreparedFilters> {
     let exact_pushdown = ctx.options.pushdown_filters();
     let pred_cols = predicate.map_or_default(collect_columns);
-    let leaf_resolver = LeafResolver::from_columns(
+    let mut leaf_resolver = LeafResolver::from_columns(
         Arc::clone(parquet_file.parquet_schema_arc()),
         pred_cols.iter().map(Column::name),
         |name| {
@@ -676,6 +690,18 @@ fn prepare_file_filters(
             Some((leaf_idx, value_type.clone()))
         },
     );
+    if let Some(stats) = file_statistics {
+        let file_schema = ctx.table_schema.file_schema();
+        for (field, col_stats) in file_schema.fields().iter().zip(&stats.column_statistics) {
+            if matches!(
+                col_stats.null_count,
+                datafusion_common::stats::Precision::Exact(0)
+            ) && let Some(leaf_idx) = parquet_file.flat_leaf_column(field.name())
+            {
+                leaf_resolver.mark_non_null_leaf(leaf_idx);
+            }
+        }
+    }
 
     let mut static_row_filters = Vec::new();
     let mut residual_static = Vec::new();
@@ -701,6 +727,15 @@ fn prepare_file_filters(
     };
 
     coalesce_between_filters(&mut static_row_filters);
+    // Any null-rejecting static filter on a leaf guarantees that leaf cannot be NULL in
+    // surviving rows, enabling dynamic `col IS NULL OR col > threshold` TopK pushdown.
+    for filter in &static_row_filters {
+        if !matches!(filter.predicate(), parkay_arrow::FilterPredicate::IsNull)
+            && let Some(leaf_idx) = filter.leaf_index()
+        {
+            leaf_resolver.mark_non_null_leaf(leaf_idx);
+        }
+    }
 
     let total_rgs = parquet_file.row_group_count() as usize;
     let pruned_rgs = if ctx.options.pruning() && !pruning_fallback_exprs.is_empty() {
@@ -745,6 +780,7 @@ fn configure_stream_builder(
     predicate: Option<&Arc<dyn PhysicalExpr>>,
     watching_dynamic: bool,
     has_byte_range: bool,
+    file_statistics: Option<&datafusion_common::Statistics>,
     access_plan: Option<&ParkayAccessPlan>,
     arrow_metrics: &Arc<ArrowReaderMetrics>,
     file_metrics: &ParkayFileMetrics,
@@ -760,6 +796,7 @@ fn configure_stream_builder(
         &parquet_file,
         physical_file_schema,
         predicate,
+        file_statistics,
         file_metrics,
         ctx,
     ) else {
