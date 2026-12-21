@@ -299,6 +299,13 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
         self.ancestors
     }
 
+    /// Whether a zero-copy `ByteView` page-buffer sink is attached to this batch.
+    #[cfg(feature = "frse")]
+    #[inline]
+    pub(super) const fn has_view_page_sink(&self) -> bool {
+        self.view_page_sink.is_some()
+    }
+
     /// Compacts `selection.row_count()` rows decoded into `compact` into `self` according
     /// to `selection`.
     ///

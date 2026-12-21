@@ -13,6 +13,8 @@ use crate::read::column::chunk::{ChunkPlan, ValuesLayout};
 use crate::read::column::output::{
     ChunkBytes, ColumnOutput, OutputBuffer, SelectionProgress, Stopped,
 };
+#[cfg(feature = "frse")]
+use crate::read::column::page::PageEncoding;
 use crate::read::column::selection::{PageStrategy, RowSelection, choose_page_strategy};
 
 impl ColumnReader {
@@ -219,6 +221,26 @@ impl ActiveChunk {
                 return Ok((consumed, Stopped::Done));
             };
             let stats = page_sel.stats(0, page_rows);
+            #[cfg(feature = "frse")]
+            if stats.selected_count > 0
+                && stats.selected_count < page_rows
+                && batch.ancestors().is_empty()
+                && batch.slots_left() >= stats.selected_count
+                && (!matches!(plan.values_layout(), ValuesLayout::View)
+                    || batch.has_view_page_sink())
+                && self
+                    .page
+                    .as_ref()
+                    .is_some_and(|c| matches!(c.page.encoding(), PageEncoding::Frse { .. }))
+            {
+                let (done, stop) =
+                    self.read_selected_frse(ctx, plan, page_sel, batch, stats.selected_count)?;
+                consumed += done;
+                if let Some(stop) = stop {
+                    return Ok((consumed, stop));
+                }
+                continue;
+            }
             let supports_compact = match plan.values_layout() {
                 ValuesLayout::Fixed { .. } | ValuesLayout::Bitmap => true,
                 ValuesLayout::Variable | ValuesLayout::LargeVariable | ValuesLayout::View => {
@@ -481,5 +503,49 @@ impl ActiveChunk {
             return Ok((done + tail_done, stop));
         }
         Ok((done, None))
+    }
+
+    /// Gather-decodes only the selected rows of an `FRSE` page in one hoisted pass via
+    /// `frse`'s native masked decoder, skipping unselected rows without decompressing them
+    /// and avoiding both `DecodeThenCompact` full-page decompression and per-run restarts.
+    #[cfg(feature = "frse")]
+    fn read_selected_frse(
+        &mut self,
+        ctx: &mut DecodeContext<'_>,
+        plan: ChunkPlan,
+        page_selection: RowSelection<'_>,
+        batch: &mut BatchTarget<'_, '_>,
+        selected_count: u32,
+    ) -> Result<(u32, Option<Stopped>), ReadError> {
+        let Some(current) = &mut self.page else {
+            return Ok((0, None));
+        };
+        let page = &mut current.page;
+        let mut buffers = ctx.storage.page.buffers(ctx.codecs);
+        let mut run = match page.prepare_run(ctx.bytes, plan, &mut buffers)? {
+            Ok(run) => run,
+            Err(stop) => return Ok((0, Some(stop))),
+        };
+        let step = run.read_selected_frse(
+            plan,
+            page_selection,
+            selected_count,
+            batch.step(selected_count, true),
+        )?;
+        let _ = run;
+        if let Some(full) = step.output_full {
+            return Ok((
+                0,
+                Some(Stopped::OutputFull {
+                    buffer: OutputBuffer::Values,
+                    needed: full.needed,
+                }),
+            ));
+        }
+        batch.advance(&step);
+        if page.entries_left() == 0 {
+            self.clear_page();
+        }
+        Ok((page_selection.row_count(), None))
     }
 }

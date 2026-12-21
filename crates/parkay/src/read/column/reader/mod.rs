@@ -393,6 +393,9 @@ struct PageScratch {
     /// Reusable scratch buffers for FRSE decoding and compressed-domain filtering.
     #[cfg(feature = "frse")]
     frse_scratch: crate::read::column::page::FrseScratch,
+    /// Reusable Layer 3 scratch bitmaps for nullable FRSE selection compaction.
+    #[cfg(feature = "frse")]
+    frse_selection_scratch: crate::read::column::page::FrseSelectionScratch,
     #[cfg(feature = "encryption")]
     decryptor: Option<ColumnDecryptor>,
     #[cfg(feature = "encryption")]
@@ -423,6 +426,8 @@ impl PageScratch {
                 alp_unsorted_scratch: &mut self.alp_unsorted_scratch,
                 #[cfg(feature = "frse")]
                 frse_scratch: &mut self.frse_scratch,
+                #[cfg(feature = "frse")]
+                frse_selection_scratch: &mut self.frse_selection_scratch,
             },
             #[cfg(feature = "encryption")]
             decryptor: self.decryptor.as_ref(),
@@ -516,9 +521,14 @@ impl ReaderStorage {
         #[cfg(feature = "encryption")]
         trim_vec_bytes(&mut self.page.decrypt_buf, SCRATCH_RETENTION_CAP_BYTES);
         #[cfg(feature = "frse")]
-        self.page
-            .frse_scratch
-            .trim(SCRATCH_RETENTION_CAP_BYTES, STAGING_RETENTION_CAP_BYTES);
+        {
+            self.page
+                .frse_scratch
+                .trim(SCRATCH_RETENTION_CAP_BYTES, STAGING_RETENTION_CAP_BYTES);
+            self.page
+                .frse_selection_scratch
+                .trim(STAGING_RETENTION_CAP_BYTES);
+        }
     }
 
     /// Decodes up to `budget.rows` entries of `page` into `self.compact_scratch`.

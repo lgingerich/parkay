@@ -128,6 +128,16 @@ impl<'a> RowSelection<'a> {
         self.selected_count() == self.row_count
     }
 
+    /// Returns a read-only Layer 1 [`Bits`] view of this selection.
+    #[cfg(feature = "frse")]
+    #[inline]
+    pub(super) const fn bits(&self) -> Bits<'_> {
+        Bits {
+            bytes: self.bytes,
+            bit_offset: self.bit_offset as usize,
+        }
+    }
+
     /// Returns whether at least one row in `offset..offset + count` is selected (`1`).
     #[must_use]
     pub(super) fn any_selected_in(&self, offset: u32, count: u32) -> bool {

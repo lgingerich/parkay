@@ -617,6 +617,408 @@ fn frse_nullable_large_in_list_matches_materialized() {
     assert_frse_pushdown_matches_materialized(&null_page, row_count, true, &all_ones, &predicates);
 }
 
+#[cfg(feature = "frse")]
+fn read_views_with_sink(
+    page_bytes: &[u8],
+    row_count: u32,
+    nullable: bool,
+    validate_utf8: bool,
+    batch_rows: u32,
+    selection: Option<&[u8]>,
+) -> Result<Vec<Option<Vec<u8>>>, ReadError> {
+    use parkay::read::column::{OutputState, Stopped, ViewBuffer};
+
+    let spec = ColumnSpec::new(TYPE_BYTE_ARRAY)
+        .nullable(nullable)
+        .codec(CODEC_UNCOMPRESSED);
+    let raw = wrap_raw_chunk(page_bytes, u64::from(row_count), spec);
+    let opts = ReadOptions::new()
+        .with_binary_layout(BinaryLayout::View)
+        .with_validate_utf8(validate_utf8);
+    let mut reader = raw.reader(opts);
+    let mut codecs = Codecs::new();
+
+    let mut values_buf = vec![0_u8; 64];
+    let mut views_buf = vec![0_u8; row_count as usize * 16];
+    let mut validity_buf = vec![0_u8; (row_count as usize).div_ceil(8)];
+    let mut view_page_bufs: Vec<ViewBuffer> = Vec::new();
+    let mut state = OutputState::default();
+
+    if let Some(mask) = selection {
+        let sel = RowSelection::new(mask, row_count).unwrap();
+        let mut consumed = 0_u32;
+        while consumed < row_count {
+            let step_rows = (row_count - consumed).min(batch_rows);
+            let sub = sel.slice(consumed, step_rows).unwrap();
+            let mut out = ColumnOutput::new(&mut values_buf)
+                .with_views(&mut views_buf)
+                .with_view_buffer_index(0)
+                .with_view_page_buffers(&mut view_page_bufs, 1)
+                .with_state(state);
+            if nullable {
+                out = out.with_validity(&mut validity_buf);
+            }
+            let prog = reader.read_selected(raw.bytes(), &mut codecs, sub, &mut out)?;
+            state = out.state();
+            consumed += prog.rows_consumed();
+            if prog.stopped() == Some(Stopped::ChunkEnd) {
+                break;
+            }
+            assert!(
+                prog.stopped().is_none(),
+                "unexpected stop: {:?}",
+                prog.stopped()
+            );
+        }
+    } else {
+        let mut done = 0_u32;
+        while done < row_count {
+            let ask = (row_count - done).min(batch_rows);
+            let mut out = ColumnOutput::new(&mut values_buf)
+                .with_views(&mut views_buf)
+                .with_view_buffer_index(0)
+                .with_view_page_buffers(&mut view_page_bufs, 1)
+                .with_state(state);
+            if nullable {
+                out = out.with_validity(&mut validity_buf);
+            }
+            let prog = reader.read(raw.bytes(), &mut codecs, &mut out, ask)?;
+            state = out.state();
+            done = state.row_count();
+            if prog.stopped() == Stopped::ChunkEnd {
+                break;
+            }
+            assert_eq!(prog.stopped(), Stopped::Done);
+        }
+    }
+
+    let rows_out = state.row_count() as usize;
+    let mut result = Vec::with_capacity(rows_out);
+    for i in 0..rows_out {
+        let valid = !nullable || ((validity_buf[i / 8] >> (i % 8)) & 1) != 0;
+        if !valid {
+            result.push(None);
+            continue;
+        }
+        let view = &views_buf[i * 16..(i + 1) * 16];
+        let len = u32::from_le_bytes(view[0..4].try_into().unwrap()) as usize;
+        if len <= 12 {
+            result.push(Some(view[4..4 + len].to_vec()));
+        } else {
+            let buf_idx = u32::from_le_bytes(view[8..12].try_into().unwrap()) as usize;
+            let off = u32::from_le_bytes(view[12..16].try_into().unwrap()) as usize;
+            let slice = if buf_idx == 0 {
+                &values_buf[off..off + len]
+            } else {
+                let vb = &view_page_bufs[buf_idx - 1];
+                &vb.as_slice_in(raw.bytes()).unwrap()[off..off + len]
+            };
+            result.push(Some(slice.to_vec()));
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(feature = "frse")]
+#[test]
+fn frse_whole_dict_multi_batch_and_multi_page_cache_invalidation() {
+    // Page 0: WholeDictionary with 512 rows and 32 distinct values (mix of inline <=12B
+    // and out-of-line >12B strings, including multi-byte UTF-8).
+    let p0_vals: Vec<String> = (0..512)
+        .map(|i| match i % 4 {
+            0 => String::new(),
+            1 => format!("k_{:02}", i % 16),
+            2 => format!("https://example.com/item/{:03}/detail", i % 16),
+            _ => format!("café_naïve_résumé_{:02}", i % 16),
+        })
+        .collect();
+    let p0_refs: Vec<&[u8]> = p0_vals.iter().map(String::as_bytes).collect();
+    let p0_payload = encode_frse_block(&p0_refs);
+    let p0 = frse_v2_page(512, 0, &[], &p0_payload);
+
+    // Page 1: different WholeDictionary values so any stale cache from Page 0 is caught.
+    let p1_vals: Vec<String> = (0..256)
+        .map(|i| format!("page1_distinct_value_number_{:03}", i % 20))
+        .collect();
+    let p1_refs: Vec<&[u8]> = p1_vals.iter().map(String::as_bytes).collect();
+    let p1_payload = encode_frse_block(&p1_refs);
+    let p1 = frse_v2_page(256, 0, &[], &p1_payload);
+
+    let mut chunk_bytes = Vec::new();
+    chunk_bytes.extend_from_slice(&p0);
+    chunk_bytes.extend_from_slice(&p1);
+
+    let expected: Vec<Option<Vec<u8>>> = p0_vals
+        .iter()
+        .chain(p1_vals.iter())
+        .map(|s| Some(s.as_bytes().to_vec()))
+        .collect();
+
+    // Read in 100-row batches across both pages with View + ViewPageSink and UTF-8 check.
+    let got_views = read_views_with_sink(&chunk_bytes, 768, false, true, 100, None).unwrap();
+    assert_eq!(got_views, expected);
+
+    // Also verify Offsets32 multi-batch cached WholeDict gather.
+    let (got_off, read_count) = read_all_offsets32(&chunk_bytes, 768, false, true, 100).unwrap();
+    assert_eq!(read_count, 768);
+    assert_eq!(got_off, expected);
+
+    // Multi-page invalid UTF-8 on Page 1 after valid Page 0 must still fail validation.
+    let bad_p1_refs: Vec<&[u8]> = (0..128)
+        .map(|i| {
+            if i % 8 == 0 {
+                b"valid_ascii_long_string_value".as_slice()
+            } else {
+                b"bad_utf8_long_string_\xFF\xFE_tail".as_slice()
+            }
+        })
+        .collect();
+    let bad_p1_payload = encode_frse_block(&bad_p1_refs);
+    let bad_p1 = frse_v2_page(128, 0, &[], &bad_p1_payload);
+    let mut bad_chunk = Vec::new();
+    bad_chunk.extend_from_slice(&p0);
+    bad_chunk.extend_from_slice(&bad_p1);
+    let err = read_views_with_sink(&bad_chunk, 640, false, true, 100, None).unwrap_err();
+    assert!(matches!(
+        err,
+        ReadError::Page {
+            source: PageReadError::InvalidUtf8,
+            ..
+        }
+    ));
+}
+
+#[cfg(feature = "frse")]
+fn build_three_page_nullable_frse_chunk() -> (Vec<u8>, Vec<Option<Vec<u8>>>) {
+    let mut all_expected: Vec<Option<Vec<u8>>> = Vec::new();
+    let mut chunk_bytes = Vec::new();
+
+    // Page 0 (Framed long + inline strings + ~25% nulls)
+    {
+        let mut validity = Vec::with_capacity(300);
+        let mut dense = Vec::new();
+        let mut nulls = 0_i32;
+        for i in 0..300_usize {
+            if i % 4 == 0 {
+                validity.push(false);
+                nulls += 1;
+                all_expected.push(None);
+            } else {
+                validity.push(true);
+                let s = if i % 3 == 0 {
+                    format!("s_{i}")
+                } else {
+                    format!(
+                        "2026-12-20T12:00:{:02}Z INFO service=cart msg=framed_payload_{i}",
+                        i % 60
+                    )
+                };
+                all_expected.push(Some(s.as_bytes().to_vec()));
+                dense.push(s);
+            }
+        }
+        let refs: Vec<&[u8]> = dense.iter().map(String::as_bytes).collect();
+        let payload = encode_frse_block(&refs);
+        let defs = encode_rle_def_levels_bool(&validity);
+        chunk_bytes.extend_from_slice(&frse_v2_page(300, nulls, &defs, &payload));
+    }
+
+    // Page 1 (unselected middle page)
+    {
+        let validity = vec![true; 200];
+        let vals: Vec<String> = (0..200).map(|i| format!("skipped_page1_{i}")).collect();
+        for s in &vals {
+            all_expected.push(Some(s.as_bytes().to_vec()));
+        }
+        let refs: Vec<&[u8]> = vals.iter().map(String::as_bytes).collect();
+        let payload = encode_frse_block(&refs);
+        let defs = encode_rle_def_levels_bool(&validity);
+        chunk_bytes.extend_from_slice(&frse_v2_page(200, 0, &defs, &payload));
+    }
+
+    // Page 2 (WholeDict + ~20% nulls)
+    {
+        let mut validity = Vec::with_capacity(300);
+        let mut dense = Vec::new();
+        let mut nulls = 0_i32;
+        for i in 0..300_usize {
+            if i % 5 == 0 {
+                validity.push(false);
+                nulls += 1;
+                all_expected.push(None);
+            } else {
+                validity.push(true);
+                let s = format!("https://shop.example.com/category/{:02}", i % 12);
+                all_expected.push(Some(s.as_bytes().to_vec()));
+                dense.push(s);
+            }
+        }
+        let refs: Vec<&[u8]> = dense.iter().map(String::as_bytes).collect();
+        let payload = encode_frse_block(&refs);
+        let defs = encode_rle_def_levels_bool(&validity);
+        chunk_bytes.extend_from_slice(&frse_v2_page(300, nulls, &defs, &payload));
+    }
+
+    (chunk_bytes, all_expected)
+}
+
+#[cfg(feature = "frse")]
+#[test]
+fn frse_masked_selection_required_nullable_and_output_full_retry() {
+    use parkay::read::column::{OutputBuffer, OutputState, Stopped};
+
+    let (chunk_bytes, all_expected) = build_three_page_nullable_frse_chunk();
+
+    let total_rows = 800_u32;
+    // Select ~5% scattered rows in Page 0 and Page 2 (including both null and non-null rows),
+    // and ZERO rows in Page 1.
+    let mut mask = vec![0_u8; (total_rows as usize).div_ceil(8)];
+    let mut expected_sel = Vec::new();
+    for i in 0..total_rows as usize {
+        let pick = (i < 300 && (i % 19 == 0 || i == 4)) || (i >= 500 && (i % 17 == 0 || i == 505));
+        if pick {
+            mask[i / 8] |= 1_u8 << (i % 8);
+            expected_sel.push(all_expected[i].clone());
+        }
+    }
+
+    // 1. View + ViewPageSink (both whole-chunk and multi-batch 128-row windows).
+    let got_view_all = read_views_with_sink(
+        &chunk_bytes,
+        total_rows,
+        true,
+        true,
+        total_rows,
+        Some(&mask),
+    )
+    .unwrap();
+    assert_eq!(got_view_all, expected_sel);
+
+    let got_view_batched =
+        read_views_with_sink(&chunk_bytes, total_rows, true, true, 128, Some(&mask)).unwrap();
+    assert_eq!(got_view_batched, expected_sel);
+
+    // 2. Offsets32 with a tiny initial values buffer (32 bytes) to exercise OutputFull
+    //    rollback and retry on masked FRSE selection.
+    let spec = ColumnSpec::new(TYPE_BYTE_ARRAY)
+        .nullable(true)
+        .codec(CODEC_UNCOMPRESSED);
+    let raw = wrap_raw_chunk(&chunk_bytes, u64::from(total_rows), spec);
+    let opts = ReadOptions::new()
+        .with_binary_layout(BinaryLayout::Offsets32)
+        .with_validate_utf8(true);
+    let mut reader = raw.reader(opts);
+    let mut codecs = Codecs::new();
+    let sel = RowSelection::new(&mask, total_rows).unwrap();
+    let sel_count = sel.selected_count() as usize;
+
+    let mut values_buf = vec![0_u8; 32]; // intentionally too small -> triggers OutputFull
+    let mut offsets_buf = vec![0_u8; (sel_count + 1) * 4];
+    let mut validity_buf = vec![0_u8; sel_count.div_ceil(8)];
+    let mut state = OutputState::default();
+    let mut consumed = 0_u32;
+    let mut hit_output_full = false;
+    while consumed < total_rows {
+        let rem = sel.slice(consumed, total_rows - consumed).unwrap();
+        let mut out = ColumnOutput::new(&mut values_buf)
+            .with_offsets(&mut offsets_buf)
+            .with_validity(&mut validity_buf)
+            .with_state(state);
+        let prog = reader
+            .read_selected(raw.bytes(), &mut codecs, rem, &mut out)
+            .unwrap();
+        state = out.state();
+        consumed += prog.rows_consumed();
+        match prog.stopped() {
+            None | Some(Stopped::ChunkEnd) => break,
+            Some(Stopped::OutputFull {
+                buffer: OutputBuffer::Values,
+                needed,
+            }) => {
+                hit_output_full = true;
+                let next_len =
+                    (values_buf.len() * 2).max(state.values_size() as usize + needed as usize);
+                values_buf.resize(next_len, 0);
+            }
+            Some(other) => panic!("unexpected stop: {other:?}"),
+        }
+    }
+    assert!(
+        hit_output_full,
+        "expected OutputFull retry on tiny values buffer"
+    );
+    assert_eq!(state.row_count() as usize, sel_count);
+    let mut got_off = Vec::with_capacity(sel_count);
+    for i in 0..sel_count {
+        let valid = ((validity_buf[i / 8] >> (i % 8)) & 1) != 0;
+        if valid {
+            let s =
+                u32::from_le_bytes(offsets_buf[i * 4..(i + 1) * 4].try_into().unwrap()) as usize;
+            let e = u32::from_le_bytes(offsets_buf[(i + 1) * 4..(i + 2) * 4].try_into().unwrap())
+                as usize;
+            got_off.push(Some(values_buf[s..e].to_vec()));
+        } else {
+            got_off.push(None);
+        }
+    }
+    assert_eq!(got_off, expected_sel);
+
+    // 3. Selected-but-all-null rows on a nullable FRSE page.
+    let mut null_only_mask = vec![0_u8; (total_rows as usize).div_ceil(8)];
+    for &idx in &[0_usize, 4, 8, 12, 500, 505, 510] {
+        null_only_mask[idx / 8] |= 1_u8 << (idx % 8);
+    }
+    let got_nulls = read_views_with_sink(
+        &chunk_bytes,
+        total_rows,
+        true,
+        true,
+        total_rows,
+        Some(&null_only_mask),
+    )
+    .unwrap();
+    assert_eq!(got_nulls, vec![None; 7]);
+}
+
+#[cfg(feature = "frse")]
+#[test]
+fn frse_read_selected_view_without_sink_and_empty_values_does_not_panic() {
+    // Regression test: `BinaryLayout::View` without `ViewPageSink` and `< 12` bytes of
+    // `values` buffer on inline strings must fall back cleanly instead of panicking in
+    // `decode_masked_offsets`.
+    let vals: Vec<String> = (0..32).map(|i| format!("in_{i:02}")).collect();
+    let refs: Vec<&[u8]> = vals.iter().map(String::as_bytes).collect();
+    let payload = encode_frse_block(&refs);
+    let page = frse_v2_page(32, 0, &[], &payload);
+    let spec = ColumnSpec::new(TYPE_BYTE_ARRAY).codec(CODEC_UNCOMPRESSED);
+    let raw = wrap_raw_chunk(&page, 32, spec);
+    let opts = ReadOptions::new()
+        .with_binary_layout(BinaryLayout::View)
+        .with_validate_utf8(true);
+    let mut reader = raw.reader(opts);
+    let mut codecs = Codecs::new();
+
+    // Select 4 scattered rows (`0, 5, 11, 20`) with a 0-byte values buffer and no sink.
+    let mut mask = [0_u8; 4];
+    for idx in [0_usize, 5, 11, 20] {
+        mask[idx / 8] |= 1_u8 << (idx % 8);
+    }
+    let sel = RowSelection::new(&mask, 32).unwrap();
+    let mut views_buf = vec![0_u8; 4 * 16];
+    let mut out = ColumnOutput::new(&mut []).with_views(&mut views_buf);
+    let prog = reader
+        .read_selected(raw.bytes(), &mut codecs, sel, &mut out)
+        .unwrap();
+    assert_eq!(prog.rows_consumed(), 32);
+    assert_eq!(prog.rows_written(), 4);
+    assert!(prog.stopped().is_none());
+    for (slot, &orig) in [0_usize, 5, 11, 20].iter().enumerate() {
+        let view = &views_buf[slot * 16..(slot + 1) * 16];
+        let len = u32::from_le_bytes(view[0..4].try_into().unwrap()) as usize;
+        assert_eq!(&view[4..4 + len], vals[orig].as_bytes());
+    }
+}
+
 #[cfg(not(feature = "frse"))]
 #[test]
 fn frse_returns_unsupported_without_feature() {

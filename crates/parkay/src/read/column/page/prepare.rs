@@ -457,6 +457,8 @@ impl PendingPage {
             levels.values(),
             entry_count,
             buffers.values.delta_byte_array,
+            #[cfg(feature = "frse")]
+            buffers.values.frse_scratch,
         )?;
         Ok(ReadyPage {
             storage,
@@ -584,6 +586,8 @@ mod tests {
         alp_unsorted_scratch: Vec<u32>,
         #[cfg(feature = "frse")]
         frse_scratch: crate::read::column::page::FrseScratch,
+        #[cfg(feature = "frse")]
+        frse_selection_scratch: crate::read::column::page::FrseSelectionScratch,
     }
 
     impl Buffers {
@@ -598,6 +602,8 @@ mod tests {
                 alp_unsorted_scratch: Vec::new(),
                 #[cfg(feature = "frse")]
                 frse_scratch: crate::read::column::page::FrseScratch::default(),
+                #[cfg(feature = "frse")]
+                frse_selection_scratch: crate::read::column::page::FrseSelectionScratch::default(),
             }
         }
 
@@ -648,6 +654,8 @@ mod tests {
                     alp_unsorted_scratch: &mut self.alp_unsorted_scratch,
                     #[cfg(feature = "frse")]
                     frse_scratch: &mut self.frse_scratch,
+                    #[cfg(feature = "frse")]
+                    frse_selection_scratch: &mut self.frse_selection_scratch,
                 },
                 #[cfg(feature = "encryption")]
                 decryptor: None,

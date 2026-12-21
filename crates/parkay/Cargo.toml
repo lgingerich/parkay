@@ -85,6 +85,11 @@ name = "writer"
 harness = false
 required-features = ["snappy", "gzip", "lz4", "zstd"]
 
+[[bench]]
+name = "frse"
+harness = false
+required-features = ["frse"]
+
 [[example]]
 name = "footer_stats"
 required-features = ["internals"]

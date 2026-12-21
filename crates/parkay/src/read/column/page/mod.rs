@@ -23,12 +23,12 @@ pub(super) use dictionary::PendingDictionary;
 pub(super) use filter::{EncodedFilter, FilterContext};
 pub(super) use header::{PageEncoding, ParsedHeader, parse_page_header};
 pub(super) use prepare::StoredBody;
-#[cfg(feature = "frse")]
-pub(super) use values::FrseScratch;
 pub(super) use values::{
     DeltaByteArrayState, DeltaByteArrayValues, DeltaLengthValues, DeltaValues, SplitValues,
     ValuesBuffers,
 };
+#[cfg(feature = "frse")]
+pub(super) use values::{FrseScratch, FrseSelectionScratch};
 
 use std::sync::Arc;
 
@@ -41,6 +41,8 @@ use super::output::{AncestorOutput, AncestorState, ChunkBytes, Stopped, ViewBuff
 use super::repeated::{
     LeafLevels, RepeatedLevelsInput, SlotLevel, WalkBudget, WalkProgress, WalkStop, decode_repeated,
 };
+#[cfg(feature = "frse")]
+use super::selection::RowSelection;
 #[cfg(feature = "encryption")]
 use crate::crypto::ColumnDecryptor;
 use crate::errors::{PageReadError, ReadError};
@@ -168,7 +170,7 @@ impl ReadyPage {
         plan: ChunkPlan,
         scratch: &Arc<Vec<u8>>,
         dictionary: &DictionaryBuffer,
-        view_page_sink: Option<ViewPageSink<'_>>,
+        view_page_sink: Option<&mut ViewPageSink<'_>>,
     ) -> Option<u32> {
         let sink = view_page_sink?;
         if !matches!(
@@ -266,14 +268,14 @@ impl ReadyPage {
         let StepTarget {
             levels: mut levels_target,
             values: mut values_target,
-            view_page_sink,
+            mut view_page_sink,
         } = target;
         values_target.borrowed_view_buffer_index = self.resolve_borrowed_view_buffer(
             body_offset,
             plan,
             scratch,
             values_buffers.dictionary,
-            view_page_sink,
+            view_page_sink.as_mut(),
         );
         // Every entry of a column without repetition fills one slot.
         let entry_count = values_target.slot_count;
@@ -291,6 +293,7 @@ impl ReadyPage {
             values_target,
             values_buffers,
             page,
+            view_page_sink,
         )?;
         if step.slots < entry_count {
             // Byte arrays filled the values buffer: rewind levels and ancestor null counts
@@ -340,7 +343,7 @@ impl ReadyPage {
         let StepTarget {
             levels: mut levels_target,
             values: mut values_target,
-            view_page_sink,
+            mut view_page_sink,
         } = target;
         let at_page = |source| ReadError::page(page_offset, source);
         if must_start_row {
@@ -381,8 +384,9 @@ impl ReadyPage {
                 walk.leaf_slot_count,
             );
             let dict = values_buffers.dictionary;
+            let sink_mut = view_page_sink.as_mut();
             values_target.borrowed_view_buffer_index =
-                self.resolve_borrowed_view_buffer(body_offset, plan, scratch, dict, view_page_sink);
+                self.resolve_borrowed_view_buffer(body_offset, plan, scratch, dict, sink_mut);
             let step_page = PageEntries {
                 count: page.count,
                 left: walk.leaf_slot_count,
@@ -397,6 +401,7 @@ impl ReadyPage {
                     values_target,
                     values_buffers,
                     step_page,
+                    view_page_sink,
                 )
                 .map_err(at_page)?;
             if step.slots < walk.leaf_slot_count {
@@ -654,16 +659,9 @@ impl PreparedPageRun<'_, '_, '_> {
         *self.skip_pending += count;
     }
 
-    /// Flushes any deferred skips and decodes one step into `target` through the canonical
-    /// `ReadyPage::decode_step` path.
+    /// Flushes any deferred `skip_pending` entries on this page.
     #[inline]
-    pub(super) fn read_step(
-        &mut self,
-        plan: ChunkPlan,
-        target: StepTarget<'_, '_>,
-    ) -> Result<Step, ReadError> {
-        debug_assert!(target.values.slot_count > 0);
-        debug_assert!(target.values.slot_count <= *self.entry_count_left);
+    fn flush_pending_skips(&mut self, plan: ChunkPlan) -> Result<(), ReadError> {
         if *self.skip_pending > 0 {
             self.ready
                 .skip_entries(
@@ -676,6 +674,20 @@ impl PreparedPageRun<'_, '_, '_> {
                 .map_err(|source| ReadError::page(self.page_offset, source))?;
             *self.skip_pending = 0;
         }
+        Ok(())
+    }
+
+    /// Flushes any deferred skips and decodes one step into `target` through the canonical
+    /// `ReadyPage::decode_step` path.
+    #[inline]
+    pub(super) fn read_step(
+        &mut self,
+        plan: ChunkPlan,
+        target: StepTarget<'_, '_>,
+    ) -> Result<Step, ReadError> {
+        debug_assert!(target.values.slot_count > 0);
+        debug_assert!(target.values.slot_count <= *self.entry_count_left);
+        self.flush_pending_skips(plan)?;
         let page = PageEntries {
             count: self.entry_count,
             left: *self.entry_count_left,
@@ -696,6 +708,312 @@ impl PreparedPageRun<'_, '_, '_> {
         *self.entry_count_left -= step.slots;
         Ok(step)
     }
+
+    /// Gather-decodes only the rows selected by `page_selection` (having `selected_count`
+    /// set bits, `0 < selected_count < page_selection.row_count()`) from an `FRSE` page
+    /// in a single hoisted pass, skipping unselected rows without decompressing them.
+    ///
+    /// Returns `Step { slots: selected_count, .. }` on success (advancing this page by
+    /// `page_selection.row_count()`), or `Step { slots: 0, output_full: Some(..) }` without
+    /// advancing the page when `target.values` is too small for `Offsets32`/`Offsets64`.
+    #[cfg(feature = "frse")]
+    pub(super) fn read_selected_frse(
+        &mut self,
+        plan: ChunkPlan,
+        page_selection: RowSelection<'_>,
+        selected_count: u32,
+        target: StepTarget<'_, '_>,
+    ) -> Result<Step, ReadError> {
+        let page_rows = page_selection.row_count();
+        debug_assert!(page_rows > 0 && page_rows <= *self.entry_count_left);
+        debug_assert!(selected_count > 0 && selected_count == target.values.slot_count);
+
+        self.flush_pending_skips(plan)?;
+
+        let page_offset = self.page_offset;
+        let at_page = |source| ReadError::page(page_offset, source);
+        let step = match self.ready.levels {
+            PageLevels::AllNull { .. } => {
+                self.read_selected_frse_uniform(page_selection, selected_count, false, target)?
+            }
+            PageLevels::AllValid => {
+                self.read_selected_frse_uniform(page_selection, selected_count, true, target)?
+            }
+            PageLevels::Flat(_) | PageLevels::Nested { .. } | PageLevels::BitPackedMsb { .. } => {
+                self.read_selected_frse_nullable(page_selection, selected_count, target)?
+            }
+        };
+        if step.output_full.is_some() {
+            return Ok(step);
+        }
+
+        *self.entry_count_left -= page_rows;
+        if *self.entry_count_left == 0 {
+            self.ready
+                .values
+                .check_page_end(
+                    plan.stored_form,
+                    self.body.values,
+                    self.entry_count,
+                    self.values_buffers.delta_byte_array,
+                )
+                .map_err(at_page)?;
+        }
+        Ok(step)
+    }
+
+    #[cfg(feature = "frse")]
+    fn read_selected_frse_uniform(
+        &mut self,
+        page_selection: RowSelection<'_>,
+        selected_count: u32,
+        all_valid: bool,
+        target: StepTarget<'_, '_>,
+    ) -> Result<Step, ReadError> {
+        let ValuesState::Frse(cursor) = &mut self.ready.values else {
+            debug_assert!(false, "read_selected_frse_uniform called on non-FRSE page");
+            return Ok(Step::whole(0, 0, 0));
+        };
+        decode_frse_uniform_selection(
+            cursor,
+            self.body.values,
+            page_selection,
+            selected_count,
+            all_valid,
+            target,
+            self.values_buffers.frse_scratch,
+        )
+        .map_err(|source| ReadError::page(self.page_offset, source))
+    }
+
+    #[cfg(feature = "frse")]
+    fn read_selected_frse_nullable(
+        &mut self,
+        page_selection: RowSelection<'_>,
+        selected_count: u32,
+        target: StepTarget<'_, '_>,
+    ) -> Result<Step, ReadError> {
+        let page_rows = page_selection.row_count();
+        let levels_before = self.ready.levels;
+        let page_offset = self.page_offset;
+        let at_page = |source| ReadError::page(page_offset, source);
+        let sel_scratch = &mut *self.values_buffers.frse_selection_scratch;
+        let validity_bytes = (page_rows as usize).div_ceil(8);
+        if sel_scratch.validity.len() < validity_bytes {
+            sel_scratch.validity.resize(validity_bytes, 0);
+        }
+        let mut tmp_levels = LevelsTarget {
+            leaf: Some(&mut sel_scratch.validity[..validity_bytes]),
+            ancestors: &mut [],
+        };
+        let decoded_validity = self
+            .ready
+            .levels
+            .decode(self.body.definition_levels, &mut tmp_levels, 0, page_rows)
+            .map_err(|source| ReadError::page(page_offset, source))?;
+
+        let ValuesState::Frse(cursor) = &mut self.ready.values else {
+            debug_assert!(false, "read_selected_frse_nullable called on non-FRSE page");
+            return Ok(Step::whole(0, 0, 0));
+        };
+
+        let step = match decoded_validity {
+            SlotValidity::AllNull => decode_frse_uniform_selection(
+                cursor,
+                self.body.values,
+                page_selection,
+                selected_count,
+                false,
+                target,
+                self.values_buffers.frse_scratch,
+            )
+            .map_err(at_page)?,
+            SlotValidity::AllValid => decode_frse_uniform_selection(
+                cursor,
+                self.body.values,
+                page_selection,
+                selected_count,
+                true,
+                target,
+                self.values_buffers.frse_scratch,
+            )
+            .map_err(at_page)?,
+            SlotValidity::Mixed(mask) => decode_frse_mixed_selection(
+                cursor,
+                self.body.values,
+                page_selection,
+                selected_count,
+                mask.ones_count,
+                validity_bytes,
+                target,
+                self.values_buffers.frse_scratch,
+                sel_scratch,
+            )
+            .map_err(at_page)?,
+        };
+        if step.output_full.is_some() {
+            self.ready.levels = levels_before;
+        }
+        Ok(step)
+    }
+}
+
+#[cfg(feature = "frse")]
+fn decode_frse_uniform_selection(
+    cursor: &mut values::FrseCursor,
+    values: &[u8],
+    page_selection: RowSelection<'_>,
+    selected_count: u32,
+    all_valid: bool,
+    target: StepTarget<'_, '_>,
+    scratch: &mut FrseScratch,
+) -> Result<Step, PageReadError> {
+    use crate::primitives::{Bits, BitsMut, fill_bits_preserving};
+
+    let StepTarget {
+        levels: mut levels_target,
+        values: values_target,
+        view_page_sink,
+    } = target;
+    let bit_offset = values_target.bit_offset;
+    let (dense_range_len, dense_sel, slot_val) = if all_valid {
+        (
+            page_selection.row_count(),
+            page_selection.bits(),
+            SlotValidity::AllValid,
+        )
+    } else {
+        (
+            0,
+            Bits {
+                bytes: &[],
+                bit_offset: 0,
+            },
+            SlotValidity::AllNull,
+        )
+    };
+    let step = cursor.decode_masked_step(
+        values,
+        dense_range_len,
+        dense_sel,
+        slot_val,
+        values_target,
+        scratch,
+        view_page_sink,
+    )?;
+    if step.output_full.is_none()
+        && let Some(leaf) = levels_target.leaf.as_deref_mut()
+    {
+        fill_bits_preserving(
+            BitsMut {
+                bytes: leaf,
+                bit_offset,
+            },
+            selected_count,
+            all_valid,
+        );
+    }
+    Ok(step)
+}
+
+#[cfg(feature = "frse")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper compacting mixed validity and selection masks for FRSE masked decode"
+)]
+fn decode_frse_mixed_selection(
+    cursor: &mut values::FrseCursor,
+    values: &[u8],
+    page_selection: RowSelection<'_>,
+    selected_count: u32,
+    dense_range_len: u32,
+    validity_bytes: usize,
+    target: StepTarget<'_, '_>,
+    scratch: &mut FrseScratch,
+    sel_scratch: &mut FrseSelectionScratch,
+) -> Result<Step, PageReadError> {
+    use crate::primitives::{BitMaskSlice, Bits, BitsMut, compact_bits, copy_bits};
+
+    let StepTarget {
+        levels: mut levels_target,
+        values: values_target,
+        view_page_sink,
+    } = target;
+    let page_rows = page_selection.row_count();
+    let bit_offset = values_target.bit_offset;
+    let out_val_bytes = (selected_count as usize).div_ceil(8);
+    if sel_scratch.out_validity.len() < out_val_bytes {
+        sel_scratch.out_validity.resize(out_val_bytes, 0);
+    }
+    let dense_sel_bytes = (dense_range_len as usize).div_ceil(8);
+    if sel_scratch.dense_sel.len() < dense_sel_bytes {
+        sel_scratch.dense_sel.resize(dense_sel_bytes, 0);
+    }
+    let validity_bits = Bits {
+        bytes: &sel_scratch.validity[..validity_bytes],
+        bit_offset: 0,
+    };
+    let (out_written, selected_valid) = compact_bits(
+        validity_bits,
+        page_selection.bits(),
+        BitsMut {
+            bytes: &mut sel_scratch.out_validity[..out_val_bytes],
+            bit_offset: 0,
+        },
+        page_rows,
+    );
+    debug_assert_eq!(out_written, selected_count);
+    let (dense_written, dense_selected) = compact_bits(
+        page_selection.bits(),
+        validity_bits,
+        BitsMut {
+            bytes: &mut sel_scratch.dense_sel[..dense_sel_bytes],
+            bit_offset: 0,
+        },
+        page_rows,
+    );
+    debug_assert_eq!(dense_written, dense_range_len);
+    debug_assert_eq!(dense_selected, selected_valid);
+
+    let slot_val = if selected_valid == 0 {
+        SlotValidity::AllNull
+    } else if selected_valid == selected_count {
+        SlotValidity::AllValid
+    } else {
+        SlotValidity::Mixed(BitMaskSlice {
+            bytes: &sel_scratch.out_validity[..out_val_bytes],
+            bit_offset: 0,
+            ones_count: selected_valid,
+        })
+    };
+    let step = cursor.decode_masked_step(
+        values,
+        dense_range_len,
+        Bits {
+            bytes: &sel_scratch.dense_sel[..dense_sel_bytes],
+            bit_offset: 0,
+        },
+        slot_val,
+        values_target,
+        scratch,
+        view_page_sink,
+    )?;
+    if step.output_full.is_none()
+        && let Some(leaf) = levels_target.leaf.as_deref_mut()
+    {
+        copy_bits(
+            Bits {
+                bytes: &sel_scratch.out_validity[..out_val_bytes],
+                bit_offset: 0,
+            },
+            BitsMut {
+                bytes: leaf,
+                bit_offset,
+            },
+            selected_count as usize,
+        );
+    }
+    Ok(step)
 }
 
 /// Resolves a ready page's framed sections from `bytes` and/or `buffers.scratch`.
@@ -1296,7 +1614,72 @@ mod tests {
     use super::*;
     use crate::page::V2LevelsSizes;
     use crate::read::column::chunk::TypeEncodings;
+    use crate::read::column::layout::dictionary::IndexBuf;
     use crate::read::column::layout::{OutputFull, StoredForm};
+
+    struct TestReaderBuffers {
+        codecs: Codecs,
+        scratch: Arc<Vec<u8>>,
+        dictionary: DictionaryBuffer,
+        delta_byte_array: DeltaByteArrayState,
+        dense_staging: Vec<u8>,
+        index_buf: Option<Box<IndexBuf>>,
+        alp_unsorted_scratch: Vec<u32>,
+        #[cfg(feature = "frse")]
+        frse_scratch: FrseScratch,
+        #[cfg(feature = "frse")]
+        frse_selection_scratch: FrseSelectionScratch,
+        #[cfg(feature = "encryption")]
+        decrypt_buf: Vec<u8>,
+        #[cfg(feature = "encryption")]
+        aad_buf: Vec<u8>,
+    }
+
+    impl TestReaderBuffers {
+        fn new() -> Self {
+            Self {
+                codecs: Codecs::new(),
+                scratch: Arc::new(Vec::new()),
+                dictionary: DictionaryBuffer::default(),
+                delta_byte_array: DeltaByteArrayState::default(),
+                dense_staging: Vec::new(),
+                index_buf: None,
+                alp_unsorted_scratch: Vec::new(),
+                #[cfg(feature = "frse")]
+                frse_scratch: FrseScratch::default(),
+                #[cfg(feature = "frse")]
+                frse_selection_scratch: FrseSelectionScratch::default(),
+                #[cfg(feature = "encryption")]
+                decrypt_buf: Vec::new(),
+                #[cfg(feature = "encryption")]
+                aad_buf: Vec::new(),
+            }
+        }
+
+        fn as_buffers(&mut self) -> ReaderBuffers<'_> {
+            ReaderBuffers {
+                codecs: &mut self.codecs,
+                scratch: &mut self.scratch,
+                values: ValuesBuffers {
+                    dictionary: &self.dictionary,
+                    delta_byte_array: &mut self.delta_byte_array,
+                    dense_staging: &mut self.dense_staging,
+                    index_buf: &mut self.index_buf,
+                    alp_unsorted_scratch: &mut self.alp_unsorted_scratch,
+                    #[cfg(feature = "frse")]
+                    frse_scratch: &mut self.frse_scratch,
+                    #[cfg(feature = "frse")]
+                    frse_selection_scratch: &mut self.frse_selection_scratch,
+                },
+                #[cfg(feature = "encryption")]
+                decryptor: None,
+                #[cfg(feature = "encryption")]
+                decrypt_buf: &mut self.decrypt_buf,
+                #[cfg(feature = "encryption")]
+                aad_buf: &mut self.aad_buf,
+            }
+        }
+    }
 
     #[test]
     fn a_full_values_buffer_rolls_the_levels_and_ancestors_back_to_the_slot_that_did_not_fit() {
@@ -1309,34 +1692,8 @@ mod tests {
         let pending = v2_plain_byte_array_pending(&body, 2);
         let mut page = ActivePage::new(8, 8, pending);
         let bytes = ChunkBytes::new(&body, 0);
-        let (mut codecs, mut scratch) = (Codecs::new(), Arc::new(Vec::new()));
-        let dictionary = DictionaryBuffer::default();
-        let mut delta_byte_array = DeltaByteArrayState::default();
-        let (mut dense_staging, mut index_buf, mut alp_unsorted_scratch) =
-            (Vec::new(), None, Vec::new());
-        #[cfg(feature = "frse")]
-        let mut frse_scratch = FrseScratch::default();
-        #[cfg(feature = "encryption")]
-        let (mut decrypt_buf, mut aad_buf) = (Vec::new(), Vec::new());
-        let mut buffers = ReaderBuffers {
-            codecs: &mut codecs,
-            scratch: &mut scratch,
-            values: ValuesBuffers {
-                dictionary: &dictionary,
-                delta_byte_array: &mut delta_byte_array,
-                dense_staging: &mut dense_staging,
-                index_buf: &mut index_buf,
-                alp_unsorted_scratch: &mut alp_unsorted_scratch,
-                #[cfg(feature = "frse")]
-                frse_scratch: &mut frse_scratch,
-            },
-            #[cfg(feature = "encryption")]
-            decryptor: None,
-            #[cfg(feature = "encryption")]
-            decrypt_buf: &mut decrypt_buf,
-            #[cfg(feature = "encryption")]
-            aad_buf: &mut aad_buf,
-        };
+        let mut test_buffers = TestReaderBuffers::new();
+        let mut buffers = test_buffers.as_buffers();
         let plan = v2_plain_byte_array_plan();
         let (mut validity, mut ancestor_bitmap) = ([0_u8; 1], [0_u8; 1]);
         let mut ancestors = [AncestorOutput::validity_at(1, &mut ancestor_bitmap)];
@@ -1462,34 +1819,8 @@ mod tests {
             body.extend_from_slice(value);
         }
         let mut page = ActivePage::new(16, 16, v2_plain_byte_array_pending(&body, 3));
-        let (mut codecs, mut scratch) = (Codecs::new(), Arc::new(Vec::new()));
-        let dictionary = DictionaryBuffer::default();
-        let mut delta_byte_array = DeltaByteArrayState::default();
-        let (mut dense_staging, mut index_buf, mut alp_unsorted_scratch) =
-            (Vec::new(), None, Vec::new());
-        #[cfg(feature = "frse")]
-        let mut frse_scratch = FrseScratch::default();
-        #[cfg(feature = "encryption")]
-        let (mut decrypt_buf, mut aad_buf) = (Vec::new(), Vec::new());
-        let mut buffers = ReaderBuffers {
-            codecs: &mut codecs,
-            scratch: &mut scratch,
-            values: ValuesBuffers {
-                dictionary: &dictionary,
-                delta_byte_array: &mut delta_byte_array,
-                dense_staging: &mut dense_staging,
-                index_buf: &mut index_buf,
-                alp_unsorted_scratch: &mut alp_unsorted_scratch,
-                #[cfg(feature = "frse")]
-                frse_scratch: &mut frse_scratch,
-            },
-            #[cfg(feature = "encryption")]
-            decryptor: None,
-            #[cfg(feature = "encryption")]
-            decrypt_buf: &mut decrypt_buf,
-            #[cfg(feature = "encryption")]
-            aad_buf: &mut aad_buf,
-        };
+        let mut test_buffers = TestReaderBuffers::new();
+        let mut buffers = test_buffers.as_buffers();
         let mut validity = [0_u8; 2];
         let (mut values, mut offsets) = ([0_u8; 2], [0_u8; 12]);
         let step = page

@@ -496,7 +496,7 @@ fn spread_views_byte(slots: &mut [[u8; 16]], src: &mut usize, dst_end: &mut usiz
 
 /// Spreads `dense_count` 16-byte views at the front of `views` across the covered slots of
 /// `validity`, writing `[0; 16]` into every null slot.
-pub(super) fn spread_views_in_place(
+pub(in crate::read::column) fn spread_views_in_place(
     views: &mut [u8],
     validity: BitMaskSlice<'_>,
     dense_count: u32,
@@ -1443,6 +1443,91 @@ fn validate_utf8_buffer(values: &[u8]) -> Result<Option<usize>, ()> {
         return Err(());
     }
     Ok(Some(non_ascii_start))
+}
+
+/// Validates that every string referenced by 16-byte German-style `views` (with
+/// out-of-line `len > 12` payloads stored in `out_of_line`) is valid UTF-8.
+///
+/// Fast-paths pure-ASCII `out_of_line` buffers and inline views via a single high-bit
+/// mask per inline view; only non-ASCII inline views or out-of-line boundaries past the
+/// first non-ASCII byte perform detailed checks.
+///
+/// # Panics
+///
+/// Panics if `views.len()` is not a multiple of 16.
+#[cfg(feature = "frse")]
+#[must_use]
+pub(in crate::read::column) fn validate_utf8_byte_views(out_of_line: &[u8], views: &[u8]) -> bool {
+    const INLINE_HIGH_BITS: u128 = 0x8080_8080_8080_8080_8080_8080_0000_0000;
+    assert!(views.len().is_multiple_of(16));
+    let Ok(ool_non_ascii) = validate_utf8_buffer(out_of_line) else {
+        return false;
+    };
+    let (view_chunks, _) = views.as_chunks::<16>();
+    if let Some(non_ascii_start) = ool_non_ascii {
+        for view_bytes in view_chunks {
+            let raw = u128::from_le_bytes(*view_bytes);
+            let len = raw as u32 as usize;
+            if len <= 12 {
+                if (raw & INLINE_HIGH_BITS) != 0
+                    && simdutf8::basic::from_utf8(&view_bytes[4..4 + len]).is_err()
+                {
+                    return false;
+                }
+            } else {
+                let off = (raw >> 96) as u32 as usize;
+                let end = off + len;
+                if end > non_ascii_start {
+                    if let Some(&b) = out_of_line.get(off)
+                        && (b & 0xC0) == 0x80
+                    {
+                        return false;
+                    }
+                    if let Some(&b) = out_of_line.get(end)
+                        && (b & 0xC0) == 0x80
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+    } else {
+        for view_bytes in view_chunks {
+            let raw = u128::from_le_bytes(*view_bytes);
+            let len = raw as u32 as usize;
+            if len <= 12
+                && (raw & INLINE_HIGH_BITS) != 0
+                && simdutf8::basic::from_utf8(&view_bytes[4..4 + len]).is_err()
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Validates that every string in `bytes` delimited by cumulative `u32` `offsets`
+/// (`count + 1` monotonically non-decreasing entries starting at 0) is valid UTF-8.
+///
+/// Fast-paths pure-ASCII buffers in one pass and skips boundary checks for offsets
+/// strictly before the first non-ASCII byte.
+#[cfg(feature = "frse")]
+#[must_use]
+pub(in crate::read::column) fn validate_utf8_u32_offsets(bytes: &[u8], offsets: &[u32]) -> bool {
+    let non_ascii_start = match validate_utf8_buffer(bytes) {
+        Ok(None) => return true,
+        Ok(Some(start)) => start,
+        Err(()) => return false,
+    };
+    let ends = offsets.get(1..).unwrap_or(&[]);
+    let first_check = ends.partition_point(|&end| (end as usize) < non_ascii_start);
+    let mut bad = 0_u8;
+    for &end in &ends[first_check..] {
+        if let Some(&b) = bytes.get(end as usize) {
+            bad |= u8::from((b & 0xC0) == 0x80);
+        }
+    }
+    bad == 0
 }
 
 /// Validates that every string in `values` delimited by `offsets` (each a monotonically

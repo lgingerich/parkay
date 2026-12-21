@@ -19,6 +19,8 @@ pub(in crate::read::column) use crate::encoding::frse_codec::FrseScratch;
 pub(in crate::read::column) use delta::{
     DeltaByteArrayState, DeltaByteArrayValues, DeltaLengthValues, DeltaValues,
 };
+#[cfg(feature = "frse")]
+pub(in crate::read::column) use frse_values::FrseSelectionScratch;
 pub(super) use plain::PlainCursor;
 pub(in crate::read::column) use split::SplitValues;
 
@@ -34,11 +36,12 @@ use crate::read::column::layout::dictionary::{
 use crate::read::column::layout::{
     PageEntries, PageValues, SlotValidity, Step, StoredForm, ValuesTarget,
 };
+use crate::read::column::output::ViewPageSink;
 use crate::read::column::selection::RowSelectionMut;
 use alp::AlpCursor;
 use delta::{DeltaCursor, DeltaLengthCursor};
 #[cfg(feature = "frse")]
-use frse_values::FrseCursor;
+pub(super) use frse_values::FrseCursor;
 use rle_boolean::RleBooleanCursor;
 use split::SplitCursor;
 
@@ -105,6 +108,9 @@ pub(in crate::read::column) struct ValuesBuffers<'a> {
     /// Reusable scratch buffers for FRSE decoding and compressed-domain filtering.
     #[cfg(feature = "frse")]
     pub(in crate::read::column) frse_scratch: &'a mut FrseScratch,
+    /// Reusable Layer 3 scratch bitmaps for nullable FRSE selection compaction.
+    #[cfg(feature = "frse")]
+    pub(in crate::read::column) frse_selection_scratch: &'a mut FrseSelectionScratch,
 }
 
 impl ValuesState {
@@ -125,6 +131,7 @@ impl ValuesState {
         page_values: PageValues,
         page_entry_count: u32,
         delta_byte_array: &mut DeltaByteArrayState,
+        #[cfg(feature = "frse")] frse_scratch: &mut FrseScratch,
     ) -> Result<Self, PageReadError> {
         match encoding {
             PageEncoding::Plain => Ok(Self::plain()),
@@ -165,6 +172,7 @@ impl ValuesState {
             }
             #[cfg(feature = "frse")]
             PageEncoding::Frse { validate_utf8 } => {
+                frse_scratch.reset_page();
                 let cursor =
                     FrseCursor::begin(values, validate_utf8, page_values, page_entry_count)?;
                 Ok(Self::Frse(cursor))
@@ -181,6 +189,10 @@ impl ValuesState {
     /// Inlined into the page's read, as it was when both were in one module: out of line,
     /// every step pays a call and the PLAIN arm's kernels are inlined here instead.
     #[inline]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal page step forwarding values, plan, validity, target, buffers, page, and optional view sink"
+    )]
     pub(super) fn decode_step(
         &mut self,
         values: &[u8],
@@ -189,6 +201,8 @@ impl ValuesState {
         target: ValuesTarget<'_>,
         buffers: &mut ValuesBuffers<'_>,
         page: PageEntries,
+        #[cfg(feature = "frse")] view_page_sink: Option<ViewPageSink<'_>>,
+        #[cfg(not(feature = "frse"))] _view_page_sink: Option<ViewPageSink<'_>>,
     ) -> Result<Step, PageReadError> {
         // Only a dictionary-encoded page is read as codes: the reader's `page_begin` turns
         // away every other data page of a chunk read as them.
@@ -250,9 +264,13 @@ impl ValuesState {
             ),
             Self::RleBoolean(rle) => rle.decode_step(values, slot_validity, target),
             #[cfg(feature = "frse")]
-            Self::Frse(cursor) => {
-                cursor.decode_step(values, slot_validity, target, buffers.frse_scratch)
-            }
+            Self::Frse(cursor) => cursor.decode_step(
+                values,
+                slot_validity,
+                target,
+                buffers.frse_scratch,
+                view_page_sink,
+            ),
         }
     }
 
