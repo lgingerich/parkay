@@ -7,6 +7,8 @@
 //! file footer via [`ArrowPushEncoder::finish`].
 
 use std::collections::VecDeque;
+use std::io::Write;
+use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
@@ -84,6 +86,7 @@ pub struct ArrowPushEncoder {
     chunk_buffers: Vec<ChunkBuffer>,
     compressors: Compressors,
     leaf_plans: Vec<LeafWritePlan>,
+    all_flat: bool,
     scratch: WriteScratch,
     bloom_scratch: Vec<u8>,
     pending_output: VecDeque<Bytes>,
@@ -140,6 +143,8 @@ impl ArrowPushEncoder {
         let mut pending_output = VecDeque::with_capacity(4);
         pending_output.push_back(header);
 
+        let all_flat = leaf_plans.iter().all(|p| p.steps.is_empty());
+
         Ok(Self {
             arrow_schema: schema,
             parquet_schema,
@@ -149,6 +154,7 @@ impl ArrowPushEncoder {
             chunk_buffers,
             compressors: Compressors::new(),
             leaf_plans,
+            all_flat,
             scratch: WriteScratch::default(),
             bloom_scratch: Vec::new(),
             pending_output,
@@ -223,12 +229,32 @@ impl ArrowPushEncoder {
     /// [`ArrowError::SchemaMismatch`] if `batch`'s schema does not match [`Self::arrow_schema`],
     /// or [`ArrowError::Write`] if encoding fails.
     pub fn write(&mut self, batch: &RecordBatch) -> Result<(), ArrowError> {
+        self.write_with_flush(batch, Self::flush_row_group)
+    }
+
+    /// Encodes `batch` and streams any completed row groups directly into `writer`, bypassing
+    /// the intermediate `BytesMut` row-group copy.
+    pub(crate) fn write_to<W: Write>(
+        &mut self,
+        batch: &RecordBatch,
+        writer: &mut W,
+    ) -> Result<(), ArrowError> {
+        self.write_with_flush(batch, |enc| enc.flush_row_group_to(writer))
+    }
+
+    fn write_with_flush(
+        &mut self,
+        batch: &RecordBatch,
+        mut on_flush: impl FnMut(&mut Self) -> Result<(), ArrowError>,
+    ) -> Result<(), ArrowError> {
         if self.state.is_finished() {
             return Err(ArrowError::InvalidWriteState {
                 reason: "cannot write batch after finish()".to_owned(),
             });
         }
-        validate_batch_schema(self.arrow_schema.as_ref(), batch.schema().as_ref())?;
+        if !Arc::ptr_eq(&self.arrow_schema, batch.schema_ref()) {
+            validate_batch_schema(self.arrow_schema.as_ref(), batch.schema().as_ref())?;
+        }
         let total_rows = batch.num_rows();
         if total_rows == 0 {
             return Ok(());
@@ -243,28 +269,36 @@ impl ArrowPushEncoder {
             .row_group_row_count_limit()
             .max(1);
         let rg_byte_target = self.options.row_group_size_target();
-        let max_slice = self.options.write_batch_size();
+        // Flat schemas without a byte-budget flush target do not need 8,192-row slicing:
+        // `ColumnWriter` already slices internally at page boundaries.
+        let max_slice = if self.all_flat && rg_byte_target.is_none() {
+            usize::MAX
+        } else {
+            self.options.write_batch_size()
+        };
 
         let mut offset = 0_usize;
         while offset < total_rows {
             let remaining_in_rg = rg_row_limit.saturating_sub(self.state.open_rows());
             if remaining_in_rg == 0 {
-                self.flush_row_group()?;
+                on_flush(self)?;
                 continue;
             }
             let take_rows = (total_rows - offset)
                 .min(max_slice)
                 .min(usize::try_from(remaining_in_rg).unwrap_or(usize::MAX));
-            let slice = if offset == 0 && take_rows == total_rows {
-                batch.clone()
+            let sliced_batch;
+            let batch_view = if offset == 0 && take_rows == total_rows {
+                batch
             } else {
-                batch.slice(offset, take_rows)
+                sliced_batch = batch.slice(offset, take_rows);
+                &sliced_batch
             };
 
             self.ensure_row_group_open()?;
             for (leaf_idx, plan) in self.leaf_plans.iter().enumerate() {
                 if let Err(err) = write_leaf_from_batch(
-                    &slice,
+                    batch_view,
                     plan,
                     &mut self.column_writers[leaf_idx],
                     &mut self.compressors,
@@ -289,7 +323,7 @@ impl ArrowPushEncoder {
                 est >= target
             });
             if hit_row_limit || hit_byte_target {
-                self.flush_row_group()?;
+                on_flush(self)?;
             }
         }
         Ok(())
@@ -303,10 +337,48 @@ impl ArrowPushEncoder {
     ///
     /// Returns [`ArrowError::Write`] if finishing any column chunk or row group fails.
     pub fn flush_row_group(&mut self) -> Result<(), ArrowError> {
+        let mut rg_buf = BytesMut::new();
+        let Some((num_rows, emitted_len)) = self.flush_row_group_into(&mut rg_buf)? else {
+            return Ok(());
+        };
+        let emitted = rg_buf.freeze();
+        debug_assert_eq!(emitted.len(), emitted_len);
+        if emitted_len > 0 {
+            self.pending_output_bytes = self.pending_output_bytes.saturating_add(emitted_len);
+            self.pending_output.push_back(emitted);
+        }
+        if let Some(metrics) = self.options.metrics() {
+            metrics.record_row_group(num_rows);
+            metrics.record_bytes(emitted_len as u64);
+        }
+        Ok(())
+    }
+
+    /// Flushes the currently open row group directly into `writer` without allocating an
+    /// intermediate row-group `BytesMut`.
+    pub(crate) fn flush_row_group_to<W: Write>(
+        &mut self,
+        writer: &mut W,
+    ) -> Result<(), ArrowError> {
+        let mut sink = IoWriteSink(writer);
+        let Some((num_rows, emitted_len)) = self.flush_row_group_into(&mut sink)? else {
+            return Ok(());
+        };
+        if let Some(metrics) = self.options.metrics() {
+            metrics.record_row_group(num_rows);
+            metrics.record_bytes(emitted_len as u64);
+        }
+        Ok(())
+    }
+
+    fn flush_row_group_into(
+        &mut self,
+        sink: &mut impl RowGroupSink,
+    ) -> Result<Option<(u64, usize)>, ArrowError> {
         let num_rows = match self.state {
             EncoderState::RowGroupOpen { rows, .. } if rows > 0 => rows,
             EncoderState::Ready(_) | EncoderState::RowGroupOpen { .. } | EncoderState::Finished => {
-                return Ok(());
+                return Ok(None);
             }
         };
         let col_count = self.column_writers.len();
@@ -342,49 +414,51 @@ impl ArrowPushEncoder {
             }
             total_rg_bytes = total_rg_bytes.saturating_add(chunk.data_page_bytes().len());
         }
+        sink.reserve(total_rg_bytes);
 
         let EncoderState::Ready(file_writer) = &mut self.state else {
             unreachable!("just set state to Ready");
         };
         let mut rg = file_writer.begin_row_group(num_rows)?;
-        let mut rg_buf = BytesMut::with_capacity(total_rg_bytes);
-        let mut add_err = None;
+        let mut emitted_len = 0_usize;
+        let mut first_err: Option<ArrowError> = None;
         for chunk in finished_chunks {
-            if add_err.is_none() {
+            if first_err.is_none() {
                 if let Some(dict) = chunk.dictionary_page_bytes() {
-                    rg_buf.extend_from_slice(dict);
+                    if let Err(err) = sink.write_slice(dict) {
+                        first_err = Some(err);
+                    } else {
+                        emitted_len = emitted_len.saturating_add(dict.len());
+                    }
                 }
-                rg_buf.extend_from_slice(chunk.data_page_bytes());
+                if first_err.is_none() {
+                    let data = chunk.data_page_bytes();
+                    if let Err(err) = sink.write_slice(data) {
+                        first_err = Some(err);
+                    } else {
+                        emitted_len = emitted_len.saturating_add(data.len());
+                    }
+                }
             }
             let (meta, buf) = chunk.into_parts();
             self.chunk_buffers.push(buf);
-            if add_err.is_none()
+            if first_err.is_none()
                 && let Err(err) = rg.add_column_chunk(meta)
             {
-                add_err = Some(err);
+                first_err = Some(ArrowError::Write(err));
             }
         }
-        if let Some(err) = add_err {
-            return Err(ArrowError::Write(err));
+        if let Some(err) = first_err {
+            return Err(err);
         }
 
         self.bloom_scratch.clear();
         rg.finish(&mut self.bloom_scratch)?;
         if !self.bloom_scratch.is_empty() {
-            rg_buf.extend_from_slice(&self.bloom_scratch);
+            sink.write_slice(&self.bloom_scratch)?;
+            emitted_len = emitted_len.saturating_add(self.bloom_scratch.len());
         }
-
-        let emitted = rg_buf.freeze();
-        let emitted_len = emitted.len();
-        if emitted_len > 0 {
-            self.pending_output_bytes = self.pending_output_bytes.saturating_add(emitted_len);
-            self.pending_output.push_back(emitted);
-        }
-        if let Some(metrics) = self.options.metrics() {
-            metrics.record_row_group(num_rows);
-            metrics.record_bytes(emitted_len as u64);
-        }
-        Ok(())
+        Ok(Some((num_rows, emitted_len)))
     }
 
     /// Flushes any open row group, encodes the Parquet page indexes and `FileMetaData` tail,
@@ -404,6 +478,32 @@ impl ArrowPushEncoder {
             });
         }
         self.flush_row_group()?;
+        let (meta, tail_bytes) = self.finalize_tail()?;
+        let tail = Bytes::from(tail_bytes);
+        let tail_len = tail.len();
+        self.pending_output_bytes = self.pending_output_bytes.saturating_add(tail_len);
+        self.pending_output.push_back(tail);
+        Ok(meta)
+    }
+
+    /// Flushes any open row group and writes the trailing page indexes and footer directly
+    /// into `writer`.
+    pub(crate) fn finish_to<W: Write>(
+        &mut self,
+        writer: &mut W,
+    ) -> Result<FinishedFileMeta, ArrowError> {
+        if self.state.is_finished() {
+            return Err(ArrowError::InvalidWriteState {
+                reason: "finish() was already called".to_owned(),
+            });
+        }
+        self.flush_row_group_to(writer)?;
+        let (meta, tail_bytes) = self.finalize_tail()?;
+        writer.write_all(&tail_bytes)?;
+        Ok(meta)
+    }
+
+    fn finalize_tail(&mut self) -> Result<(FinishedFileMeta, Vec<u8>), ArrowError> {
         let prev = std::mem::replace(&mut self.state, EncoderState::Finished);
         let EncoderState::Ready(file_writer) = prev else {
             return Err(ArrowError::InvalidWriteState {
@@ -414,18 +514,18 @@ impl ArrowPushEncoder {
         let num_rows = file_writer.total_rows();
         let row_group_count = file_writer.row_group_count();
         let tail_bytes = file_writer.finish()?;
-        let tail = Bytes::from(tail_bytes);
-        let tail_len = tail.len();
-        self.pending_output_bytes = self.pending_output_bytes.saturating_add(tail_len);
-        self.pending_output.push_back(tail);
+        let tail_len = tail_bytes.len();
         if let Some(metrics) = self.options.metrics() {
             metrics.record_bytes(tail_len as u64);
         }
-        Ok(FinishedFileMeta {
-            num_rows,
-            row_group_count,
-            file_size: pre_tail_offset.saturating_add(tail_len as u64),
-        })
+        Ok((
+            FinishedFileMeta {
+                num_rows,
+                row_group_count,
+                file_size: pre_tail_offset.saturating_add(tail_len as u64),
+            },
+            tail_bytes,
+        ))
     }
 
     fn ensure_row_group_open(&mut self) -> Result<(), ArrowError> {
@@ -481,6 +581,33 @@ impl ArrowPushEncoder {
         if let EncoderState::RowGroupOpen { file_writer, .. } = prev {
             self.state = EncoderState::Ready(file_writer);
         }
+    }
+}
+
+trait RowGroupSink {
+    fn reserve(&mut self, bytes: usize);
+    fn write_slice(&mut self, bytes: &[u8]) -> Result<(), ArrowError>;
+}
+
+impl RowGroupSink for BytesMut {
+    fn reserve(&mut self, bytes: usize) {
+        Self::reserve(self, bytes);
+    }
+
+    fn write_slice(&mut self, bytes: &[u8]) -> Result<(), ArrowError> {
+        self.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
+struct IoWriteSink<'a, W>(&'a mut W);
+
+impl<W: Write> RowGroupSink for IoWriteSink<'_, W> {
+    fn reserve(&mut self, _bytes: usize) {}
+
+    fn write_slice(&mut self, bytes: &[u8]) -> Result<(), ArrowError> {
+        self.0.write_all(bytes)?;
+        Ok(())
     }
 }
 

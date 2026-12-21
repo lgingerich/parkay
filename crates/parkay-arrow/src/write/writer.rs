@@ -60,8 +60,7 @@ impl<W: Write> ArrowWriter<W> {
     ///
     /// Returns an error if `batch` violates the schema or encoding/I/O fails.
     pub fn write(&mut self, batch: &RecordBatch) -> Result<(), ArrowError> {
-        self.encoder.write(batch)?;
-        drain_to_sync_writer(&mut self.encoder, &mut self.writer)
+        self.encoder.write_to(batch, &mut self.writer)
     }
 
     /// Flushes the currently open row group (if any) and flushes the underlying [`Write`].
@@ -70,8 +69,7 @@ impl<W: Write> ArrowWriter<W> {
     ///
     /// Returns an error if encoding or I/O fails.
     pub fn flush(&mut self) -> Result<(), ArrowError> {
-        self.encoder.flush_row_group()?;
-        drain_to_sync_writer(&mut self.encoder, &mut self.writer)?;
+        self.encoder.flush_row_group_to(&mut self.writer)?;
         self.writer.flush()?;
         Ok(())
     }
@@ -94,8 +92,7 @@ impl<W: Write> ArrowWriter<W> {
     ///
     /// Returns an error if finalization or I/O fails.
     pub fn into_inner(mut self) -> Result<(W, FinishedFileMeta), ArrowError> {
-        let meta = self.encoder.finish()?;
-        drain_to_sync_writer(&mut self.encoder, &mut self.writer)?;
+        let meta = self.encoder.finish_to(&mut self.writer)?;
         self.writer.flush()?;
         Ok((self.writer, meta))
     }

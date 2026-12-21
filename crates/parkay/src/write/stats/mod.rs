@@ -298,6 +298,24 @@ impl StatsAccumulator {
         self.update_bytes(&[byte]);
     }
 
+    /// Updates active-page statistics from a pre-aggregated chunk of `non_null` booleans.
+    #[inline]
+    pub(crate) fn update_bool_summary(&mut self, non_null: u64, saw_false: bool, saw_true: bool) {
+        if !self.is_enabled() || non_null == 0 {
+            return;
+        }
+        self.page_non_null_count += non_null;
+        let prev_false = self.page_has_bounds && self.page_min_bytes.as_slice() == [0];
+        let prev_true = self.page_has_bounds && self.page_max_bytes.as_slice() == [1];
+        let has_false = prev_false || saw_false;
+        let has_true = prev_true || saw_true;
+        self.page_min_bytes.clear();
+        self.page_min_bytes.push(u8::from(!has_false));
+        self.page_max_bytes.clear();
+        self.page_max_bytes.push(u8::from(has_true));
+        self.page_has_bounds = true;
+    }
+
     /// Updates active-page statistics with `len` packed LSB-first non-null `BOOLEAN` bits.
     pub(crate) fn update_bool_bits(&mut self, bytes: &[u8], bit_offset: usize, len: usize) {
         if !self.is_enabled() || len == 0 {

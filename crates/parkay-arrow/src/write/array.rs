@@ -133,6 +133,25 @@ fn write_flat_leaf(
     )
 }
 
+fn with_byte_view_buffers(
+    data_buffers: &[arrow_buffer::Buffer],
+    f: impl FnOnce(&[&[u8]]) -> Result<(), ArrowError>,
+) -> Result<(), ArrowError> {
+    if data_buffers.len() <= 16 {
+        let mut stack: [&[u8]; 16] = [&[]; 16];
+        for (dst, buf) in stack.iter_mut().zip(data_buffers) {
+            *dst = buf.as_slice();
+        }
+        f(&stack[..data_buffers.len()])
+    } else {
+        let heap: Vec<&[u8]> = data_buffers
+            .iter()
+            .map(arrow_buffer::Buffer::as_slice)
+            .collect();
+        f(&heap)
+    }
+}
+
 fn build_column_input<'a>(
     values: ValuesInput<'a>,
     validity: ValidityInput<'a>,
@@ -302,15 +321,14 @@ fn write_flat_non_dict(
                 let arr = array.as_binary_view();
                 (arr.views().inner().as_slice(), arr.data_buffers())
             };
-            let buf_slices: Vec<&[u8]> = data_buffers
-                .iter()
-                .map(arrow_buffer::Buffer::as_slice)
-                .collect();
-            let values = ValuesInput::ByteView {
-                views: views_bytes,
-                buffers: &buf_slices,
-            };
-            column_writer.write_batch(make_input!(values), compressors)?;
+            with_byte_view_buffers(data_buffers, |buffers| {
+                let values = ValuesInput::ByteView {
+                    views: views_bytes,
+                    buffers,
+                };
+                column_writer.write_batch(make_input!(values), compressors)?;
+                Ok(())
+            })?;
         }
         LeafValueKind::Date64ToDate32 => {
             let mask = slot_mask_for_leaf(nested_defs, plan);
@@ -651,18 +669,16 @@ fn write_typed_dictionary(
                 let arr = dict_values.as_binary_view();
                 (arr.views().inner().as_slice(), arr.data_buffers())
             };
-            let buf_slices: Vec<&[u8]> = data_buffers
-                .iter()
-                .map(arrow_buffer::Buffer::as_slice)
-                .collect();
-            emit_dict(
-                ValuesInput::ByteView {
-                    views: views_bytes,
-                    buffers: &buf_slices,
-                },
-                column_writer,
-                compressors,
-            )
+            with_byte_view_buffers(data_buffers, |buffers| {
+                emit_dict(
+                    ValuesInput::ByteView {
+                        views: views_bytes,
+                        buffers,
+                    },
+                    column_writer,
+                    compressors,
+                )
+            })
         }
         LeafValueKind::Date64ToDate32 => {
             let ref_bits = referenced_dict_slots(

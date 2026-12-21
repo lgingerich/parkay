@@ -147,6 +147,66 @@ fn check_compressed_page_size(
     Ok((header_size as u32, compressed_size as u32, total as u32))
 }
 
+/// Emits one plaintext page (`[PageHeader][segments...]`) into `out`, streaming CRC-32
+/// across `segments` with zero intermediate staging copy.
+fn emit_plaintext_segments(
+    uncompressed_body_size: u32,
+    segments: &[&[u8]],
+    kind: PageKind,
+    write_checksum: bool,
+    out: &mut Vec<u8>,
+) -> Result<WrittenPageMeta, WriteError> {
+    let mut body_len = 0_usize;
+    for seg in segments {
+        body_len = body_len.saturating_add(seg.len());
+    }
+    let Ok(compressed_i32) = i32::try_from(body_len) else {
+        return Err(WriteError::PageTooLarge {
+            size: body_len as u64,
+            limit: i32::MAX as u64,
+        });
+    };
+    let crc = write_checksum.then(|| {
+        if let [single] = segments {
+            crc32fast::hash(single)
+        } else {
+            let mut hasher = crc32fast::Hasher::new();
+            for seg in segments {
+                if !seg.is_empty() {
+                    hasher.update(seg);
+                }
+            }
+            hasher.finalize()
+        }
+    });
+    let header = PageHeader {
+        compressed_size: compressed_i32.cast_unsigned(),
+        uncompressed_size: uncompressed_body_size,
+        crc,
+        kind,
+    };
+    let start = out.len();
+    page_header_encode(&header, out);
+    let header_len = out.len() - start;
+    let (header_size, compressed_body_u32, total_compressed_size) =
+        check_compressed_page_size(header_len, body_len)?;
+    out.reserve(body_len);
+    for seg in segments {
+        out.extend_from_slice(seg);
+    }
+    let _ = compressed_body_u32;
+    Ok(WrittenPageMeta {
+        #[cfg(test)]
+        header_len: header_size,
+        #[cfg(test)]
+        uncompressed_body_len: uncompressed_body_size,
+        #[cfg(test)]
+        compressed_body_len: compressed_body_u32,
+        total_compressed_bytes: total_compressed_size,
+        total_uncompressed_bytes: u64::from(header_size) + u64::from(uncompressed_body_size),
+    })
+}
+
 /// Emits one `DICTIONARY_PAGE` into `out`.
 #[expect(
     clippy::too_many_arguments,
@@ -193,36 +253,13 @@ pub(crate) fn write_dictionary_page(
             out,
         );
     }
-    let Ok(compressed_body_size) = i32::try_from(stored_body.len()) else {
-        return Err(WriteError::PageTooLarge {
-            size: stored_body.len() as u64,
-            limit: i32::MAX as u64,
-        });
-    };
-    let crc = write_checksum.then(|| crc32fast::hash(stored_body));
-    let header = PageHeader {
-        compressed_size: compressed_body_size.cast_unsigned(),
-        uncompressed_size: uncompressed_body_size,
-        crc,
+    emit_plaintext_segments(
+        uncompressed_body_size,
+        &[stored_body],
         kind,
-    };
-    let start = out.len();
-    page_header_encode(&header, out);
-    let header_len = out.len() - start;
-    let (header_size, compressed_body_u32, total_compressed_size) =
-        check_compressed_page_size(header_len, stored_body.len())?;
-    out.extend_from_slice(stored_body);
-    let _ = compressed_body_u32;
-    Ok(WrittenPageMeta {
-        #[cfg(test)]
-        header_len: header_size,
-        #[cfg(test)]
-        uncompressed_body_len: uncompressed_body_size,
-        #[cfg(test)]
-        compressed_body_len: compressed_body_u32,
-        total_compressed_bytes: total_compressed_size,
-        total_uncompressed_bytes: u64::from(header_size) + u64::from(uncompressed_body_size),
-    })
+        write_checksum,
+        out,
+    )
 }
 
 /// Stages a V1 uncompressed body (`[len][rep]? [len][def]? [values]`) into `scratch`.
@@ -259,39 +296,69 @@ fn stage_v1_body(
     Ok(())
 }
 
+fn level_len_le_bytes(levels: &[u8]) -> Result<[u8; 4], WriteError> {
+    let Ok(len) = u32::try_from(levels.len()) else {
+        return Err(WriteError::PageTooLarge {
+            size: levels.len() as u64,
+            limit: u64::from(u32::MAX),
+        });
+    };
+    Ok(len.to_le_bytes())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal V1 uncompressed page streaming helper"
+)]
+fn emit_uncompressed_v1_plaintext(
+    uncompressed_body_size: u32,
+    rep_levels: &[u8],
+    def_levels: &[u8],
+    values: &[u8],
+    has_rep: bool,
+    has_def: bool,
+    kind: PageKind,
+    write_checksum: bool,
+    out: &mut Vec<u8>,
+) -> Result<WrittenPageMeta, WriteError> {
+    let rep_len_bytes = if has_rep {
+        level_len_le_bytes(rep_levels)?
+    } else {
+        [0_u8; 4]
+    };
+    let def_len_bytes = if has_def {
+        level_len_le_bytes(def_levels)?
+    } else {
+        [0_u8; 4]
+    };
+    let mut segs: [&[u8]; 5] = [&[]; 5];
+    let mut count = 0_usize;
+    if has_rep {
+        segs[count] = &rep_len_bytes;
+        segs[count + 1] = rep_levels;
+        count += 2;
+    }
+    if has_def {
+        segs[count] = &def_len_bytes;
+        segs[count + 1] = def_levels;
+        count += 2;
+    }
+    segs[count] = values;
+    count += 1;
+    emit_plaintext_segments(
+        uncompressed_body_size,
+        &segs[..count],
+        kind,
+        write_checksum,
+        out,
+    )
+}
+
 /// Emits one V1 `DATA_PAGE` into `out`.
 ///
 /// `rep_levels` and `def_levels` are raw RLE payloads (without their V1 4-byte LE length
 /// prefixes); when `has_rep` / `has_def` is `true`, this function prepends the 4-byte LE
 /// length prefix before compressing the whole V1 body.
-fn emit_plaintext_v1_frame(
-    uncompressed_body_size: u32,
-    stored_body: &[u8],
-    kind: PageKind,
-    write_checksum: bool,
-    out: &mut Vec<u8>,
-) -> Result<(usize, usize), WriteError> {
-    let Ok(compressed_i32) = i32::try_from(stored_body.len()) else {
-        return Err(WriteError::PageTooLarge {
-            size: stored_body.len() as u64,
-            limit: i32::MAX as u64,
-        });
-    };
-    let crc = write_checksum.then(|| crc32fast::hash(stored_body));
-    let header = PageHeader {
-        compressed_size: compressed_i32.cast_unsigned(),
-        uncompressed_size: uncompressed_body_size,
-        crc,
-        kind,
-    };
-    let start = out.len();
-    page_header_encode(&header, out);
-    let hlen = out.len() - start;
-    let _ = check_compressed_page_size(hlen, stored_body.len())?;
-    out.extend_from_slice(stored_body);
-    Ok((hlen, stored_body.len()))
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "internal page framing helper passing explicit wire fields"
@@ -323,22 +390,35 @@ pub(crate) fn write_v1_data_page(
         repetition_level_encoding: Encoding::Rle,
     });
 
-    // Fast path: uncompressed page with no levels writes straight to `out` without copying
-    // through `page_scratch`.
-    let direct_uncompressed = compression == Compression::Uncompressed && !has_rep && !has_def;
-    let (header_len, stored_len) = if direct_uncompressed {
-        #[cfg(feature = "encryption")]
-        if let Some(mut page_crypto) = crypto {
-            return emit_encrypted_page(
-                &mut page_crypto,
-                uncompressed_body_size,
-                values,
-                kind,
-                write_checksum,
-                out,
-            );
+    // Zero-staging fast path for uncompressed plaintext V1 pages (with or without levels):
+    // stream CRC-32 and body segments directly to `out` without copying into `page_scratch`.
+    #[cfg(feature = "encryption")]
+    let is_encrypted = crypto.is_some();
+    #[cfg(not(feature = "encryption"))]
+    let is_encrypted = false;
+    if compression == Compression::Uncompressed && !is_encrypted {
+        return emit_uncompressed_v1_plaintext(
+            uncompressed_body_size,
+            rep_levels,
+            def_levels,
+            values,
+            has_rep,
+            has_def,
+            kind,
+            write_checksum,
+            out,
+        );
+    }
+
+    // Required V1 pages (`!has_rep && !has_def`) skip `page_scratch` completely, compressing
+    // or encrypting directly from `values`.
+    let stored_body = if !has_rep && !has_def {
+        if compression == Compression::Uncompressed {
+            values
+        } else {
+            let stored_len = compressors.compress_into_scratch(compression, values)?;
+            &compressors.compress_scratch[..stored_len]
         }
-        emit_plaintext_v1_frame(uncompressed_body_size, values, kind, write_checksum, out)?
     } else {
         stage_v1_body(
             &mut compressors.page_scratch,
@@ -350,53 +430,35 @@ pub(crate) fn write_v1_data_page(
         )?;
         debug_assert_eq!(compressors.page_scratch.len(), uncompressed_len);
 
-        let stored_is_compress_scratch = compression != Compression::Uncompressed;
-        let stored_len = if stored_is_compress_scratch {
+        if compression == Compression::Uncompressed {
+            compressors.page_scratch.as_slice()
+        } else {
             let raw = std::mem::take(&mut compressors.page_scratch);
             let res = compressors.compress_into_scratch(compression, &raw);
             compressors.page_scratch = raw;
-            res?
-        } else {
-            compressors.page_scratch.len()
-        };
-        let stored_body = if stored_is_compress_scratch {
+            let stored_len = res?;
             &compressors.compress_scratch[..stored_len]
-        } else {
-            &compressors.page_scratch[..stored_len]
-        };
-        #[cfg(feature = "encryption")]
-        if let Some(mut page_crypto) = crypto {
-            return emit_encrypted_page(
-                &mut page_crypto,
-                uncompressed_body_size,
-                stored_body,
-                kind,
-                write_checksum,
-                out,
-            );
         }
-        emit_plaintext_v1_frame(
+    };
+
+    #[cfg(feature = "encryption")]
+    if let Some(mut page_crypto) = crypto {
+        return emit_encrypted_page(
+            &mut page_crypto,
             uncompressed_body_size,
             stored_body,
             kind,
             write_checksum,
             out,
-        )?
-    };
-
-    let (header_size, compressed_body_size, total_compressed_size) =
-        check_compressed_page_size(header_len, stored_len)?;
-    let _ = compressed_body_size;
-    Ok(WrittenPageMeta {
-        #[cfg(test)]
-        header_len: header_size,
-        #[cfg(test)]
-        uncompressed_body_len: uncompressed_body_size,
-        #[cfg(test)]
-        compressed_body_len: compressed_body_size,
-        total_compressed_bytes: total_compressed_size,
-        total_uncompressed_bytes: u64::from(header_size) + u64::from(uncompressed_body_size),
-    })
+        );
+    }
+    emit_plaintext_segments(
+        uncompressed_body_size,
+        &[stored_body],
+        kind,
+        write_checksum,
+        out,
+    )
 }
 
 /// Minimum V2 values byte length worth compressing (below this, emit `is_compressed = false`).
@@ -542,45 +604,13 @@ pub(crate) fn write_v2_data_page(
             out,
         );
     }
-    let compressed_body_len = levels_len.saturating_add(stored_values.len());
-    let Ok(compressed_i32) = i32::try_from(compressed_body_len) else {
-        return Err(WriteError::PageTooLarge {
-            size: compressed_body_len as u64,
-            limit: i32::MAX as u64,
-        });
-    };
-    let crc = write_checksum.then(|| {
-        let mut hasher = crc32fast::Hasher::new();
-        hasher.update(rep_levels);
-        hasher.update(def_levels);
-        hasher.update(stored_values);
-        hasher.finalize()
-    });
-    let header = PageHeader {
-        compressed_size: compressed_i32.cast_unsigned(),
-        uncompressed_size: uncompressed_body_size,
-        crc,
+    emit_plaintext_segments(
+        uncompressed_body_size,
+        &[rep_levels, def_levels, stored_values],
         kind,
-    };
-    let start = out.len();
-    page_header_encode(&header, out);
-    let header_len = out.len() - start;
-    let (header_size, compressed_body_size, total_compressed_size) =
-        check_compressed_page_size(header_len, compressed_body_len)?;
-    out.extend_from_slice(rep_levels);
-    out.extend_from_slice(def_levels);
-    out.extend_from_slice(stored_values);
-    let _ = compressed_body_size;
-    Ok(WrittenPageMeta {
-        #[cfg(test)]
-        header_len: header_size,
-        #[cfg(test)]
-        uncompressed_body_len: uncompressed_body_size,
-        #[cfg(test)]
-        compressed_body_len: compressed_body_size,
-        total_compressed_bytes: total_compressed_size,
-        total_uncompressed_bytes: u64::from(header_size) + u64::from(uncompressed_body_size),
-    })
+        write_checksum,
+        out,
+    )
 }
 
 #[cfg(test)]

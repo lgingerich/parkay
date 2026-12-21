@@ -1300,15 +1300,22 @@ impl ColumnWriter {
                         val_bits.bit_offset() + offset,
                         take,
                     );
+                    let mut saw_false = false;
+                    let mut saw_true = false;
+                    let mut non_null = 0_u64;
                     for i in offset..offset + take {
                         if val_bits.is_set(i) {
                             let val = bits.is_set(i);
                             self.page_bool_encoder.push_bit(val);
-                            self.stats.update_bool(val);
+                            saw_true |= val;
+                            saw_false |= !val;
+                            non_null += 1;
                         } else {
                             self.page_null_count += 1;
                         }
                     }
+                    self.stats
+                        .update_bool_summary(non_null, saw_false, saw_true);
                     self.page_value_count += take as u32;
                     self.page_row_count += take as u32;
                     offset += take;
@@ -1355,16 +1362,16 @@ impl ColumnWriter {
             }
             if self.should_flush_page() {
                 self.flush_open_page(compressors)?;
-                if !self.dict_state.is_active() && slot + 1 < row_count {
-                    return self.write_fixed_plain_bulk_from(
-                        values,
-                        value_size,
-                        validity,
-                        slot + 1,
-                        row_count,
-                        compressors,
-                    );
-                }
+            }
+            if !self.dict_state.is_active() && slot + 1 < row_count {
+                return self.write_fixed_plain_bulk_from(
+                    values,
+                    value_size,
+                    validity,
+                    slot + 1,
+                    row_count,
+                    compressors,
+                );
             }
         }
         Ok(())

@@ -337,8 +337,8 @@ impl Compressors {
                 let (cctx, last_level) = self
                     .zstd
                     .get_or_insert_with(|| (zstd::zstd_safe::CCtx::create(), target_level));
-                if target_level < *last_level {
-                    // Release oversized hash/chain tables when dropping to a lower level.
+                if *last_level >= 10 && target_level < *last_level {
+                    // Release oversized hash/chain tables only when dropping from very high levels.
                     let _ = cctx.reset(zstd::zstd_safe::ResetDirective::SessionAndParameters);
                 }
                 *last_level = target_level;
