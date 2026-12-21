@@ -166,7 +166,10 @@ fuzz_target!(|data: &[u8]| {
             };
             let mut offsets = Vec::with_capacity(8);
             offsets.extend_from_slice(&0_i32.to_le_bytes());
-            offsets.extend_from_slice(&(payload.len() as u32).cast_signed().to_le_bytes());
+            let Ok(payload_len) = i32::try_from(payload.len()) else {
+                return;
+            };
+            offsets.extend_from_slice(&payload_len.to_le_bytes());
             let opts = WriterOptions::new();
             let Ok(mut cw) = ColumnWriter::new(&schema, 0, &opts) else {
                 return;
@@ -206,7 +209,7 @@ fuzz_target!(|data: &[u8]| {
             };
             let split = payload.len() / 2;
             let (keys, dict_vals) = payload.split_at(split);
-            let dict_len = (dict_vals.len() / 2) as u32;
+            let dict_len = u32::try_from(dict_vals.len() / 2).unwrap_or(u32::MAX);
             let dict_input = ValuesInput::NarrowInt {
                 values: dict_vals,
                 width: NarrowIntInput::I16,

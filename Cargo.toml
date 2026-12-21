@@ -101,6 +101,30 @@ strip = false
 debug = false
 opt-level = 2
 
+# Optimize heavy DataFusion dev/test dependencies for size in debug builds so
+# `parkay-datafusion`'s combined integration binary stays comfortably under Apple ld64's
+# 16 MiB `__eh_frame` compact-unwind limit without weakening lints or disabling unwind.
+[profile.dev.package.datafusion]
+opt-level = "s"
+
+[profile.dev.package.datafusion-functions]
+opt-level = "s"
+
+[profile.dev.package.datafusion-functions-aggregate]
+opt-level = "s"
+
+[profile.dev.package.datafusion-functions-nested]
+opt-level = "s"
+
+[profile.dev.package.datafusion-optimizer]
+opt-level = "s"
+
+[profile.dev.package.datafusion-physical-plan]
+opt-level = "s"
+
+[profile.dev.package.datafusion-sql]
+opt-level = "s"
+
 [workspace.lints.rust]
 # Levels: `deny` fails every build, for code that is unsound or definitely wrong.
 # `warn` lets local builds continue; CI sets CARGO_BUILD_WARNINGS=deny, so every

@@ -60,7 +60,7 @@ impl ParkayOptions {
     pub fn new() -> Self {
         let schema_options = ArrowSchemaOptions::new().with_force_view_types(true);
         let reader_options = ArrowReaderOptions::new().with_schema_options(schema_options);
-        let mut writer_options = ArrowWriterOptions::from_profile(CompatibilityProfile::Portable)
+        let writer_options = ArrowWriterOptions::from_profile(CompatibilityProfile::Portable)
             .with_write_batch_size(1024)
             .with_row_group_row_count_limit(1024 * 1024)
             .with_created_by(Some(format!(
@@ -68,9 +68,7 @@ impl ParkayOptions {
                 env!("CARGO_PKG_VERSION")
             )));
         #[cfg(feature = "zstd")]
-        {
-            writer_options = writer_options.with_compression(Compression::Zstd(ZstdLevel::DEFAULT));
-        }
+        let writer_options = writer_options.with_compression(Compression::Zstd(ZstdLevel::DEFAULT));
         Self {
             reader_options,
             writer_options,

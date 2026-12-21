@@ -1,6 +1,6 @@
 # Writing a Parquet file: cost sketch and measurement plan
 
-> **Status (2026-12-20, v2 after adversarial review):** Pre-implementation cost sketch written before Step 11a code, following `AGENTS.md` and mirroring [`docs/perf/column-read.md`](column-read.md). Every expectation below is a hypothesis until benchmarked in release mode with `cargo xtask bench --bench writer`. The design is in [`docs/subsystems/writer.md`](../subsystems/writer.md).
+> **Status (2026-12-20, implemented Steps 11.0–11f):** Cost sketch plus initial release measurements on Apple Silicon (`cargo bench -p parkay --bench writer` and `cargo bench -p parkay-arrow --bench arrow_write`). The design is in [`docs/subsystems/writer.md`](../subsystems/writer.md).
 
 Core writing (`parkay::write`) is sans-I/O, so network and storage cost belongs to the caller (`parkay-arrow`, `parkay-datafusion`, or host engine). The core spends **memory**, **CPU**, and **output byte size** (which directly governs downstream storage, network, and reader decode cost).
 
@@ -79,7 +79,37 @@ Rates are reported in **input (uncompressed logical) bytes per second**, paired 
 
 ---
 
-## Planned benchmark corpus (`crates/parkay/benches/writer.rs` & `crates/parkay-arrow/benches/arrow_write.rs`)
+## Measured baseline (2026-12-20, Apple Silicon, `bench` profile)
+
+### Core writer (`crates/parkay/benches/writer.rs`, 100,000 rows/chunk)
+
+| Benchmark | Parkay | `arrow-rs` (`parquet` 60.2) | Notes |
+|---|---:|---:|---|
+| `write_i64_plain_uncompressed` | **11.94 GiB/s** (`62.4 µs`) | 9.44 GiB/s (`78.9 µs`) | **1.27× faster**; both `V1`, `Uncompressed`, `PLAIN`, `Page` stats; Parkay also emits CRC-32 + `SizeStatistics` |
+| `write_string_dict_zstd` | **1.14 GiB/s** (`1.63 ms`) | 964.7 MiB/s (`1.98 ms`) | **1.18× faster** even though Parkay uses `Zstd(3)` + CRC-32 vs `arrow-rs` `ZstdLevel::default()` (`Zstd(1)`) |
+| `write_i64_delta_zstd` | 2.75 GiB/s (`271 µs`) | 3.07 GiB/s (`243 µs`) | Parkay runs `Auto` selector + `Zstd(3)` + CRC-32; `arrow-rs` runs explicit `DELTA_BINARY_PACKED` + `Zstd(1)` |
+| `write_f64_telemetry_zstd` (`Compact` ALP) | 835.9 MiB/s (`913 µs`) | — | Parkay `Compact` (`ALP` + `Zstd(3)` + CRC-32); compresses 2-decimal telemetry substantially smaller than BSS |
+| `write_f64_telemetry_zstd` (`Modern` BSS) | 995.0 MiB/s (`767 µs`) | 1.91 GiB/s (`390 µs`) | Parkay `Zstd(3)` + `Auto` + CRC-32 vs `arrow-rs` explicit `BSS` + `Zstd(1)` |
+
+### Arrow writer (`crates/parkay-arrow/benches/arrow_write.rs`, matched `Zstd(3)` + `V2` + `Page` stats)
+
+| Benchmark | Parkay (`Modern`, `Zstd(3)`) | `arrow-rs` (`V2`, `Zstd(3)`) | Ratio | Notes |
+|---|---:|---:|---:|---|
+| `arrow_write_numeric_zstd3` | **814.3 MiB/s** | 422.3 MiB/s | **1.93× faster** | Zero-copy flat fixed-width ingest + `Auto` selector + V2 backoff |
+| `arrow_write_string_view_zstd3` | **1.71 GiB/s** | 1.41 GiB/s | **1.22× faster** | Zero-copy `StringView` (`ValuesInput::ByteView`) + geometric dictionary slabs |
+| `arrow_write_nested_list_struct_zstd3` | 478.1 MiB/s | 667.1 MiB/s | 0.72× | Parkay also emits CRC-32 + `SizeStatistics` + `ColumnIndex` level histograms + `Auto` selector; future profiling target if nested write shows up in ClickBench/TPC-H |
+
+### Complexity rent & follow-up opportunities
+
+- **Zero hidden complexity debt:** Every layer boundary (`Common` / `read/` / `write/`) is mechanically checked across all 3 crates by `xtask/src/layers.rs`; `parkay`, `parkay-datafusion`, and `parkay-arrow::write` carry `#![deny(unsafe_code)]`.
+- **Follow-up tuning (only when end-to-end profiles justify it):**
+  - Match `Zstd(3)` explicitly in `benches/writer.rs` for `arrow-rs` (`ZstdLevel::try_new(3)`) and add wide-table / encrypted benchmarks.
+  - Profile `arrow_write_nested_list_struct_zstd3` vs `arrow-rs` to see whether the gap is `Auto` selector sampling + `SizeStatistics` histograms vs Dremel level generation.
+  - Measure full ClickBench / TPC-H end-to-end write throughput and compressed file sizes in `../columnar-bench`.
+
+---
+
+## Benchmark corpus (`crates/parkay/benches/writer.rs` & `crates/parkay-arrow/benches/arrow_write.rs`)
 
 Built incrementally as Steps 11a–11e land:
 1. **Step 11a:** `int32_plain`, `int64_plain`, `int32_lz4_raw`, `int32_zstd`, `int32_snappy`, `int32_nullable_half`, `int32_dict_low`, `int32_dict_medium_10k`, `int32_dict_high_fallback`, `string_plain_short`, `string_dict_short`, `string_dict_medium_15k`, `string_view_dict`, `decimal16_plain`.

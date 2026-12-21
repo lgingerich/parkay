@@ -1,6 +1,6 @@
 # Writer subsystem & Common / Read / Write architecture
 
-> **Status: Design v2 (2026-12-20, branch `feat/writer`, refined after 4-angle adversarial review).** Concrete architecture, explicit `common` / `read/` / `write/` module layout across all three workspace crates, layer rules, wire invariants, public sans-I/O APIs, encoding/statistics/Bloom/nested contracts, and staged implementation plan for Step 11 of [`docs/design.md`](../design.md). Cost sketch and benchmark plan live in [`docs/perf/writer.md`](../perf/writer.md).
+> **Status: Implemented (2026-12-20, branch `feat/writer`, Steps 11.0–11f complete).** Concrete architecture, explicit `common` / `read/` / `write/` module layout across all three workspace crates, layer rules, wire invariants, public sans-I/O APIs, encoding/statistics/Bloom/nested/encryption contracts, and staged implementation record for Step 11 of [`docs/design.md`](../design.md). Cost sketch and measured benchmarks live in [`docs/perf/writer.md`](../perf/writer.md).
 
 What this phase adds:
 1. A clean upfront **Common / Read / Write** module architecture across `parkay`, `parkay-arrow`, and `parkay-datafusion` (Step 11.0), mechanically enforced across all three crates by `xtask/src/layers.rs` so read-only and write-only subsystems never tangle and shared format logic lives in exactly one place.

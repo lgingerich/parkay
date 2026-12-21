@@ -1,15 +1,19 @@
-//! A high-performance, sans-I/O Parquet reader (with writer in progress).
+//! A high-performance, sans-I/O Parquet reader and writer.
 //!
 //! Parkay separates shared format layers from reading and writing:
 //!
 //! - **Common format layers:** [`types`], [`Limits`], [`errors`], [`schema`] (`Schema`,
-//!   `Node`), [`index`] (`OffsetIndex`, `ColumnIndex`, `BloomFilter`), [`variant`]
-//!   (Parquet binary Variant v1), and [`crypto`] (Parquet Modular Encryption behind the
-//!   `encryption` feature).
+//!   `Node`, `SchemaBuilder`), [`index`] (`OffsetIndex`, `ColumnIndex`, `BloomFilter`),
+//!   [`variant`] (Parquet binary Variant v1), and [`crypto`] (Parquet Modular Encryption
+//!   behind the `encryption` feature).
 //! - **Reading ([`read`]):** [`read::metadata`] (lazy footer opening and batched
 //!   chunk-fact extraction), [`read::pruning`] (single-column row-group, page-index, and
 //!   Bloom-filter pruning), and [`read::column`] (sans-I/O column chunk reading directly
 //!   into caller-owned Arrow-layout buffers).
+//! - **Writing ([`mod@write`]):** [`write::ColumnWriter`] (sans-I/O column chunk encoding into
+//!   reusable [`write::ChunkBuffer`]s with dictionary/ALP/delta/BSS/Auto encoding, statistics,
+//!   page indexes, Bloom filters, nested Dremel levels, all 8 codecs, and Modular Encryption),
+//!   [`write::Compressors`], and [`write::FileWriter`] / [`write::RowGroupWriter`].
 //!
 //! # Quick Start (Sans-I/O)
 //!

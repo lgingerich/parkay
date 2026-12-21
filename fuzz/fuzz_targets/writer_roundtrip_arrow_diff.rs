@@ -114,22 +114,28 @@ fuzz_target!(|data: &[u8]| {
             val_bitmap[i >> 3] |= 1 << (i & 7);
         }
     }
+    let Ok(width_u32) = u32::try_from(width) else {
+        return;
+    };
+    let Ok(row_count_u32) = u32::try_from(row_count) else {
+        return;
+    };
     let input = if nullable {
         ColumnInput::nullable(
             ValuesInput::Fixed {
                 values: value_bytes,
-                value_size: width as u32,
+                value_size: width_u32,
             },
             ValidityInput::Bitmap(BitSlice::new(&val_bitmap, 0, row_count).unwrap()),
-            row_count as u32,
+            row_count_u32,
         )
     } else {
         ColumnInput::required(
             ValuesInput::Fixed {
                 values: value_bytes,
-                value_size: width as u32,
+                value_size: width_u32,
             },
-            row_count as u32,
+            row_count_u32,
         )
     };
     cw.write_batch(input, &mut comps).unwrap();
@@ -192,7 +198,7 @@ fuzz_target!(|data: &[u8]| {
                 ChunkBytes::new(&file, 0),
                 &mut codecs,
                 &mut output,
-                row_count as u32,
+                row_count_u32,
             )
             .unwrap();
         let n = prog.row_count() as usize;
