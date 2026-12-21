@@ -30,19 +30,6 @@ pub(crate) struct WriteScratch {
     rep_levels: Vec<u8>,
     live_indices: Vec<u32>,
     converted: Vec<u8>,
-    frames: Vec<TraversalFrame>,
-}
-
-/// One active frame on the iterative Dremel traversal stack (bounded by `SCHEMA_DEPTH_MAX <= 255`).
-#[derive(Debug, Clone, Copy)]
-struct TraversalFrame {
-    depth: usize,
-    next_index: usize,
-    end_index: usize,
-    first_rep: u8,
-    repeat_rep: u8,
-    def_before: u8,
-    is_first: bool,
 }
 
 /// Writes one Parquet leaf column from `batch` into `column_writer`.
@@ -793,10 +780,543 @@ fn write_typed_dictionary(
     }
 }
 
+/// Pre-downcast container step avoiding `&dyn Array` virtual calls and `Any::downcast_ref`
+/// inside per-row Dremel extraction loops.
+enum ResolvedStep<'a> {
+    Struct {
+        nulls: Option<&'a NullBuffer>,
+        is_nullable: bool,
+    },
+    List32 {
+        offsets: &'a [i32],
+        nulls: Option<&'a NullBuffer>,
+        is_nullable: bool,
+    },
+    List64 {
+        offsets: &'a [i64],
+        nulls: Option<&'a NullBuffer>,
+        is_nullable: bool,
+    },
+    FixedSizeList {
+        size: usize,
+        base_offset: usize,
+        nulls: Option<&'a NullBuffer>,
+        is_nullable: bool,
+    },
+    ListView32 {
+        offsets: &'a [i32],
+        sizes: &'a [i32],
+        nulls: Option<&'a NullBuffer>,
+        is_nullable: bool,
+    },
+    ListView64 {
+        offsets: &'a [i64],
+        sizes: &'a [i64],
+        nulls: Option<&'a NullBuffer>,
+        is_nullable: bool,
+    },
+    Map {
+        offsets: &'a [i32],
+        nulls: Option<&'a NullBuffer>,
+        is_nullable: bool,
+    },
+}
+
+/// Tracks live leaf slot indices without writing to `Vec<u32>` on the common contiguous path.
+struct LiveSlots<'a> {
+    contiguous: bool,
+    start: usize,
+    len: usize,
+    scattered: &'a mut Vec<u32>,
+}
+
+impl<'a> LiveSlots<'a> {
+    fn new(scattered: &'a mut Vec<u32>) -> Self {
+        scattered.clear();
+        Self {
+            contiguous: true,
+            start: 0,
+            len: 0,
+            scattered,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, idx: usize) -> Result<(), ArrowError> {
+        if self.contiguous {
+            if self.len == 0 {
+                self.start = idx;
+                self.len = 1;
+                return Ok(());
+            }
+            if idx == self.start + self.len {
+                self.len += 1;
+                return Ok(());
+            }
+            // Transition lazily from contiguous range to scattered index vector.
+            self.contiguous = false;
+            self.scattered.reserve(self.len + 1);
+            for prev in self.start..self.start + self.len {
+                let Ok(prev_u32) = u32::try_from(prev) else {
+                    return Err(ArrowError::InvalidWriteState {
+                        reason: format!("leaf index {prev} exceeds u32::MAX"),
+                    });
+                };
+                self.scattered.push(prev_u32);
+            }
+        }
+        let Ok(idx_u32) = u32::try_from(idx) else {
+            return Err(ArrowError::InvalidWriteState {
+                reason: format!("leaf index {idx} exceeds u32::MAX"),
+            });
+        };
+        self.scattered.push(idx_u32);
+        self.len += 1;
+        Ok(())
+    }
+
+    #[inline]
+    fn push_range(&mut self, start: usize, end: usize) -> Result<(), ArrowError> {
+        let count = end - start;
+        if count == 0 {
+            return Ok(());
+        }
+        if self.contiguous {
+            if self.len == 0 {
+                self.start = start;
+                self.len = count;
+                return Ok(());
+            }
+            if start == self.start + self.len {
+                self.len += count;
+                return Ok(());
+            }
+        }
+        for idx in start..end {
+            self.push(idx)?;
+        }
+        Ok(())
+    }
+}
+
+struct ExtractCtx<'a> {
+    steps: &'a [ResolvedStep<'a>],
+    leaf_nulls: Option<&'a NullBuffer>,
+    leaf_is_optional: bool,
+    leaf_is_null_type: bool,
+    leaf_slot_def_min: u8,
+    need_reps: bool,
+    path: &'a str,
+    def_levels: &'a mut Vec<u8>,
+    rep_levels: &'a mut Vec<u8>,
+    live: LiveSlots<'a>,
+}
+
+impl ExtractCtx<'_> {
+    /// Recursively extracts Dremel levels and live slot indices across `start..end` at
+    /// `depth`. Recursion depth is strictly bounded by `steps.len() <= SCHEMA_DEPTH_MAX (255)`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "bounded recursive Dremel extractor across all 7 Arrow container step variants"
+    )]
+    fn walk_range(
+        &mut self,
+        depth: usize,
+        start: usize,
+        end: usize,
+        first_rep: u8,
+        repeat_rep: u8,
+        def_before: u8,
+    ) -> Result<(), ArrowError> {
+        if start >= end {
+            return Ok(());
+        }
+
+        // Collapse contiguous non-null `Struct` steps with zero recursion overhead.
+        let mut cur_depth = depth;
+        let mut cur_def = def_before;
+        while let Some(ResolvedStep::Struct {
+            nulls: None,
+            is_nullable,
+        }) = self.steps.get(cur_depth)
+        {
+            cur_def += u8::from(*is_nullable);
+            cur_depth += 1;
+        }
+
+        if cur_depth == self.steps.len() {
+            return self.emit_leaf_range(start, end, first_rep, repeat_rep, cur_def);
+        }
+
+        let path = self.path;
+        match self.steps[cur_depth] {
+            ResolvedStep::Struct { nulls, is_nullable } => {
+                let child_def = cur_def + u8::from(is_nullable);
+                let mut rep = first_rep;
+                for idx in start..end {
+                    if nulls.is_some_and(|n| n.is_null(idx)) {
+                        if !is_nullable {
+                            return Err(ArrowError::Write(
+                                parkay::errors::WriteError::UnexpectedValidity,
+                            ));
+                        }
+                        if cur_def >= self.leaf_slot_def_min {
+                            self.live.push(idx)?;
+                        }
+                        self.def_levels.push(cur_def);
+                        if self.need_reps {
+                            self.rep_levels.push(rep);
+                        }
+                    } else {
+                        self.walk_range(cur_depth + 1, idx, idx + 1, rep, repeat_rep, child_def)?;
+                    }
+                    rep = repeat_rep;
+                }
+                Ok(())
+            }
+            ResolvedStep::List32 {
+                offsets,
+                nulls,
+                is_nullable,
+            }
+            | ResolvedStep::Map {
+                offsets,
+                nulls,
+                is_nullable,
+            } => self.walk_repeated(
+                cur_depth,
+                start,
+                end,
+                first_rep,
+                repeat_rep,
+                cur_def,
+                nulls,
+                is_nullable,
+                |idx| {
+                    Ok((
+                        checked_offset_usize(offsets[idx], "List offset", path)?,
+                        checked_offset_usize(offsets[idx + 1], "List offset", path)?,
+                    ))
+                },
+            ),
+            ResolvedStep::List64 {
+                offsets,
+                nulls,
+                is_nullable,
+            } => self.walk_repeated(
+                cur_depth,
+                start,
+                end,
+                first_rep,
+                repeat_rep,
+                cur_def,
+                nulls,
+                is_nullable,
+                |idx| {
+                    Ok((
+                        checked_offset_usize(offsets[idx], "LargeList offset", path)?,
+                        checked_offset_usize(offsets[idx + 1], "LargeList offset", path)?,
+                    ))
+                },
+            ),
+            ResolvedStep::FixedSizeList {
+                size,
+                base_offset,
+                nulls,
+                is_nullable,
+            } => self.walk_repeated(
+                cur_depth,
+                start,
+                end,
+                first_rep,
+                repeat_rep,
+                cur_def,
+                nulls,
+                is_nullable,
+                |idx| {
+                    let c_start = base_offset + idx * size;
+                    Ok((c_start, c_start + size))
+                },
+            ),
+            ResolvedStep::ListView32 {
+                offsets,
+                sizes,
+                nulls,
+                is_nullable,
+            } => self.walk_repeated(
+                cur_depth,
+                start,
+                end,
+                first_rep,
+                repeat_rep,
+                cur_def,
+                nulls,
+                is_nullable,
+                |idx| {
+                    let c_start = checked_offset_usize(offsets[idx], "ListView offset", path)?;
+                    let len = checked_offset_usize(sizes[idx], "ListView size", path)?;
+                    Ok((c_start, c_start + len))
+                },
+            ),
+            ResolvedStep::ListView64 {
+                offsets,
+                sizes,
+                nulls,
+                is_nullable,
+            } => self.walk_repeated(
+                cur_depth,
+                start,
+                end,
+                first_rep,
+                repeat_rep,
+                cur_def,
+                nulls,
+                is_nullable,
+                |idx| {
+                    let c_start = checked_offset_usize(offsets[idx], "LargeListView offset", path)?;
+                    let len = checked_offset_usize(sizes[idx], "LargeListView size", path)?;
+                    Ok((c_start, c_start + len))
+                },
+            ),
+        }
+    }
+
+    #[inline]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "monomorphized repeated-container loop sharing Dremel level emission"
+    )]
+    fn walk_repeated(
+        &mut self,
+        cur_depth: usize,
+        start: usize,
+        end: usize,
+        first_rep: u8,
+        repeat_rep: u8,
+        cur_def: u8,
+        nulls: Option<&NullBuffer>,
+        is_nullable: bool,
+        mut child_range: impl FnMut(usize) -> Result<(usize, usize), ArrowError>,
+    ) -> Result<(), ArrowError> {
+        let empty_def = cur_def + u8::from(is_nullable);
+        let elem_def = empty_def + 1;
+        let child_rep = repeat_rep + 1;
+        let mut rep = first_rep;
+        for idx in start..end {
+            if nulls.is_some_and(|n| n.is_null(idx)) {
+                if !is_nullable {
+                    return Err(ArrowError::Write(
+                        parkay::errors::WriteError::UnexpectedValidity,
+                    ));
+                }
+                self.def_levels.push(cur_def);
+                if self.need_reps {
+                    self.rep_levels.push(rep);
+                }
+            } else {
+                let (c_start, c_end) = child_range(idx)?;
+                if c_start == c_end {
+                    self.def_levels.push(empty_def);
+                    if self.need_reps {
+                        self.rep_levels.push(rep);
+                    }
+                } else {
+                    self.walk_range(cur_depth + 1, c_start, c_end, rep, child_rep, elem_def)?;
+                }
+            }
+            rep = repeat_rep;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn emit_leaf_range(
+        &mut self,
+        start: usize,
+        end: usize,
+        first_rep: u8,
+        repeat_rep: u8,
+        def_before: u8,
+    ) -> Result<(), ArrowError> {
+        let count = end - start;
+        self.live.push_range(start, end)?;
+
+        if self.need_reps {
+            self.rep_levels.push(first_rep);
+            if count > 1 {
+                self.rep_levels
+                    .resize(self.rep_levels.len() + count - 1, repeat_rep);
+            }
+        }
+
+        if self.leaf_is_null_type {
+            self.def_levels
+                .resize(self.def_levels.len() + count, def_before);
+            return Ok(());
+        }
+
+        let present_def = def_before + u8::from(self.leaf_is_optional);
+        let Some(nulls) = self.leaf_nulls else {
+            self.def_levels
+                .resize(self.def_levels.len() + count, present_def);
+            return Ok(());
+        };
+
+        if !self.leaf_is_optional {
+            for idx in start..end {
+                if nulls.is_null(idx) {
+                    return Err(ArrowError::Write(
+                        parkay::errors::WriteError::UnexpectedValidity,
+                    ));
+                }
+            }
+            self.def_levels
+                .resize(self.def_levels.len() + count, def_before);
+            return Ok(());
+        }
+
+        self.def_levels.reserve(count);
+        for idx in start..end {
+            self.def_levels
+                .push(def_before + u8::from(nulls.is_valid(idx)));
+        }
+        Ok(())
+    }
+}
+
+fn non_empty_nulls(nulls: Option<&NullBuffer>) -> Option<&NullBuffer> {
+    nulls.filter(|n| n.null_count() > 0)
+}
+
 #[expect(
     clippy::too_many_lines,
-    reason = "iterative Dremel level and live-slot extractor with contiguous slice fast path"
+    reason = "exhaustive pre-downcast dispatch over all 7 Arrow container step variants"
 )]
+fn resolve_step<'a>(
+    container: &'a dyn Array,
+    step: &ContainerStep,
+    path: &str,
+) -> Result<(ResolvedStep<'a>, &'a ArrayRef), ArrowError> {
+    match *step {
+        ContainerStep::Struct {
+            field_index,
+            is_nullable,
+        } => {
+            let s = container
+                .as_struct_opt()
+                .ok_or_else(|| ArrowError::SchemaMismatch {
+                    reason: format!("expected StructArray along `{path}`"),
+                })?;
+            Ok((
+                ResolvedStep::Struct {
+                    nulls: non_empty_nulls(s.nulls()),
+                    is_nullable,
+                },
+                s.column(field_index),
+            ))
+        }
+        ContainerStep::List { is_nullable } => {
+            let l = container
+                .as_list_opt::<i32>()
+                .ok_or_else(|| ArrowError::SchemaMismatch {
+                    reason: format!("expected ListArray along `{path}`"),
+                })?;
+            Ok((
+                ResolvedStep::List32 {
+                    offsets: l.value_offsets(),
+                    nulls: non_empty_nulls(l.nulls()),
+                    is_nullable,
+                },
+                l.values(),
+            ))
+        }
+        ContainerStep::LargeList { is_nullable } => {
+            let l = container
+                .as_list_opt::<i64>()
+                .ok_or_else(|| ArrowError::SchemaMismatch {
+                    reason: format!("expected LargeListArray along `{path}`"),
+                })?;
+            Ok((
+                ResolvedStep::List64 {
+                    offsets: l.value_offsets(),
+                    nulls: non_empty_nulls(l.nulls()),
+                    is_nullable,
+                },
+                l.values(),
+            ))
+        }
+        ContainerStep::FixedSizeList { size, is_nullable } => {
+            let l =
+                container
+                    .as_fixed_size_list_opt()
+                    .ok_or_else(|| ArrowError::SchemaMismatch {
+                        reason: format!("expected FixedSizeListArray along `{path}`"),
+                    })?;
+            Ok((
+                ResolvedStep::FixedSizeList {
+                    size,
+                    base_offset: l.offset() * size,
+                    nulls: non_empty_nulls(l.nulls()),
+                    is_nullable,
+                },
+                l.values(),
+            ))
+        }
+        ContainerStep::ListView { is_nullable } => {
+            let l =
+                container
+                    .as_list_view_opt::<i32>()
+                    .ok_or_else(|| ArrowError::SchemaMismatch {
+                        reason: format!("expected ListViewArray along `{path}`"),
+                    })?;
+            Ok((
+                ResolvedStep::ListView32 {
+                    offsets: l.value_offsets(),
+                    sizes: l.value_sizes(),
+                    nulls: non_empty_nulls(l.nulls()),
+                    is_nullable,
+                },
+                l.values(),
+            ))
+        }
+        ContainerStep::LargeListView { is_nullable } => {
+            let l =
+                container
+                    .as_list_view_opt::<i64>()
+                    .ok_or_else(|| ArrowError::SchemaMismatch {
+                        reason: format!("expected LargeListViewArray along `{path}`"),
+                    })?;
+            Ok((
+                ResolvedStep::ListView64 {
+                    offsets: l.value_offsets(),
+                    sizes: l.value_sizes(),
+                    nulls: non_empty_nulls(l.nulls()),
+                    is_nullable,
+                },
+                l.values(),
+            ))
+        }
+        ContainerStep::Map {
+            entry_field_index,
+            is_nullable,
+        } => {
+            let m = container
+                .as_map_opt()
+                .ok_or_else(|| ArrowError::SchemaMismatch {
+                    reason: format!("expected MapArray along `{path}`"),
+                })?;
+            Ok((
+                ResolvedStep::Map {
+                    offsets: m.value_offsets(),
+                    nulls: non_empty_nulls(m.nulls()),
+                    is_nullable,
+                },
+                m.entries().column(entry_field_index),
+            ))
+        }
+    }
+}
+
 fn write_nested_leaf(
     root_col: &ArrayRef,
     plan: &LeafWritePlan,
@@ -811,185 +1331,52 @@ fn write_nested_leaf(
         });
     };
 
-    // Resolve container array chain and final leaf array once per batch.
-    let mut containers: Vec<ArrayRef> = Vec::with_capacity(plan.steps.len());
-    let mut current: ArrayRef = std::sync::Arc::clone(root_col);
+    // Pre-downcast the container chain once per batch (zero `&dyn Array` virtual calls or
+    // `Any::downcast_ref` inside the per-row traversal).
+    let mut resolved_steps = Vec::with_capacity(plan.steps.len());
+    let mut current: &ArrayRef = root_col;
     for step in &plan.steps {
-        containers.push(std::sync::Arc::clone(&current));
-        current = child_array_for_step(&current, step, &plan.path)?;
+        let (resolved, next) = resolve_step(current.as_ref(), step, &plan.path)?;
+        resolved_steps.push(resolved);
+        current = next;
     }
     let leaf_array = current;
 
-    // Iteratively walk top-level rows 0..row_count collecting Dremel levels and live leaf indices.
-    scratch.def_levels.clear();
-    scratch.rep_levels.clear();
-    scratch.live_indices.clear();
-    scratch.frames.clear();
-
     let need_reps = plan.rep_max > 0;
-    let leaf_nulls = leaf_array.nulls();
-    let leaf_is_null_type = plan.value_kind == LeafValueKind::Null;
-
-    let mut contiguous = true;
-    let mut first_live: Option<usize> = None;
-    let mut expected_next_live = 0_usize;
-
-    scratch.frames.push(TraversalFrame {
-        depth: 0,
-        next_index: 0,
-        end_index: row_count,
-        first_rep: 0,
-        repeat_rep: 0,
-        def_before: 0,
-        is_first: true,
-    });
-
-    while let Some(mut frame) = scratch.frames.pop() {
-        if frame.next_index >= frame.end_index {
-            continue;
-        }
-        let idx = frame.next_index;
-        let active_rep = if frame.is_first {
-            frame.first_rep
-        } else {
-            frame.repeat_rep
-        };
-        frame.next_index += 1;
-        frame.is_first = false;
-        if frame.next_index < frame.end_index {
-            scratch.frames.push(frame);
-        }
-
-        if frame.depth == plan.steps.len() {
-            // Reached a live leaf slot.
-            let Ok(idx_u32) = u32::try_from(idx) else {
-                return Err(ArrowError::InvalidWriteState {
-                    reason: format!("leaf index {idx} exceeds u32::MAX"),
-                });
-            };
-            if first_live.is_some() {
-                if idx != expected_next_live {
-                    contiguous = false;
-                }
-                expected_next_live = idx + 1;
-            } else {
-                first_live = Some(idx);
-                expected_next_live = idx + 1;
-            }
-            scratch.live_indices.push(idx_u32);
-
-            let raw_null = leaf_nulls.is_some_and(|n| n.is_null(idx));
-            if !plan.leaf_is_optional && !leaf_is_null_type && raw_null {
-                return Err(ArrowError::Write(
-                    parkay::errors::WriteError::UnexpectedValidity,
-                ));
-            }
-            let leaf_is_null = leaf_is_null_type || (plan.leaf_is_optional && raw_null);
-            let def = if !plan.leaf_is_optional || leaf_is_null {
-                frame.def_before
-            } else {
-                frame.def_before + 1
-            };
-            scratch.def_levels.push(def);
-            if need_reps {
-                scratch.rep_levels.push(active_rep);
-            }
-            continue;
-        }
-
-        let step = &plan.steps[frame.depth];
-        let container = containers[frame.depth].as_ref();
-        match *step {
-            ContainerStep::Struct { is_nullable, .. } => {
-                if container.is_null(idx) {
-                    if !is_nullable {
-                        return Err(ArrowError::Write(
-                            parkay::errors::WriteError::UnexpectedValidity,
-                        ));
-                    }
-                    if frame.def_before >= plan.leaf_slot_def_min {
-                        let Ok(idx_u32) = u32::try_from(idx) else {
-                            return Err(ArrowError::InvalidWriteState {
-                                reason: format!("leaf index {idx} exceeds u32::MAX"),
-                            });
-                        };
-                        if first_live.is_some() {
-                            if idx != expected_next_live {
-                                contiguous = false;
-                            }
-                            expected_next_live = idx + 1;
-                        } else {
-                            first_live = Some(idx);
-                            expected_next_live = idx + 1;
-                        }
-                        scratch.live_indices.push(idx_u32);
-                    }
-                    scratch.def_levels.push(frame.def_before);
-                    if need_reps {
-                        scratch.rep_levels.push(active_rep);
-                    }
-                } else {
-                    let child_def = frame.def_before + u8::from(is_nullable);
-                    scratch.frames.push(TraversalFrame {
-                        depth: frame.depth + 1,
-                        next_index: idx,
-                        end_index: idx + 1,
-                        first_rep: active_rep,
-                        repeat_rep: frame.repeat_rep,
-                        def_before: child_def,
-                        is_first: true,
-                    });
-                }
-            }
-            ContainerStep::List { is_nullable }
-            | ContainerStep::LargeList { is_nullable }
-            | ContainerStep::FixedSizeList { is_nullable, .. }
-            | ContainerStep::ListView { is_nullable }
-            | ContainerStep::LargeListView { is_nullable }
-            | ContainerStep::Map { is_nullable, .. } => {
-                if container.is_null(idx) {
-                    if !is_nullable {
-                        return Err(ArrowError::Write(
-                            parkay::errors::WriteError::UnexpectedValidity,
-                        ));
-                    }
-                    scratch.def_levels.push(frame.def_before);
-                    if need_reps {
-                        scratch.rep_levels.push(active_rep);
-                    }
-                } else {
-                    let empty_def = frame.def_before + u8::from(is_nullable);
-                    let (start, end) = container_child_range(container, step, idx, &plan.path)?;
-                    if start == end {
-                        scratch.def_levels.push(empty_def);
-                        if need_reps {
-                            scratch.rep_levels.push(active_rep);
-                        }
-                    } else {
-                        let elem_def = empty_def + 1;
-                        let child_repeat_rep = frame.repeat_rep + 1;
-                        scratch.frames.push(TraversalFrame {
-                            depth: frame.depth + 1,
-                            next_index: start,
-                            end_index: end,
-                            first_rep: active_rep,
-                            repeat_rep: child_repeat_rep,
-                            def_before: elem_def,
-                            is_first: true,
-                        });
-                    }
-                }
-            }
-        }
+    let est_entries = leaf_array.len().max(row_count);
+    scratch.def_levels.clear();
+    scratch.def_levels.reserve(est_entries);
+    scratch.rep_levels.clear();
+    if need_reps {
+        scratch.rep_levels.reserve(est_entries);
     }
 
-    // Extract live leaf slots: zero-copy slice when contiguous, compact `take` when masked/non-contiguous.
-    let live_count = scratch.live_indices.len();
+    let (contiguous, first_live, live_count) = {
+        let mut ctx = ExtractCtx {
+            steps: &resolved_steps,
+            leaf_nulls: non_empty_nulls(leaf_array.nulls()),
+            leaf_is_optional: plan.leaf_is_optional,
+            leaf_is_null_type: plan.value_kind == LeafValueKind::Null,
+            leaf_slot_def_min: plan.leaf_slot_def_min,
+            need_reps,
+            path: &plan.path,
+            def_levels: &mut scratch.def_levels,
+            rep_levels: &mut scratch.rep_levels,
+            live: LiveSlots::new(&mut scratch.live_indices),
+        };
+        ctx.walk_range(0, 0, row_count, 0, 0, 0)?;
+        (ctx.live.contiguous, ctx.live.start, ctx.live.len)
+    };
+
+    // Extract live leaf slots: zero-copy slice when contiguous, compact `take` when scattered.
     let compacted_leaf: ArrayRef = if live_count == 0 {
         leaf_array.slice(0, 0)
     } else if contiguous {
-        let start = first_live.unwrap_or(0);
-        leaf_array.slice(start, live_count)
+        if first_live == 0 && live_count == leaf_array.len() {
+            std::sync::Arc::clone(leaf_array)
+        } else {
+            leaf_array.slice(first_live, live_count)
+        }
     } else {
         let indices = UInt32Array::from(scratch.live_indices.clone());
         take(leaf_array.as_ref(), &indices, None)?
@@ -1030,76 +1417,6 @@ fn write_nested_leaf(
     }
 }
 
-fn child_array_for_step(
-    container: &ArrayRef,
-    step: &ContainerStep,
-    path: &str,
-) -> Result<ArrayRef, ArrowError> {
-    match *step {
-        ContainerStep::Struct { field_index, .. } => {
-            let s = container
-                .as_struct_opt()
-                .ok_or_else(|| ArrowError::SchemaMismatch {
-                    reason: format!("expected StructArray along `{path}`"),
-                })?;
-            Ok(std::sync::Arc::clone(s.column(field_index)))
-        }
-        ContainerStep::List { .. } => {
-            let l = container
-                .as_list_opt::<i32>()
-                .ok_or_else(|| ArrowError::SchemaMismatch {
-                    reason: format!("expected ListArray along `{path}`"),
-                })?;
-            Ok(std::sync::Arc::clone(l.values()))
-        }
-        ContainerStep::LargeList { .. } => {
-            let l = container
-                .as_list_opt::<i64>()
-                .ok_or_else(|| ArrowError::SchemaMismatch {
-                    reason: format!("expected LargeListArray along `{path}`"),
-                })?;
-            Ok(std::sync::Arc::clone(l.values()))
-        }
-        ContainerStep::FixedSizeList { .. } => {
-            let l =
-                container
-                    .as_fixed_size_list_opt()
-                    .ok_or_else(|| ArrowError::SchemaMismatch {
-                        reason: format!("expected FixedSizeListArray along `{path}`"),
-                    })?;
-            Ok(std::sync::Arc::clone(l.values()))
-        }
-        ContainerStep::ListView { .. } => {
-            let l =
-                container
-                    .as_list_view_opt::<i32>()
-                    .ok_or_else(|| ArrowError::SchemaMismatch {
-                        reason: format!("expected ListViewArray along `{path}`"),
-                    })?;
-            Ok(std::sync::Arc::clone(l.values()))
-        }
-        ContainerStep::LargeListView { .. } => {
-            let l =
-                container
-                    .as_list_view_opt::<i64>()
-                    .ok_or_else(|| ArrowError::SchemaMismatch {
-                        reason: format!("expected LargeListViewArray along `{path}`"),
-                    })?;
-            Ok(std::sync::Arc::clone(l.values()))
-        }
-        ContainerStep::Map {
-            entry_field_index, ..
-        } => {
-            let m = container
-                .as_map_opt()
-                .ok_or_else(|| ArrowError::SchemaMismatch {
-                    reason: format!("expected MapArray along `{path}`"),
-                })?;
-            Ok(std::sync::Arc::clone(m.entries().column(entry_field_index)))
-        }
-    }
-}
-
 fn checked_offset_usize<T: TryInto<usize>>(
     value: T,
     kind: &str,
@@ -1110,55 +1427,6 @@ fn checked_offset_usize<T: TryInto<usize>>(
         .map_err(|_err| ArrowError::InvalidWriteState {
             reason: format!("invalid {kind} in `{path}`"),
         })
-}
-
-fn container_child_range(
-    container: &dyn Array,
-    step: &ContainerStep,
-    idx: usize,
-    path: &str,
-) -> Result<(usize, usize), ArrowError> {
-    match *step {
-        ContainerStep::List { .. } => {
-            let l = container.as_list::<i32>();
-            let offsets = l.value_offsets();
-            let start = checked_offset_usize(offsets[idx], "List offset", path)?;
-            let end = checked_offset_usize(offsets[idx + 1], "List offset", path)?;
-            Ok((start, end))
-        }
-        ContainerStep::LargeList { .. } => {
-            let l = container.as_list::<i64>();
-            let offsets = l.value_offsets();
-            let start = checked_offset_usize(offsets[idx], "LargeList offset", path)?;
-            let end = checked_offset_usize(offsets[idx + 1], "LargeList offset", path)?;
-            Ok((start, end))
-        }
-        ContainerStep::FixedSizeList { size, .. } => {
-            let l = container.as_fixed_size_list();
-            let start = l.value_offset_at(idx);
-            Ok((start, start + size))
-        }
-        ContainerStep::ListView { .. } => {
-            let l = container.as_list_view::<i32>();
-            let start = checked_offset_usize(l.value_offsets()[idx], "ListView offset", path)?;
-            let len = checked_offset_usize(l.value_sizes()[idx], "ListView size", path)?;
-            Ok((start, start + len))
-        }
-        ContainerStep::LargeListView { .. } => {
-            let l = container.as_list_view::<i64>();
-            let start = checked_offset_usize(l.value_offsets()[idx], "LargeListView offset", path)?;
-            let len = checked_offset_usize(l.value_sizes()[idx], "LargeListView size", path)?;
-            Ok((start, start + len))
-        }
-        ContainerStep::Map { .. } => {
-            let m = container.as_map();
-            let offsets = m.value_offsets();
-            let start = checked_offset_usize(offsets[idx], "Map offset", path)?;
-            let end = checked_offset_usize(offsets[idx + 1], "Map offset", path)?;
-            Ok((start, end))
-        }
-        ContainerStep::Struct { .. } => unreachable!("Struct handled directly"),
-    }
 }
 
 fn validity_from_nulls(

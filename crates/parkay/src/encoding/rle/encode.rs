@@ -11,7 +11,7 @@
 //!   run flushed at 56 groups = 7 words), handling arbitrary `bit_offset` and multi-batch
 //!   carries seamlessly.
 
-use crate::primitives::bitpack::pack_group_u32;
+use crate::primitives::bitpack::{pack_group_u8, pack_group_u32};
 use crate::primitives::varint::{write_uleb128_u32, write_uleb128_u64};
 
 /// Maximum 8-value groups per bit-packed run (`(63 << 1) | 1 = 127 < 128`, always 1 byte).
@@ -175,14 +175,132 @@ impl RleEncoder {
         }
     }
 
-    /// Appends a slice of `u32` values.
-    #[inline]
-    pub(crate) fn push_slice_u32(&mut self, values: &[u32]) {
+    /// Appends a slice of `u8` values (`bit_width <= 8`), packing full 8-value groups
+    /// directly via SWAR repeat checks and `pack_group_u8`.
+    pub(crate) fn push_slice_u8(&mut self, values: &[u8]) {
+        if values.is_empty() {
+            return;
+        }
         if self.bit_width == 0 {
             self.zero_width_count += values.len() as u64;
             return;
         }
-        for &v in values {
+        debug_assert!(self.bit_width <= 8);
+
+        let mut rest = values;
+        // Finish any partial pending group so the 8-byte loop starts aligned at `pending_len == 0`.
+        if self.pending_len > 0 {
+            let take = (8 - self.pending_len).min(rest.len());
+            for &v in &rest[..take] {
+                self.push(u32::from(v));
+            }
+            rest = &rest[take..];
+        }
+
+        let bit_width = self.bit_width;
+        let width = usize::from(bit_width);
+        let (chunks, tail) = rest.as_chunks::<8>();
+        let mut packed = [0_u8; 8];
+        for chunk in chunks {
+            let first = chunk[0];
+            let all_equal = u64::from_ne_bytes(*chunk) == u64::from_ne_bytes([first; 8]);
+            if all_equal {
+                let val = u32::from(first);
+                if self.repeat_count > 0 && self.repeat_value == val {
+                    if self.repeat_count <= (i32::MAX as u32 - 8) {
+                        self.repeat_count += 8;
+                        continue;
+                    }
+                    self.flush_repeat_run();
+                } else if self.repeat_count > 0 {
+                    self.flush_repeat_run();
+                }
+                self.close_bit_packed_run();
+                self.repeat_value = val;
+                self.repeat_count = 8;
+            } else {
+                if self.repeat_count > 0 {
+                    self.flush_repeat_run();
+                }
+                if self.bp_groups == MAX_BIT_PACKED_GROUPS {
+                    self.close_bit_packed_run();
+                }
+                if self.bp_groups == 0 {
+                    self.bp_header_pos = self.buf.len();
+                    self.buf.push(0);
+                }
+                pack_group_u8(*chunk, &mut packed[..width], bit_width);
+                self.buf.extend_from_slice(&packed[..width]);
+                self.bp_groups += 1;
+            }
+        }
+        for &v in tail {
+            self.push(u32::from(v));
+        }
+    }
+
+    /// Appends a slice of `u32` values, packing full 8-value groups directly.
+    pub(crate) fn push_slice_u32(&mut self, values: &[u32]) {
+        if values.is_empty() {
+            return;
+        }
+        if self.bit_width == 0 {
+            self.zero_width_count += values.len() as u64;
+            return;
+        }
+
+        let mut rest = values;
+        if self.pending_len > 0 {
+            let take = (8 - self.pending_len).min(rest.len());
+            for &v in &rest[..take] {
+                self.push(v);
+            }
+            rest = &rest[take..];
+        }
+
+        let bit_width = self.bit_width;
+        let width = usize::from(bit_width);
+        let (chunks, tail) = rest.as_chunks::<8>();
+        let mut packed = [0_u8; 32];
+        for chunk in chunks {
+            let first = chunk[0];
+            let all_equal = chunk[1] == first
+                && chunk[2] == first
+                && chunk[3] == first
+                && chunk[4] == first
+                && chunk[5] == first
+                && chunk[6] == first
+                && chunk[7] == first;
+            if all_equal {
+                if self.repeat_count > 0 && self.repeat_value == first {
+                    if self.repeat_count <= (i32::MAX as u32 - 8) {
+                        self.repeat_count += 8;
+                        continue;
+                    }
+                    self.flush_repeat_run();
+                } else if self.repeat_count > 0 {
+                    self.flush_repeat_run();
+                }
+                self.close_bit_packed_run();
+                self.repeat_value = first;
+                self.repeat_count = 8;
+            } else {
+                if self.repeat_count > 0 {
+                    self.flush_repeat_run();
+                }
+                if self.bp_groups == MAX_BIT_PACKED_GROUPS {
+                    self.close_bit_packed_run();
+                }
+                if self.bp_groups == 0 {
+                    self.bp_header_pos = self.buf.len();
+                    self.buf.push(0);
+                }
+                pack_group_u32(chunk, &mut packed[..width], bit_width);
+                self.buf.extend_from_slice(&packed[..width]);
+                self.bp_groups += 1;
+            }
+        }
+        for &v in tail {
             self.push(v);
         }
     }
@@ -356,13 +474,9 @@ impl RleEncoder {
             self.buf.push(0);
         }
         let width = usize::from(self.bit_width);
-        let start = self.buf.len();
-        self.buf.resize(start + width, 0);
-        pack_group_u32(
-            &self.pending,
-            &mut self.buf[start..start + width],
-            self.bit_width,
-        );
+        let mut packed = [0_u8; 32];
+        pack_group_u32(&self.pending, &mut packed[..width], self.bit_width);
+        self.buf.extend_from_slice(&packed[..width]);
         self.bp_groups += 1;
     }
 
@@ -490,6 +604,30 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn proptest_rle_u8_slice_roundtrip_all_widths(
+            bit_width in 0_u8..=8,
+            raw in prop::collection::vec(any::<u8>(), 0..300),
+            split in 0_usize..300,
+        ) {
+            let mask = if bit_width == 0 {
+                0
+            } else if bit_width == 8 {
+                u8::MAX
+            } else {
+                (1_u8 << bit_width) - 1
+            };
+            let values: Vec<u8> = raw.into_iter().map(|v| v & mask).collect();
+            let mid = split.min(values.len());
+            let mut enc = RleEncoder::new(bit_width);
+            enc.push_slice_u8(&values[..mid]);
+            enc.push_slice_u8(&values[mid..]);
+            let encoded = enc.finish().to_vec();
+            let decoded = decode_all_u32(&encoded, bit_width, values.len());
+            let expected: Vec<u32> = values.into_iter().map(u32::from).collect();
+            prop_assert_eq!(decoded, expected);
+        }
+
         #[test]
         fn proptest_rle_roundtrip_all_widths(
             bit_width in 0_u8..=32,

@@ -4,6 +4,58 @@
 //! Each group of 8 values at `bit_width` occupies exactly `bit_width` bytes. Values must
 //! already fit within `bit_width` bits (verified with `debug_assert!`).
 
+/// Packs one 8-value group of `u8` at `bit_width` (`0..=8`) bits per value into `out`
+/// (`out.len() == usize::from(bit_width)`).
+#[inline]
+pub(crate) fn pack_group_u8(group: [u8; 8], out: &mut [u8], bit_width: u8) {
+    let width = usize::from(bit_width);
+    debug_assert!(bit_width <= 8);
+    debug_assert_eq!(out.len(), width);
+
+    match bit_width {
+        0 => {}
+        1 => {
+            debug_assert!(group.iter().all(|&v| v <= 1));
+            out[0] = (group[0] & 1)
+                | ((group[1] & 1) << 1)
+                | ((group[2] & 1) << 2)
+                | ((group[3] & 1) << 3)
+                | ((group[4] & 1) << 4)
+                | ((group[5] & 1) << 5)
+                | ((group[6] & 1) << 6)
+                | ((group[7] & 1) << 7);
+        }
+        2 => {
+            debug_assert!(group.iter().all(|&v| v <= 3));
+            out[0] = (group[0] & 3)
+                | ((group[1] & 3) << 2)
+                | ((group[2] & 3) << 4)
+                | ((group[3] & 3) << 6);
+            out[1] = (group[4] & 3)
+                | ((group[5] & 3) << 2)
+                | ((group[6] & 3) << 4)
+                | ((group[7] & 3) << 6);
+        }
+        4 => {
+            debug_assert!(group.iter().all(|&v| v <= 15));
+            out[0] = (group[0] & 15) | ((group[1] & 15) << 4);
+            out[1] = (group[2] & 15) | ((group[3] & 15) << 4);
+            out[2] = (group[4] & 15) | ((group[5] & 15) << 4);
+            out[3] = (group[6] & 15) | ((group[7] & 15) << 4);
+        }
+        8 => out.copy_from_slice(&group),
+        _ => {
+            let mask = (1_u64 << width) - 1;
+            let mut word = 0_u64;
+            for (i, &val) in group.iter().enumerate() {
+                debug_assert!(u64::from(val) <= mask);
+                word |= (u64::from(val) & mask) << (i * width);
+            }
+            out.copy_from_slice(&word.to_le_bytes()[..width]);
+        }
+    }
+}
+
 /// Packs `src.len()` `u8` values (`src.len()` must be a multiple of 8) at `bit_width`
 /// (`0..=8`) bits per value into `dst`, which must have length
 /// `(src.len() / 8) * usize::from(bit_width)`.
@@ -181,12 +233,67 @@ pub(crate) fn pack_groups_u32(src: &[u32], dst: &mut [u8], bit_width: u8) {
     debug_assert!(src.len().is_multiple_of(8));
     debug_assert_eq!(dst.len(), (src.len() / 8) * width);
 
-    if width == 0 {
-        return;
-    }
     let (groups, _) = src.as_chunks::<8>();
-    for (group, out) in groups.iter().zip(dst.chunks_exact_mut(width)) {
-        pack_group_u32(group, out, bit_width);
+    match bit_width {
+        0 => {}
+        1 => {
+            for (group, out) in groups.iter().zip(dst.iter_mut()) {
+                *out = ((group[0] & 1)
+                    | ((group[1] & 1) << 1)
+                    | ((group[2] & 1) << 2)
+                    | ((group[3] & 1) << 3)
+                    | ((group[4] & 1) << 4)
+                    | ((group[5] & 1) << 5)
+                    | ((group[6] & 1) << 6)
+                    | ((group[7] & 1) << 7)) as u8;
+            }
+        }
+        2 => {
+            let (out_chunks, _) = dst.as_chunks_mut::<2>();
+            for (group, out) in groups.iter().zip(out_chunks.iter_mut()) {
+                out[0] = ((group[0] & 3)
+                    | ((group[1] & 3) << 2)
+                    | ((group[2] & 3) << 4)
+                    | ((group[3] & 3) << 6)) as u8;
+                out[1] = ((group[4] & 3)
+                    | ((group[5] & 3) << 2)
+                    | ((group[6] & 3) << 4)
+                    | ((group[7] & 3) << 6)) as u8;
+            }
+        }
+        4 => {
+            let (out_chunks, _) = dst.as_chunks_mut::<4>();
+            for (group, out) in groups.iter().zip(out_chunks.iter_mut()) {
+                out[0] = ((group[0] & 15) | ((group[1] & 15) << 4)) as u8;
+                out[1] = ((group[2] & 15) | ((group[3] & 15) << 4)) as u8;
+                out[2] = ((group[4] & 15) | ((group[5] & 15) << 4)) as u8;
+                out[3] = ((group[6] & 15) | ((group[7] & 15) << 4)) as u8;
+            }
+        }
+        8 => {
+            for (dst_byte, &val) in dst.iter_mut().zip(src.iter()) {
+                debug_assert!(u8::try_from(val).is_ok());
+                *dst_byte = val as u8;
+            }
+        }
+        16 => {
+            let (out_chunks, _) = dst.as_chunks_mut::<2>();
+            for (chunk, &val) in out_chunks.iter_mut().zip(src.iter()) {
+                debug_assert!(u16::try_from(val).is_ok());
+                *chunk = (val as u16).to_le_bytes();
+            }
+        }
+        32 => {
+            let (out_chunks, _) = dst.as_chunks_mut::<4>();
+            for (chunk, &val) in out_chunks.iter_mut().zip(src.iter()) {
+                *chunk = val.to_le_bytes();
+            }
+        }
+        _ => {
+            for (group, out) in groups.iter().zip(dst.chunks_exact_mut(width)) {
+                pack_group_u32_general(group, out, bit_width);
+            }
+        }
     }
 }
 

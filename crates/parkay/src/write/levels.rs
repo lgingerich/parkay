@@ -252,6 +252,23 @@ impl LevelHistograms {
         }
     }
 
+    /// Bulk-records slices of repetition and definition levels into the active page's
+    /// histograms without per-element branch checks.
+    pub(crate) fn record_slice(&mut self, reps: Option<&[u8]>, defs: &[u8]) {
+        if self.track_rep
+            && let Some(rs) = reps
+        {
+            for &r in rs {
+                self.page_rep[usize::from(r)] += 1;
+            }
+        }
+        if self.track_def {
+            for &d in defs {
+                self.page_def[usize::from(d)] += 1;
+            }
+        }
+    }
+
     /// Commits the open page's histograms into chunk totals and flattened `ColumnIndex`
     /// slabs, then zeroes the open-page histograms.
     pub(crate) fn finish_page(&mut self, record_page_index: bool) {
