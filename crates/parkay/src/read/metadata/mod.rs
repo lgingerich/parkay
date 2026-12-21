@@ -26,6 +26,7 @@ mod types;
 mod utils;
 mod wire;
 
+pub use crate::types::SortingColumn;
 pub use extract::{ChunkFacts, ChunkSlot, Columns, Request};
 pub use file::{ColumnOrders, KeyValues, Metadata, SortingColumns};
 #[cfg(feature = "encryption")]
@@ -33,7 +34,7 @@ pub use open::open_encrypted;
 pub use open::{Opened, open};
 pub use types::{
     BloomFilterLocation, BoundingBox, ByteRange, GeospatialStatistics, KeyValue, Location,
-    PageIndexLocations, SizeStatistics, SortingColumn, Statistics,
+    PageIndexLocations, SizeStatistics, Statistics,
 };
 
 pub use crate::errors::{

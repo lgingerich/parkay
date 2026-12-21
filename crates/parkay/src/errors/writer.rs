@@ -288,9 +288,6 @@ pub enum WriteError {
     /// Attempted to write or finish without an active chunk (or after a write error).
     #[error("no active column chunk; call begin_chunk first")]
     ChunkNotStarted,
-    /// Attempted to start a row group or finish a file that has already been finalized.
-    #[error("file writer has already been finished")]
-    FileAlreadyFinished,
     /// A Parquet Modular Encryption operation failed.
     #[cfg(feature = "encryption")]
     #[error(transparent)]

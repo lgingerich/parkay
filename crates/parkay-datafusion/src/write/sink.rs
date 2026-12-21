@@ -260,11 +260,11 @@ pub fn lex_requirement_to_sorting_columns(
             break;
         };
         let opts = req.options.unwrap_or_default();
-        out.push(SortingColumn {
-            column_idx: parquet_col_idx,
-            descending: opts.descending,
-            nulls_first: opts.nulls_first,
-        });
+        out.push(SortingColumn::new(
+            parquet_col_idx,
+            opts.descending,
+            opts.nulls_first,
+        ));
     }
     out
 }

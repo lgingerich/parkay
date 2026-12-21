@@ -7,7 +7,9 @@
 //! order, long-form field ids, unknown fields, and repeated fields.
 
 use super::types::{ElementType, wire_type};
-use crate::primitives::varint::test_support::{write_uleb128, write_zigzag};
+use crate::primitives::varint::{
+    write_uleb128_u64 as write_uleb128, write_zigzag_i64 as write_zigzag,
+};
 
 /// One Thrift value. A struct lists its fields as `(id, value)` in the order to write
 /// them.

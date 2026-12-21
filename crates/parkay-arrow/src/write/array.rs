@@ -30,7 +30,6 @@ pub(crate) struct WriteScratch {
     rep_levels: Vec<u8>,
     live_indices: Vec<u32>,
     converted: Vec<u8>,
-    bool_bits: Vec<u8>,
     frames: Vec<TraversalFrame>,
 }
 
@@ -117,7 +116,7 @@ fn write_flat_leaf(
             row_count_u32,
             column_writer,
             compressors,
-            scratch,
+            &mut scratch.converted,
         );
     }
 
@@ -130,7 +129,7 @@ fn write_flat_leaf(
         None,
         column_writer,
         compressors,
-        scratch,
+        &mut scratch.converted,
     )
 }
 
@@ -165,7 +164,7 @@ fn write_flat_non_dict(
     nested_reps: Option<&[u8]>,
     column_writer: &mut ColumnWriter,
     compressors: &mut Compressors,
-    scratch: &mut WriteScratch,
+    converted: &mut Vec<u8>,
 ) -> Result<(), ArrowError> {
     macro_rules! make_input {
         ($values:expr) => {
@@ -315,36 +314,36 @@ fn write_flat_non_dict(
         }
         LeafValueKind::Date64ToDate32 => {
             let mask = slot_mask_for_leaf(nested_defs, plan);
-            convert_date64(array, mask, &plan.path, &mut scratch.converted)?;
+            convert_date64(array, mask, &plan.path, converted)?;
             let values = ValuesInput::Fixed {
-                values: &scratch.converted,
+                values: converted,
                 value_size: 4,
             };
             column_writer.write_batch(make_input!(values), compressors)?;
         }
         LeafValueKind::Time32SecondToMillis => {
             let mask = slot_mask_for_leaf(nested_defs, plan);
-            convert_time32_seconds(array, mask, &plan.path, &mut scratch.converted)?;
+            convert_time32_seconds(array, mask, &plan.path, converted)?;
             let values = ValuesInput::Fixed {
-                values: &scratch.converted,
+                values: converted,
                 value_size: 4,
             };
             column_writer.write_batch(make_input!(values), compressors)?;
         }
         LeafValueKind::TimestampSecondToMillis => {
             let mask = slot_mask_for_leaf(nested_defs, plan);
-            convert_timestamp_seconds(array, mask, &plan.path, &mut scratch.converted)?;
+            convert_timestamp_seconds(array, mask, &plan.path, converted)?;
             let values = ValuesInput::Fixed {
-                values: &scratch.converted,
+                values: converted,
                 value_size: 8,
             };
             column_writer.write_batch(make_input!(values), compressors)?;
         }
         LeafValueKind::Interval(unit) => {
             let mask = slot_mask_for_leaf(nested_defs, plan);
-            convert_interval(array, unit, mask, &plan.path, &mut scratch.converted)?;
+            convert_interval(array, unit, mask, &plan.path, converted)?;
             let values = ValuesInput::Fixed {
-                values: &scratch.converted,
+                values: converted,
                 value_size: 12,
             };
             column_writer.write_batch(make_input!(values), compressors)?;
@@ -360,7 +359,7 @@ fn write_flat_dictionary(
     row_count_u32: u32,
     column_writer: &mut ColumnWriter,
     compressors: &mut Compressors,
-    scratch: &mut WriteScratch,
+    converted: &mut Vec<u8>,
 ) -> Result<(), ArrowError> {
     write_dictionary_dispatch(
         array,
@@ -371,7 +370,7 @@ fn write_flat_dictionary(
         None,
         column_writer,
         compressors,
-        scratch,
+        converted,
     )
 }
 
@@ -388,7 +387,7 @@ fn write_dictionary_dispatch(
     nested_reps: Option<&[u8]>,
     column_writer: &mut ColumnWriter,
     compressors: &mut Compressors,
-    scratch: &mut WriteScratch,
+    converted: &mut Vec<u8>,
 ) -> Result<(), ArrowError> {
     let DataType::Dictionary(key_dt, _) = array.data_type() else {
         return Err(ArrowError::SchemaMismatch {
@@ -421,7 +420,7 @@ fn write_dictionary_dispatch(
                 nested_reps,
                 column_writer,
                 compressors,
-                scratch,
+                converted,
             )
         }};
     }
@@ -461,7 +460,7 @@ fn write_typed_dictionary(
     nested_reps: Option<&[u8]>,
     column_writer: &mut ColumnWriter,
     compressors: &mut Compressors,
-    scratch: &mut WriteScratch,
+    converted: &mut Vec<u8>,
 ) -> Result<(), ArrowError> {
     let Ok(dict_len) = u32::try_from(dict_values.len()) else {
         return Err(ArrowError::InvalidWriteState {
@@ -679,11 +678,11 @@ fn write_typed_dictionary(
                 dict_values,
                 SlotMask::ReferencedBitmap(&ref_bits),
                 &plan.path,
-                &mut scratch.converted,
+                converted,
             )?;
             emit_dict(
                 ValuesInput::Fixed {
-                    values: &scratch.converted,
+                    values: converted,
                     value_size: 4,
                 },
                 column_writer,
@@ -704,11 +703,11 @@ fn write_typed_dictionary(
                 dict_values,
                 SlotMask::ReferencedBitmap(&ref_bits),
                 &plan.path,
-                &mut scratch.converted,
+                converted,
             )?;
             emit_dict(
                 ValuesInput::Fixed {
-                    values: &scratch.converted,
+                    values: converted,
                     value_size: 4,
                 },
                 column_writer,
@@ -729,11 +728,11 @@ fn write_typed_dictionary(
                 dict_values,
                 SlotMask::ReferencedBitmap(&ref_bits),
                 &plan.path,
-                &mut scratch.converted,
+                converted,
             )?;
             emit_dict(
                 ValuesInput::Fixed {
-                    values: &scratch.converted,
+                    values: converted,
                     value_size: 8,
                 },
                 column_writer,
@@ -755,11 +754,11 @@ fn write_typed_dictionary(
                 unit,
                 SlotMask::ReferencedBitmap(&ref_bits),
                 &plan.path,
-                &mut scratch.converted,
+                converted,
             )?;
             emit_dict(
                 ValuesInput::Fixed {
-                    values: &scratch.converted,
+                    values: converted,
                     value_size: 12,
                 },
                 column_writer,
@@ -983,15 +982,7 @@ fn write_nested_leaf(
     let defs_slice = scratch.def_levels.as_slice();
     let reps_opt = need_reps.then_some(scratch.rep_levels.as_slice());
 
-    // We need `scratch.converted` to be borrowable separately from `defs`/`reps`; take local
-    // references via split fields.
-    let mut conv_scratch = WriteScratch {
-        converted: std::mem::take(&mut scratch.converted),
-        bool_bits: std::mem::take(&mut scratch.bool_bits),
-        ..WriteScratch::default()
-    };
-
-    let result = if plan.value_kind == LeafValueKind::Null {
+    if plan.value_kind == LeafValueKind::Null {
         let input = ColumnInput::nested(ValuesInput::AllNull, defs_slice, reps_opt, row_count_u32);
         column_writer
             .write_batch(input, compressors)
@@ -1006,7 +997,7 @@ fn write_nested_leaf(
             reps_opt,
             column_writer,
             compressors,
-            &mut conv_scratch,
+            &mut scratch.converted,
         )
     } else {
         write_flat_non_dict(
@@ -1018,13 +1009,9 @@ fn write_nested_leaf(
             reps_opt,
             column_writer,
             compressors,
-            &mut conv_scratch,
+            &mut scratch.converted,
         )
-    };
-
-    scratch.converted = conv_scratch.converted;
-    scratch.bool_bits = conv_scratch.bool_bits;
-    result
+    }
 }
 
 fn child_array_for_step(

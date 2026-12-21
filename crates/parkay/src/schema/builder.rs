@@ -18,7 +18,7 @@ const FLBA_MAX_DECIMAL_PRECISION: [i32; 32] = [
 
 /// Maximum decimal precision that fits in a `FIXED_LEN_BYTE_ARRAY` of `byte_len` bytes.
 #[must_use]
-pub(crate) const fn max_decimal_precision_for_fixed_len(byte_len: u32) -> i32 {
+const fn max_decimal_precision_for_fixed_len(byte_len: u32) -> i32 {
     if byte_len == 0 {
         return 0;
     }
@@ -38,16 +38,17 @@ pub(crate) const fn max_decimal_precision_for_fixed_len(byte_len: u32) -> i32 {
 
 /// Minimum `FIXED_LEN_BYTE_ARRAY` byte length needed to store a signed decimal with
 /// `precision` digits (`1..=76`).
-#[cfg(test)]
 #[must_use]
-pub(crate) fn min_fixed_len_for_decimal_precision(precision: i32) -> Option<u32> {
+pub const fn min_fixed_len_for_decimal_precision(precision: i32) -> Option<u32> {
     if precision < 1 {
         return None;
     }
-    for (idx, &max_p) in FLBA_MAX_DECIMAL_PRECISION.iter().enumerate() {
-        if precision <= max_p {
+    let mut idx = 0;
+    while idx < FLBA_MAX_DECIMAL_PRECISION.len() {
+        if precision <= FLBA_MAX_DECIMAL_PRECISION[idx] {
             return Some((idx + 1) as u32);
         }
+        idx += 1;
     }
     None
 }

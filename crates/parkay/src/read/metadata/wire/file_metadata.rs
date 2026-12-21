@@ -10,7 +10,7 @@ use crate::limits::Limits;
 #[cfg(feature = "encryption")]
 use crate::read::metadata::crypto::{EncryptionAlgorithmInfo, encryption_algorithm_decode};
 use crate::read::metadata::template::{Templates, chunks_parse};
-use crate::read::metadata::types::{KeyValue, SortingColumn};
+use crate::read::metadata::types::KeyValue;
 use crate::read::metadata::utils::{
     FooterBuffer, duplicate_field, invalid_value, missing_field, read_list_len, read_str, read_u32,
     read_u64,
@@ -19,7 +19,7 @@ use crate::schema::{Schema, schema_decode};
 use crate::thrift::{
     CompactReader, ElementType, Field, FieldCursor, FieldType, Seen, decode_struct,
 };
-use crate::types::ColumnOrder;
+use crate::types::{ColumnOrder, SortingColumn};
 
 /// What the footer says about one row group as a whole.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -654,11 +654,7 @@ pub(in crate::read::metadata) fn sorting_column_decode(
     if column_index >= column_count {
         return Err(invalid_value(STRUCTURE, 1, column_index_offset));
     }
-    Ok(SortingColumn {
-        column_index,
-        descending,
-        nulls_first,
-    })
+    Ok(SortingColumn::new(column_index, descending, nulls_first))
 }
 
 /// Reads the writer's name, the string field of the `FileMetaData` whose value starts

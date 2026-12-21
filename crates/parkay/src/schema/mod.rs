@@ -9,7 +9,9 @@ mod builder;
 mod wire;
 
 pub use crate::errors::SchemaBuildError;
-pub use builder::{GroupBuilder, GroupSpec, LeafSpec, SchemaBuilder};
+pub use builder::{
+    GroupBuilder, GroupSpec, LeafSpec, SchemaBuilder, min_fixed_len_for_decimal_precision,
+};
 pub(crate) use wire::{schema_decode, schema_encode_elements};
 
 use crate::types::{LogicalType, PhysicalType, Repetition};

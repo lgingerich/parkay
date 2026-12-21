@@ -51,16 +51,7 @@ fn make_wkb_linestring_2d(pts: &[(f64, f64)]) -> Vec<u8> {
     b
 }
 
-fn pack_byte_array32(items: &[&[u8]]) -> (Vec<u8>, Vec<u8>) {
-    let mut values = Vec::new();
-    let mut offsets = Vec::with_capacity((items.len() + 1) * 4);
-    offsets.extend_from_slice(&0_i32.to_le_bytes());
-    for item in items {
-        values.extend_from_slice(item);
-        offsets.extend_from_slice(&(values.len() as u32).cast_signed().to_le_bytes());
-    }
-    (values, offsets)
-}
+use super::pack_byte_array32;
 
 #[test]
 #[expect(

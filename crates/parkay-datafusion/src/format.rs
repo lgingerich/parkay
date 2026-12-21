@@ -123,6 +123,9 @@ impl FileFormatFactory for ParkayFormatFactory {
             }
             None => ParkayOptions::from_table_parquet_options(&parquet_options),
         };
+        if let Some(err) = options.write_option_error() {
+            return Err(DataFusionError::Configuration(err.to_owned()));
+        }
         Ok(Arc::new(ParkayFormat::new().with_options(options)))
     }
 

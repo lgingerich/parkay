@@ -674,6 +674,44 @@ const _: () = {
     }
 };
 
+/// Sort order of one leaf column within a row group (`RowGroup.sorting_columns`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SortingColumn {
+    column_index: u32,
+    descending: bool,
+    nulls_first: bool,
+}
+
+impl SortingColumn {
+    /// Creates a [`SortingColumn`] describing the sort order of leaf `column_index`.
+    #[must_use]
+    pub const fn new(column_index: u32, descending: bool, nulls_first: bool) -> Self {
+        Self {
+            column_index,
+            descending,
+            nulls_first,
+        }
+    }
+
+    /// Zero-based ordinal position of the leaf column in the row group.
+    #[must_use]
+    pub const fn column_index(&self) -> u32 {
+        self.column_index
+    }
+
+    /// Whether the column is sorted in descending order.
+    #[must_use]
+    pub const fn descending(&self) -> bool {
+        self.descending
+    }
+
+    /// Whether nulls come before non-null values (`false` means nulls come last).
+    #[must_use]
+    pub const fn nulls_first(&self) -> bool {
+        self.nulls_first
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Encoding, Encodings, LogicalType};

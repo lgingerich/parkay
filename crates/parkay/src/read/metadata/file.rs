@@ -5,7 +5,7 @@ use std::num::NonZeroU32;
 
 #[cfg(feature = "encryption")]
 use super::crypto::FileEncryption;
-use super::types::{KeyValue, SortingColumn};
+use super::types::KeyValue;
 use super::utils::{FooterBuffer, footer_u32};
 use super::wire::file_metadata::key_value_decode;
 use super::wire::file_metadata::{
@@ -13,6 +13,7 @@ use super::wire::file_metadata::{
 };
 use crate::errors::{FooterError, Structure};
 use crate::types::ColumnOrder;
+use crate::types::SortingColumn;
 
 /// The metadata of one file: its footer, kept as bytes, and a directory of where each
 /// column chunk's metadata is in them.

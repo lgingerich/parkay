@@ -238,14 +238,7 @@ impl ColumnCryptoState {
         let Some(enc) = options.encryption_properties() else {
             return Ok(None);
         };
-        let mut segments = Vec::new();
-        let mut cur = node;
-        while let Some(parent) = cur.parent() {
-            segments.push(cur.name());
-            cur = parent;
-        }
-        segments.reverse();
-        let dotted_path = segments.join(".");
+        let dotted_path = node.path().join(".");
         let Some((key, _key_meta, _uses_footer_key)) = enc.column_key_for(&dotted_path) else {
             return Ok(None);
         };

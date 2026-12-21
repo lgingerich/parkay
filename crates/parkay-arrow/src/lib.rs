@@ -50,8 +50,8 @@ pub mod write;
 pub use error::ArrowError;
 #[cfg(feature = "encryption")]
 pub use parkay::crypto::{
-    AesKey, CipherMode, ColumnEncryptionProperties, CryptoError, FileDecryptionProperties,
-    FileEncryptionProperties, KeyRetriever,
+    AesKey, CipherMode, CryptoError, FileDecryptionProperties, FileEncryptionProperties,
+    KeyRetriever,
 };
 pub use read::{
     ArrowReaderMetrics, ArrowReaderOptions, ArrowSchemaOptions, ArrowSchemaPlan, BatchPredicate,
@@ -103,7 +103,6 @@ const _: () = {
     #[cfg(feature = "encryption")]
     {
         movable_and_shareable::<CipherMode>();
-        movable_and_shareable::<ColumnEncryptionProperties>();
         movable_and_shareable::<FileEncryptionProperties>();
     }
 };

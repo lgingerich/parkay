@@ -48,6 +48,30 @@ impl FinishedFileMeta {
     }
 }
 
+/// Explicit lifecycle state of an [`ArrowPushEncoder`].
+#[derive(Debug)]
+enum EncoderState {
+    /// Ready to accept batches; no row group is currently open.
+    Ready(FileWriter),
+    /// A row group is currently open with `rows` buffered across all column writers.
+    RowGroupOpen { file_writer: FileWriter, rows: u64 },
+    /// [`ArrowPushEncoder::finish`] has been called; no further writes are allowed.
+    Finished,
+}
+
+impl EncoderState {
+    const fn is_finished(&self) -> bool {
+        matches!(self, Self::Finished)
+    }
+
+    const fn open_rows(&self) -> u64 {
+        match self {
+            Self::RowGroupOpen { rows, .. } => *rows,
+            Self::Ready(_) | Self::Finished => 0,
+        }
+    }
+}
+
 /// Sans-I/O Parquet encoder accepting Arrow [`RecordBatch`]es and yielding serialized
 /// [`Bytes`] buffers ready for any synchronous, asynchronous, or object-store sink.
 #[derive(Debug)]
@@ -55,15 +79,13 @@ pub struct ArrowPushEncoder {
     arrow_schema: SchemaRef,
     parquet_schema: ParquetSchema,
     options: ArrowWriterOptions,
-    file_writer: Option<FileWriter>,
+    state: EncoderState,
     column_writers: Vec<ColumnWriter>,
     chunk_buffers: Vec<ChunkBuffer>,
     compressors: Compressors,
     leaf_plans: Vec<LeafWritePlan>,
     scratch: WriteScratch,
     bloom_scratch: Vec<u8>,
-    row_group_open: bool,
-    open_rg_rows: u64,
     pending_output: VecDeque<Bytes>,
     pending_output_bytes: usize,
 }
@@ -122,15 +144,13 @@ impl ArrowPushEncoder {
             arrow_schema: schema,
             parquet_schema,
             options,
-            file_writer: Some(file_writer),
+            state: EncoderState::Ready(file_writer),
             column_writers,
             chunk_buffers,
             compressors: Compressors::new(),
             leaf_plans,
             scratch: WriteScratch::default(),
             bloom_scratch: Vec::new(),
-            row_group_open: false,
-            open_rg_rows: 0,
             pending_output,
             pending_output_bytes: header_len,
         })
@@ -151,7 +171,7 @@ impl ArrowPushEncoder {
     /// Rows currently buffered in the open (unflushed) row group.
     #[must_use]
     pub const fn open_row_group_rows(&self) -> u64 {
-        self.open_rg_rows
+        self.state.open_rows()
     }
 
     /// Estimated memory currently held by the encoder (buffered column chunks + pending
@@ -203,7 +223,7 @@ impl ArrowPushEncoder {
     /// [`ArrowError::SchemaMismatch`] if `batch`'s schema does not match [`Self::arrow_schema`],
     /// or [`ArrowError::Write`] if encoding fails.
     pub fn write(&mut self, batch: &RecordBatch) -> Result<(), ArrowError> {
-        if self.file_writer.is_none() {
+        if self.state.is_finished() {
             return Err(ArrowError::InvalidWriteState {
                 reason: "cannot write batch after finish()".to_owned(),
             });
@@ -227,7 +247,7 @@ impl ArrowPushEncoder {
 
         let mut offset = 0_usize;
         while offset < total_rows {
-            let remaining_in_rg = rg_row_limit.saturating_sub(self.open_rg_rows);
+            let remaining_in_rg = rg_row_limit.saturating_sub(self.state.open_rows());
             if remaining_in_rg == 0 {
                 self.flush_row_group()?;
                 continue;
@@ -254,10 +274,12 @@ impl ArrowPushEncoder {
                     return Err(err);
                 }
             }
-            self.open_rg_rows += take_rows as u64;
+            if let EncoderState::RowGroupOpen { rows, .. } = &mut self.state {
+                *rows += take_rows as u64;
+            }
             offset += take_rows;
 
-            let hit_row_limit = self.open_rg_rows >= rg_row_limit;
+            let hit_row_limit = self.state.open_rows() >= rg_row_limit;
             let hit_byte_target = rg_byte_target.is_some_and(|target| {
                 let est: u64 = self
                     .column_writers
@@ -281,10 +303,12 @@ impl ArrowPushEncoder {
     ///
     /// Returns [`ArrowError::Write`] if finishing any column chunk or row group fails.
     pub fn flush_row_group(&mut self) -> Result<(), ArrowError> {
-        if !self.row_group_open || self.open_rg_rows == 0 {
-            return Ok(());
-        }
-        let num_rows = self.open_rg_rows;
+        let num_rows = match self.state {
+            EncoderState::RowGroupOpen { rows, .. } if rows > 0 => rows,
+            EncoderState::Ready(_) | EncoderState::RowGroupOpen { .. } | EncoderState::Finished => {
+                return Ok(());
+            }
+        };
         let col_count = self.column_writers.len();
 
         let mut finished_chunks = Vec::with_capacity(col_count);
@@ -301,8 +325,15 @@ impl ArrowPushEncoder {
                 }
             }
         }
-        self.row_group_open = false;
-        self.open_rg_rows = 0;
+        let prev = std::mem::replace(&mut self.state, EncoderState::Finished);
+        let EncoderState::RowGroupOpen {
+            file_writer: open_fw,
+            ..
+        } = prev
+        else {
+            unreachable!("validated RowGroupOpen above");
+        };
+        self.state = EncoderState::Ready(open_fw);
 
         let mut total_rg_bytes = 0_usize;
         for chunk in &finished_chunks {
@@ -312,10 +343,8 @@ impl ArrowPushEncoder {
             total_rg_bytes = total_rg_bytes.saturating_add(chunk.data_page_bytes().len());
         }
 
-        let Some(file_writer) = self.file_writer.as_mut() else {
-            return Err(ArrowError::InvalidWriteState {
-                reason: "cannot flush row group after finish()".to_owned(),
-            });
+        let EncoderState::Ready(file_writer) = &mut self.state else {
+            unreachable!("just set state to Ready");
         };
         let mut rg = file_writer.begin_row_group(num_rows)?;
         let mut rg_buf = BytesMut::with_capacity(total_rg_bytes);
@@ -369,13 +398,14 @@ impl ArrowPushEncoder {
     /// Returns [`ArrowError::InvalidWriteState`] if already finished, or [`ArrowError::Write`]
     /// if finalization fails.
     pub fn finish(&mut self) -> Result<FinishedFileMeta, ArrowError> {
-        if self.file_writer.is_none() {
+        if self.state.is_finished() {
             return Err(ArrowError::InvalidWriteState {
                 reason: "finish() was already called".to_owned(),
             });
         }
         self.flush_row_group()?;
-        let Some(file_writer) = self.file_writer.take() else {
+        let prev = std::mem::replace(&mut self.state, EncoderState::Finished);
+        let EncoderState::Ready(file_writer) = prev else {
             return Err(ArrowError::InvalidWriteState {
                 reason: "finish() was already called".to_owned(),
             });
@@ -399,13 +429,20 @@ impl ArrowPushEncoder {
     }
 
     fn ensure_row_group_open(&mut self) -> Result<(), ArrowError> {
-        if self.row_group_open {
-            return Ok(());
+        match &self.state {
+            EncoderState::RowGroupOpen { .. } => return Ok(()),
+            EncoderState::Finished => {
+                return Err(ArrowError::InvalidWriteState {
+                    reason: "cannot open row group after finish()".to_owned(),
+                });
+            }
+            EncoderState::Ready(_) => {}
         }
         #[cfg(feature = "encryption")]
-        let next_rg_ordinal = self.file_writer.as_ref().map_or(0, |fw| {
-            u32::try_from(fw.row_group_count()).unwrap_or(u32::MAX)
-        });
+        let next_rg_ordinal = match &self.state {
+            EncoderState::Ready(fw) => u32::try_from(fw.row_group_count()).unwrap_or(u32::MAX),
+            EncoderState::RowGroupOpen { .. } | EncoderState::Finished => 0,
+        };
         for idx in 0..self.column_writers.len() {
             let buf = self.chunk_buffers.pop().unwrap_or_default();
             #[cfg(feature = "encryption")]
@@ -421,12 +458,18 @@ impl ArrowPushEncoder {
                 return Err(ArrowError::Write(err));
             }
         }
-        self.row_group_open = true;
+        let prev = std::mem::replace(&mut self.state, EncoderState::Finished);
+        if let EncoderState::Ready(file_writer) = prev {
+            self.state = EncoderState::RowGroupOpen {
+                file_writer,
+                rows: 0,
+            };
+        }
         Ok(())
     }
 
     fn abort_open_row_group(&mut self) {
-        if !self.row_group_open {
+        if !matches!(self.state, EncoderState::RowGroupOpen { .. }) {
             return;
         }
         for cw in &mut self.column_writers {
@@ -434,8 +477,10 @@ impl ArrowPushEncoder {
                 self.chunk_buffers.push(buf);
             }
         }
-        self.row_group_open = false;
-        self.open_rg_rows = 0;
+        let prev = std::mem::replace(&mut self.state, EncoderState::Finished);
+        if let EncoderState::RowGroupOpen { file_writer, .. } = prev {
+            self.state = EncoderState::Ready(file_writer);
+        }
     }
 }
 

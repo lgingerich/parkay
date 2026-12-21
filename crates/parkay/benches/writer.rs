@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
-use parkay::schema::{LeafSpec, SchemaBuilder};
+use parkay::schema::{LeafSpec, Schema, SchemaBuilder};
 use parkay::types::{LogicalType, PhysicalType, Repetition};
 use parkay::write::{
     ChunkBuffer, ColumnInput, ColumnWriter, CompatibilityProfile, Compression, Compressors,
@@ -22,6 +22,62 @@ use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::parser::parse_message_type;
 
 const ROWS: usize = 100_000;
+
+/// Reusable harness for single-column `parkay::write` file writes in benchmarks.
+struct SingleColumnBench {
+    schema: Schema,
+    options: WriterOptions,
+    compressors: Compressors,
+    col_writer: ColumnWriter,
+    chunk_buf: ChunkBuffer,
+    out: Vec<u8>,
+    bloom: Vec<u8>,
+}
+
+impl SingleColumnBench {
+    fn new(schema: Schema, options: WriterOptions, out_cap: usize) -> Self {
+        let col_writer = ColumnWriter::new(&schema, 0, &options).unwrap();
+        Self {
+            schema,
+            options,
+            compressors: Compressors::new(),
+            col_writer,
+            chunk_buf: ChunkBuffer::new(),
+            out: Vec::with_capacity(out_cap),
+            bloom: Vec::new(),
+        }
+    }
+
+    fn write_once(&mut self, input: ColumnInput<'_>) -> usize {
+        self.out.clear();
+        let mut fw = FileWriter::new(self.schema.clone(), self.options.clone()).unwrap();
+        self.out.extend_from_slice(fw.magic_bytes());
+        self.col_writer
+            .begin_chunk(std::mem::take(&mut self.chunk_buf))
+            .unwrap();
+        self.col_writer
+            .write_batch(input, &mut self.compressors)
+            .unwrap();
+        let finished = self.col_writer.finish_chunk(&mut self.compressors).unwrap();
+        if let Some(d) = finished.dictionary_page_bytes() {
+            self.out.extend_from_slice(d);
+        }
+        self.out.extend_from_slice(finished.data_page_bytes());
+        let (meta, buf) = finished.into_parts();
+        self.chunk_buf = buf;
+        let mut rg = fw.begin_row_group(ROWS as u64).unwrap();
+        rg.add_column_chunk(meta).unwrap();
+        self.bloom.clear();
+        rg.finish(&mut self.bloom).unwrap();
+        let tail = fw.finish().unwrap();
+        self.out.extend_from_slice(&tail);
+        self.out.len()
+    }
+}
+
+fn arrow_zstd3() -> ArrowCompression {
+    ArrowCompression::ZSTD(parquet::basic::ZstdLevel::try_new(3).unwrap())
+}
 
 fn bench_i64_plain_uncompressed(c: &mut Criterion) {
     let values: Vec<i64> = (0..ROWS)
@@ -42,20 +98,10 @@ fn bench_i64_plain_uncompressed(c: &mut Criterion) {
     let pk_opts = WriterOptions::from_profile(CompatibilityProfile::Portable)
         .with_dictionary_enabled(false)
         .with_compression(Compression::Uncompressed);
-    let mut compressors = Compressors::new();
-    let mut col_writer = ColumnWriter::new(&pk_schema, 0, &pk_opts).unwrap();
-    let mut chunk_buf = ChunkBuffer::new();
-    let mut out = Vec::with_capacity(raw_bytes.len() + 4096);
-    let mut bloom = Vec::new();
+    let mut pk = SingleColumnBench::new(pk_schema, pk_opts, raw_bytes.len() + 4096);
 
     group.bench_function("parkay", |b| {
         b.iter(|| {
-            out.clear();
-            let mut fw = FileWriter::new(pk_schema.clone(), pk_opts.clone()).unwrap();
-            out.extend_from_slice(fw.magic_bytes());
-            col_writer
-                .begin_chunk(std::mem::take(&mut chunk_buf))
-                .unwrap();
             let input = ColumnInput::required(
                 ValuesInput::Fixed {
                     values: &raw_bytes,
@@ -63,21 +109,7 @@ fn bench_i64_plain_uncompressed(c: &mut Criterion) {
                 },
                 ROWS as u32,
             );
-            col_writer.write_batch(input, &mut compressors).unwrap();
-            let finished = col_writer.finish_chunk(&mut compressors).unwrap();
-            if let Some(d) = finished.dictionary_page_bytes() {
-                out.extend_from_slice(d);
-            }
-            out.extend_from_slice(finished.data_page_bytes());
-            let (meta, buf) = finished.into_parts();
-            chunk_buf = buf;
-            let mut rg = fw.begin_row_group(ROWS as u64).unwrap();
-            rg.add_column_chunk(meta).unwrap();
-            bloom.clear();
-            rg.finish(&mut bloom).unwrap();
-            let tail = fw.finish().unwrap();
-            out.extend_from_slice(&tail);
-            out.len()
+            pk.write_once(input)
         });
     });
 
@@ -138,20 +170,10 @@ fn bench_string_dict_zstd(c: &mut Criterion) {
     let pk_opts = WriterOptions::from_profile(CompatibilityProfile::Modern)
         .with_compression(Compression::Zstd(ZstdLevel::DEFAULT))
         .with_validate_utf8(false);
-    let mut compressors = Compressors::new();
-    let mut col_writer = ColumnWriter::new(&pk_schema, 0, &pk_opts).unwrap();
-    let mut chunk_buf = ChunkBuffer::new();
-    let mut out = Vec::with_capacity(256 * 1024);
-    let mut bloom = Vec::new();
+    let mut pk = SingleColumnBench::new(pk_schema, pk_opts, 256 * 1024);
 
     group.bench_function("parkay", |b| {
         b.iter(|| {
-            out.clear();
-            let mut fw = FileWriter::new(pk_schema.clone(), pk_opts.clone()).unwrap();
-            out.extend_from_slice(fw.magic_bytes());
-            col_writer
-                .begin_chunk(std::mem::take(&mut chunk_buf))
-                .unwrap();
             let input = ColumnInput::nullable(
                 ValuesInput::ByteArray32 {
                     values: &raw_values,
@@ -160,21 +182,7 @@ fn bench_string_dict_zstd(c: &mut Criterion) {
                 ValidityInput::AllValid,
                 ROWS as u32,
             );
-            col_writer.write_batch(input, &mut compressors).unwrap();
-            let finished = col_writer.finish_chunk(&mut compressors).unwrap();
-            if let Some(d) = finished.dictionary_page_bytes() {
-                out.extend_from_slice(d);
-            }
-            out.extend_from_slice(finished.data_page_bytes());
-            let (meta, buf) = finished.into_parts();
-            chunk_buf = buf;
-            let mut rg = fw.begin_row_group(ROWS as u64).unwrap();
-            rg.add_column_chunk(meta).unwrap();
-            bloom.clear();
-            rg.finish(&mut bloom).unwrap();
-            let tail = fw.finish().unwrap();
-            out.extend_from_slice(&tail);
-            out.len()
+            pk.write_once(input)
         });
     });
 
@@ -183,7 +191,7 @@ fn bench_string_dict_zstd(c: &mut Criterion) {
     let arrow_props = Arc::new(
         WriterProperties::builder()
             .set_writer_version(WriterVersion::PARQUET_2_0)
-            .set_compression(ArrowCompression::ZSTD(parquet::basic::ZstdLevel::default()))
+            .set_compression(arrow_zstd3())
             .build(),
     );
     let def_levels = vec![1_i16; ROWS];
@@ -230,20 +238,10 @@ fn bench_i64_delta_zstd(c: &mut Criterion) {
     let pk_opts = WriterOptions::from_profile(CompatibilityProfile::Modern)
         .with_dictionary_enabled(false)
         .with_compression(Compression::Zstd(ZstdLevel::DEFAULT));
-    let mut compressors = Compressors::new();
-    let mut col_writer = ColumnWriter::new(&pk_schema, 0, &pk_opts).unwrap();
-    let mut chunk_buf = ChunkBuffer::new();
-    let mut out = Vec::with_capacity(256 * 1024);
-    let mut bloom = Vec::new();
+    let mut pk = SingleColumnBench::new(pk_schema, pk_opts, 256 * 1024);
 
     group.bench_function("parkay_auto", |b| {
         b.iter(|| {
-            out.clear();
-            let mut fw = FileWriter::new(pk_schema.clone(), pk_opts.clone()).unwrap();
-            out.extend_from_slice(fw.magic_bytes());
-            col_writer
-                .begin_chunk(std::mem::take(&mut chunk_buf))
-                .unwrap();
             let input = ColumnInput::required(
                 ValuesInput::Fixed {
                     values: &raw_bytes,
@@ -251,18 +249,7 @@ fn bench_i64_delta_zstd(c: &mut Criterion) {
                 },
                 ROWS as u32,
             );
-            col_writer.write_batch(input, &mut compressors).unwrap();
-            let finished = col_writer.finish_chunk(&mut compressors).unwrap();
-            out.extend_from_slice(finished.data_page_bytes());
-            let (meta, buf) = finished.into_parts();
-            chunk_buf = buf;
-            let mut rg = fw.begin_row_group(ROWS as u64).unwrap();
-            rg.add_column_chunk(meta).unwrap();
-            bloom.clear();
-            rg.finish(&mut bloom).unwrap();
-            let tail = fw.finish().unwrap();
-            out.extend_from_slice(&tail);
-            out.len()
+            pk.write_once(input)
         });
     });
 
@@ -272,7 +259,7 @@ fn bench_i64_delta_zstd(c: &mut Criterion) {
             .set_writer_version(WriterVersion::PARQUET_2_0)
             .set_dictionary_enabled(false)
             .set_encoding(ArrowEncoding::DELTA_BINARY_PACKED)
-            .set_compression(ArrowCompression::ZSTD(parquet::basic::ZstdLevel::default()))
+            .set_compression(arrow_zstd3())
             .build(),
     );
     group.bench_function("arrow_rs", |b| {
@@ -335,19 +322,9 @@ fn bench_f64_telemetry_zstd(c: &mut Criterion) {
             .with_dictionary_enabled(false)
             .with_encoding(policy)
             .with_compression(Compression::Zstd(ZstdLevel::DEFAULT));
-        let mut compressors = Compressors::new();
-        let mut col_writer = ColumnWriter::new(&pk_schema, 0, &pk_opts).unwrap();
-        let mut chunk_buf = ChunkBuffer::new();
-        let mut out = Vec::with_capacity(512 * 1024);
-        let mut bloom = Vec::new();
+        let mut pk = SingleColumnBench::new(pk_schema.clone(), pk_opts, 512 * 1024);
         group.bench_function(name, |b| {
             b.iter(|| {
-                out.clear();
-                let mut fw = FileWriter::new(pk_schema.clone(), pk_opts.clone()).unwrap();
-                out.extend_from_slice(fw.magic_bytes());
-                col_writer
-                    .begin_chunk(std::mem::take(&mut chunk_buf))
-                    .unwrap();
                 let input = ColumnInput::required(
                     ValuesInput::Fixed {
                         values: &raw_bytes,
@@ -355,18 +332,7 @@ fn bench_f64_telemetry_zstd(c: &mut Criterion) {
                     },
                     ROWS as u32,
                 );
-                col_writer.write_batch(input, &mut compressors).unwrap();
-                let finished = col_writer.finish_chunk(&mut compressors).unwrap();
-                out.extend_from_slice(finished.data_page_bytes());
-                let (meta, buf) = finished.into_parts();
-                chunk_buf = buf;
-                let mut rg = fw.begin_row_group(ROWS as u64).unwrap();
-                rg.add_column_chunk(meta).unwrap();
-                bloom.clear();
-                rg.finish(&mut bloom).unwrap();
-                let tail = fw.finish().unwrap();
-                out.extend_from_slice(&tail);
-                out.len()
+                pk.write_once(input)
             });
         });
     }
@@ -378,7 +344,7 @@ fn bench_f64_telemetry_zstd(c: &mut Criterion) {
             .set_writer_version(WriterVersion::PARQUET_2_0)
             .set_dictionary_enabled(false)
             .set_encoding(ArrowEncoding::BYTE_STREAM_SPLIT)
-            .set_compression(ArrowCompression::ZSTD(parquet::basic::ZstdLevel::default()))
+            .set_compression(arrow_zstd3())
             .build(),
     );
     group.bench_function("arrow_rs_bss", |b| {

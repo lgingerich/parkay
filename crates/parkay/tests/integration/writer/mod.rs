@@ -345,6 +345,17 @@ fn assert_matches_arrow_rs(bytes: &[u8], rg: usize, col: usize, pk: &ParkayDecod
     assert_eq!(arrow_rows, pk.rows, "rg={rg} col={col}");
 }
 
+pub(crate) fn pack_byte_array32(items: &[&[u8]]) -> (Vec<u8>, Vec<u8>) {
+    let mut values = Vec::new();
+    let mut offsets = Vec::with_capacity((items.len() + 1) * 4);
+    offsets.extend_from_slice(&0_i32.to_le_bytes());
+    for item in items {
+        values.extend_from_slice(item);
+        offsets.extend_from_slice(&(values.len() as u32).cast_signed().to_le_bytes());
+    }
+    (values, offsets)
+}
+
 #[test]
 fn empty_zero_row_file_opens_in_parkay_and_arrow_rs() {
     let schema = SchemaBuilder::new("root")
@@ -361,11 +372,7 @@ fn empty_zero_row_file_opens_in_parkay_and_arrow_rs() {
         .unwrap();
     let options = WriterOptions::new()
         .with_key_value_metadata("origin", Some("parkay-test"))
-        .with_sorting_columns(vec![SortingColumn {
-            column_idx: 0,
-            descending: false,
-            nulls_first: false,
-        }]);
+        .with_sorting_columns(vec![SortingColumn::new(0, false, false)]);
     let bytes = write_file(&schema, &options, &[]).unwrap();
 
     let (meta, decoded_schema) = open_parkay(&bytes);

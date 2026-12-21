@@ -159,7 +159,7 @@ impl FileDecryptionProperties {
 
 /// Per-column encryption key and optional key metadata inside [`FileEncryptionProperties`].
 #[derive(Clone, PartialEq, Eq)]
-pub struct ColumnEncryptionProperties {
+struct ColumnEncryptionProperties {
     key: Option<AesKey>,
     key_metadata: Option<Box<[u8]>>,
 }
@@ -176,8 +176,7 @@ impl fmt::Debug for ColumnEncryptionProperties {
 
 impl ColumnEncryptionProperties {
     /// Encrypts the column with a dedicated column-specific [`AesKey`].
-    #[must_use]
-    pub const fn with_key(key: AesKey) -> Self {
+    const fn with_key(key: AesKey) -> Self {
         Self {
             key: Some(key),
             key_metadata: None,
@@ -185,8 +184,7 @@ impl ColumnEncryptionProperties {
     }
 
     /// Encrypts the column with the file's footer key (`ENCRYPTION_WITH_FOOTER_KEY`).
-    #[must_use]
-    pub const fn with_footer_key() -> Self {
+    const fn with_footer_key() -> Self {
         Self {
             key: None,
             key_metadata: None,
@@ -194,21 +192,18 @@ impl ColumnEncryptionProperties {
     }
 
     /// Attaches opaque `key_metadata` bytes stored in `EncryptionWithColumnKey.key_metadata`.
-    #[must_use]
-    pub fn with_key_metadata(mut self, metadata: impl Into<Box<[u8]>>) -> Self {
+    fn with_key_metadata(mut self, metadata: impl Into<Box<[u8]>>) -> Self {
         self.key_metadata = Some(metadata.into());
         self
     }
 
     /// Explicit column key, or `None` when encrypted with the footer key.
-    #[must_use]
-    pub const fn key(&self) -> Option<&AesKey> {
+    const fn key(&self) -> Option<&AesKey> {
         self.key.as_ref()
     }
 
     /// Optional opaque `key_metadata` bytes for this column.
-    #[must_use]
-    pub fn key_metadata(&self) -> Option<&[u8]> {
+    fn key_metadata(&self) -> Option<&[u8]> {
         self.key_metadata.as_deref()
     }
 }

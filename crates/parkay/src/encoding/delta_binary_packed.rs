@@ -2108,7 +2108,9 @@ pub(crate) mod test_support {
 
     use super::DeltaValueType;
     use crate::primitives::pack_lsb_u64;
-    use crate::primitives::varint::test_support::{write_uleb128, write_zigzag};
+    use crate::primitives::varint::{
+        write_uleb128_u64 as write_uleb128, write_zigzag_i64 as write_zigzag,
+    };
 
     /// The `DELTA_BINARY_PACKED` `INT32` stream a writer makes of `values`.
     pub(crate) fn encode_i32_stream(values: &[i32]) -> Vec<u8> {
@@ -2326,7 +2328,9 @@ mod tests {
 
     use super::test_support::{Block, DeltaStream, Miniblock};
     use super::*;
-    use crate::primitives::varint::test_support::{write_uleb128, write_zigzag};
+    use crate::primitives::varint::{
+        write_uleb128_u64 as write_uleb128, write_zigzag_i64 as write_zigzag,
+    };
 
     /// `values` (the low bits of each) as little-endian bytes of `value_type`'s width.
     fn value_bytes(values: &[u64], value_type: DeltaValueType) -> Vec<u8> {

@@ -31,7 +31,6 @@ pub struct ArrowWriterOptions {
     writer_options: WriterOptions,
     skip_arrow_metadata: bool,
     write_batch_size: usize,
-    row_group_size_target_enabled: bool,
     root_schema_name: String,
     metrics: Option<Arc<ArrowWriterMetrics>>,
 }
@@ -56,7 +55,6 @@ impl ArrowWriterOptions {
             writer_options: WriterOptions::from_profile(profile),
             skip_arrow_metadata: false,
             write_batch_size: WRITE_BATCH_SIZE_DEFAULT,
-            row_group_size_target_enabled: false,
             root_schema_name: ROOT_SCHEMA_NAME_DEFAULT.to_owned(),
             metrics: None,
         }
@@ -189,26 +187,14 @@ impl ArrowWriterOptions {
     /// `row_group_row_count_limit` is reached.
     #[must_use]
     pub fn with_row_group_size_target(mut self, target: Option<u64>) -> Self {
-        match target {
-            Some(bytes) => {
-                self.writer_options = self.writer_options.with_row_group_size_target(bytes);
-                self.row_group_size_target_enabled = true;
-            }
-            None => {
-                self.row_group_size_target_enabled = false;
-            }
-        }
+        self.writer_options = self.writer_options.with_row_group_size_target(target);
         self
     }
 
     /// Optional active row-group byte target.
     #[must_use]
     pub const fn row_group_size_target(&self) -> Option<u64> {
-        if self.row_group_size_target_enabled {
-            Some(self.writer_options.row_group_size_target())
-        } else {
-            None
-        }
+        self.writer_options.row_group_size_target()
     }
 
     /// Enables or disables CRC-32 page checksums.

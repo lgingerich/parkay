@@ -11,10 +11,11 @@ use crate::errors::WriteError;
 use crate::index::{ColumnIndexInput, PageLocation, encode_column_index, encode_offset_index};
 use crate::schema::{Schema, schema_encode_elements};
 use crate::thrift::{CompactWriter, ElementType};
+use crate::types::SortingColumn;
 
 use super::column::FinishedChunkMeta;
 use super::levels::ChunkSizeStatistics;
-use super::options::{SortingColumn, WriterOptions};
+use super::options::WriterOptions;
 use super::stats::{ChunkStatistics, GeospatialStatsData};
 
 /// 4-byte Parquet magic header and footer trailer (`"PAR1"`).
@@ -24,6 +25,43 @@ pub const PARQUET_MAGIC: &[u8; 4] = b"PAR1";
 /// (`"PARE"`).
 #[cfg(feature = "encryption")]
 pub const PARQUET_ENCRYPTED_MAGIC: &[u8; 4] = b"PARE";
+
+/// Which tail page-index pass [`FileWriter::encode_tail_index_pass`] is emitting.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TailIndexKind {
+    Column,
+    Offset,
+}
+
+fn encode_plain_tail_index(kind: TailIndexKind, meta: &FinishedChunkMeta, dst: &mut Vec<u8>) {
+    match kind {
+        TailIndexKind::Column => {
+            let Some(ci) = meta.column_index_data.as_ref() else {
+                return;
+            };
+            let min_views: Vec<&[u8]> = ci.min_values.iter().map(Vec::as_slice).collect();
+            let max_views: Vec<&[u8]> = ci.max_values.iter().map(Vec::as_slice).collect();
+            let input = ColumnIndexInput {
+                null_pages: &ci.null_pages,
+                min_values: &min_views,
+                max_values: &max_views,
+                boundary_order: ci.boundary_order,
+                null_counts: Some(&ci.null_counts),
+                repetition_level_histograms: ci.repetition_level_histograms.as_deref(),
+                definition_level_histograms: ci.definition_level_histograms.as_deref(),
+                nan_counts: ci.nan_counts.as_deref(),
+            };
+            encode_column_index(&input, dst);
+        }
+        TailIndexKind::Offset => {
+            encode_offset_index(
+                &meta.page_locations,
+                meta.unencoded_byte_array_data_bytes.as_deref(),
+                dst,
+            );
+        }
+    }
+}
 
 /// One finalized column chunk recorded in a row group.
 #[derive(Debug)]
@@ -71,7 +109,6 @@ pub struct FileWriter {
     file_offset: i64,
     total_rows: i64,
     row_groups: Vec<RecordedRowGroup>,
-    finished: bool,
 }
 
 impl FileWriter {
@@ -84,23 +121,18 @@ impl FileWriter {
     pub fn new(schema: Schema, options: WriterOptions) -> Result<Self, WriteError> {
         let col_count = schema.column_count();
         for sc in options.sorting_columns() {
-            if sc.column_idx >= col_count {
+            if sc.column_index() >= col_count {
                 return Err(WriteError::ColumnOutOfRange {
-                    column_index: sc.column_idx,
+                    column_index: sc.column_index(),
                     column_count: col_count,
                 });
             }
         }
-        let mut column_paths = Vec::with_capacity(col_count as usize);
+        let mut column_paths: Vec<Vec<String>> = Vec::with_capacity(col_count as usize);
         for col_idx in 0..col_count {
-            let mut path = Vec::new();
-            if let Some(mut cur) = schema.column(col_idx) {
-                while let Some(parent) = cur.parent() {
-                    path.push(cur.name().to_owned());
-                    cur = parent;
-                }
-            }
-            path.reverse();
+            let path = schema
+                .column(col_idx)
+                .map_or_default(|node| node.path().into_iter().map(str::to_owned).collect());
             column_paths.push(path);
         }
         #[cfg(feature = "encryption")]
@@ -122,7 +154,6 @@ impl FileWriter {
             file_offset: 4,
             total_rows: 0,
             row_groups: Vec::new(),
-            finished: false,
         })
     }
 
@@ -167,13 +198,9 @@ impl FileWriter {
     ///
     /// # Errors
     ///
-    /// Returns [`WriteError::FileAlreadyFinished`] if [`Self::finish`] has already been
-    /// called, [`WriteError::EmptyRowGroup`] if `row_count == 0`, or
+    /// Returns [`WriteError::EmptyRowGroup`] if `row_count == 0`, or
     /// [`WriteError::RowGroupTooLarge`] if `row_count > i64::MAX`.
     pub fn begin_row_group(&mut self, row_count: u64) -> Result<RowGroupWriter<'_>, WriteError> {
-        if self.finished {
-            return Err(WriteError::FileAlreadyFinished);
-        }
         if row_count == 0 {
             return Err(WriteError::EmptyRowGroup);
         }
@@ -205,16 +232,10 @@ impl FileWriter {
     ///
     /// # Errors
     ///
-    /// Returns [`WriteError::FileAlreadyFinished`] if already finished,
-    /// [`WriteError::OffsetOverflow`] if tail offsets overflow `i64::MAX`, or
+    /// Returns [`WriteError::OffsetOverflow`] if tail offsets overflow `i64::MAX`, or
     /// [`WriteError::FooterTooLarge`] if the serialized `FileMetaData` exceeds
     /// `Limits::footer_size_max` or `u32::MAX`.
     pub fn finish(mut self) -> Result<Vec<u8>, WriteError> {
-        if self.finished {
-            return Err(WriteError::FileAlreadyFinished);
-        }
-        self.finished = true;
-
         let mut tail = Vec::new();
         self.encode_tail_page_indexes(&mut tail)?;
 
@@ -336,100 +357,15 @@ impl FileWriter {
     /// Emits `[All ColumnIndexes][All OffsetIndexes]` into `tail` and records their
     /// absolute file offsets and lengths on every [`RecordedColumnChunk`].
     fn encode_tail_page_indexes(&mut self, tail: &mut Vec<u8>) -> Result<(), WriteError> {
-        self.encode_tail_column_indexes(tail)?;
-        self.encode_tail_offset_indexes(tail)
+        self.encode_tail_index_pass(TailIndexKind::Column, tail)?;
+        self.encode_tail_index_pass(TailIndexKind::Offset, tail)
     }
 
-    fn encode_tail_column_indexes(&mut self, tail: &mut Vec<u8>) -> Result<(), WriteError> {
-        let tail_base = self.file_offset;
-        let max_index_bytes = self.options.limits().page_index_size_max() as usize;
-        #[cfg(feature = "encryption")]
-        let enc = self.options.encryption_properties().cloned();
-        #[cfg(feature = "encryption")]
-        let file_aad = enc.as_ref().map(FileEncryptionProperties::file_aad);
-        #[cfg(feature = "encryption")]
-        let mut plain_buf = Vec::new();
-        #[cfg(feature = "encryption")]
-        let mut aad_buf = Vec::new();
-
-        let mut min_views: Vec<&[u8]> = Vec::new();
-        let mut max_views: Vec<&[u8]> = Vec::new();
-        for (rg_idx, rg) in self.row_groups.iter_mut().enumerate() {
-            let _ = rg_idx;
-            for col in &mut rg.columns {
-                if col.meta.page_locations.is_empty() {
-                    continue;
-                }
-                let Some(ci) = col.meta.column_index_data.as_ref() else {
-                    continue;
-                };
-                let start = tail.len();
-                min_views.clear();
-                min_views.extend(ci.min_values.iter().map(Vec::as_slice));
-                max_views.clear();
-                max_views.extend(ci.max_values.iter().map(Vec::as_slice));
-                let input = ColumnIndexInput {
-                    null_pages: &ci.null_pages,
-                    min_values: &min_views,
-                    max_values: &max_views,
-                    boundary_order: ci.boundary_order,
-                    null_counts: Some(&ci.null_counts),
-                    repetition_level_histograms: ci.repetition_level_histograms.as_deref(),
-                    definition_level_histograms: ci.definition_level_histograms.as_deref(),
-                    nan_counts: ci.nan_counts.as_deref(),
-                };
-                #[cfg(feature = "encryption")]
-                let encrypted_column = if let (Some(enc), Some(aad)) = (&enc, &file_aad)
-                    && let Some((key, _, _)) = enc
-                        .column_key_for(&self.column_dotted_paths[col.meta.column_index as usize])
-                {
-                    let Ok(rg_ord) = i16::try_from(rg_idx) else {
-                        return Err(WriteError::Crypto(CryptoError::OrdinalOutOfRange));
-                    };
-                    let Ok(col_ord) = i16::try_from(col.meta.column_index) else {
-                        return Err(WriteError::Crypto(CryptoError::OrdinalOutOfRange));
-                    };
-                    plain_buf.clear();
-                    encode_column_index(&input, &mut plain_buf);
-                    let encryptor = ColumnEncryptor::new(
-                        key.clone(),
-                        enc.cipher_mode(),
-                        aad.clone(),
-                        rg_ord,
-                        col_ord,
-                    );
-                    encryptor.encrypt_column_index_append(&plain_buf, &mut aad_buf, tail)?;
-                    true
-                } else {
-                    false
-                };
-                #[cfg(not(feature = "encryption"))]
-                let encrypted_column = false;
-                if !encrypted_column {
-                    encode_column_index(&input, tail);
-                }
-                let len = tail.len() - start;
-                if len > 0
-                    && len <= max_index_bytes
-                    && let Ok(len_i32) = i32::try_from(len)
-                {
-                    let Ok(start_i64) = i64::try_from(start) else {
-                        return Err(WriteError::OffsetOverflow);
-                    };
-                    let offset = tail_base
-                        .checked_add(start_i64)
-                        .ok_or(WriteError::OffsetOverflow)?;
-                    col.column_index_offset = Some(offset);
-                    col.column_index_length = Some(len_i32);
-                } else {
-                    tail.truncate(start);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn encode_tail_offset_indexes(&mut self, tail: &mut Vec<u8>) -> Result<(), WriteError> {
+    fn encode_tail_index_pass(
+        &mut self,
+        kind: TailIndexKind,
+        tail: &mut Vec<u8>,
+    ) -> Result<(), WriteError> {
         let tail_base = self.file_offset;
         let max_index_bytes = self.options.limits().page_index_size_max() as usize;
         #[cfg(feature = "encryption")]
@@ -447,6 +383,9 @@ impl FileWriter {
                 if col.meta.page_locations.is_empty() {
                     continue;
                 }
+                if kind == TailIndexKind::Column && col.meta.column_index_data.is_none() {
+                    continue;
+                }
                 let start = tail.len();
                 #[cfg(feature = "encryption")]
                 let encrypted_column = if let (Some(enc), Some(aad)) = (&enc, &file_aad)
@@ -460,11 +399,7 @@ impl FileWriter {
                         return Err(WriteError::Crypto(CryptoError::OrdinalOutOfRange));
                     };
                     plain_buf.clear();
-                    encode_offset_index(
-                        &col.meta.page_locations,
-                        col.meta.unencoded_byte_array_data_bytes.as_deref(),
-                        &mut plain_buf,
-                    );
+                    encode_plain_tail_index(kind, &col.meta, &mut plain_buf);
                     let encryptor = ColumnEncryptor::new(
                         key.clone(),
                         enc.cipher_mode(),
@@ -472,7 +407,22 @@ impl FileWriter {
                         rg_ord,
                         col_ord,
                     );
-                    encryptor.encrypt_offset_index_append(&plain_buf, &mut aad_buf, tail)?;
+                    match kind {
+                        TailIndexKind::Column => {
+                            encryptor.encrypt_column_index_append(
+                                &plain_buf,
+                                &mut aad_buf,
+                                tail,
+                            )?;
+                        }
+                        TailIndexKind::Offset => {
+                            encryptor.encrypt_offset_index_append(
+                                &plain_buf,
+                                &mut aad_buf,
+                                tail,
+                            )?;
+                        }
+                    }
                     true
                 } else {
                     false
@@ -480,11 +430,7 @@ impl FileWriter {
                 #[cfg(not(feature = "encryption"))]
                 let encrypted_column = false;
                 if !encrypted_column {
-                    encode_offset_index(
-                        &col.meta.page_locations,
-                        col.meta.unencoded_byte_array_data_bytes.as_deref(),
-                        tail,
-                    );
+                    encode_plain_tail_index(kind, &col.meta, tail);
                 }
                 let len = tail.len() - start;
                 if len > 0
@@ -497,13 +443,23 @@ impl FileWriter {
                     let offset = tail_base
                         .checked_add(start_i64)
                         .ok_or(WriteError::OffsetOverflow)?;
-                    col.offset_index_offset = Some(offset);
-                    col.offset_index_length = Some(len_i32);
+                    match kind {
+                        TailIndexKind::Column => {
+                            col.column_index_offset = Some(offset);
+                            col.column_index_length = Some(len_i32);
+                        }
+                        TailIndexKind::Offset => {
+                            col.offset_index_offset = Some(offset);
+                            col.offset_index_length = Some(len_i32);
+                        }
+                    }
                 } else {
-                    // Never leave a `ColumnIndex` pointing without a paired `OffsetIndex`.
                     tail.truncate(start);
-                    col.column_index_offset = None;
-                    col.column_index_length = None;
+                    if kind == TailIndexKind::Offset {
+                        // Never leave a `ColumnIndex` pointing without a paired `OffsetIndex`.
+                        col.column_index_offset = None;
+                        col.column_index_length = None;
+                    }
                 }
             }
         }
@@ -636,9 +592,9 @@ fn encode_row_group(
             s.field_list(4, ElementType::Struct, rg.sorting_columns.len(), |sw| {
                 for sc in &rg.sorting_columns {
                     sw.write_struct(|entry| {
-                        entry.field_i32(1, sc.column_idx.cast_signed());
-                        entry.field_bool(2, sc.descending);
-                        entry.field_bool(3, sc.nulls_first);
+                        entry.field_i32(1, sc.column_index().cast_signed());
+                        entry.field_bool(2, sc.descending());
+                        entry.field_bool(3, sc.nulls_first());
                     });
                 }
             });

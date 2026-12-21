@@ -6,36 +6,15 @@ use arrow_schema::{
     DataType, Field, IntervalUnit, Schema as ArrowSchema, TimeUnit as ArrowTimeUnit,
 };
 use parkay::Limits;
-use parkay::schema::{GroupBuilder, GroupSpec, LeafSpec, Schema as ParquetSchema, SchemaBuilder};
-use parkay::types::{EdgeInterpolationAlgorithm, LogicalType, PhysicalType, Repetition, TimeUnit};
+use parkay::schema::{
+    GroupBuilder, GroupSpec, LeafSpec, Schema as ParquetSchema, SchemaBuilder,
+    min_fixed_len_for_decimal_precision,
+};
+use parkay::types::{LogicalType, PhysicalType, Repetition, TimeUnit};
 
+use super::PARQUET_FIELD_ID_META_KEY;
+use super::geoarrow::parse_geoarrow_wkb_metadata;
 use crate::ArrowError;
-
-/// Arrow field metadata key carrying an explicit Parquet `SchemaElement.field_id`.
-pub(crate) const PARQUET_FIELD_ID_META_KEY: &str = "PARQUET:field_id";
-
-/// Exact maximum decimal precision `floor(log10(2^(8*n - 1) - 1))` for
-/// `FIXED_LEN_BYTE_ARRAY(n)` for `n = 1..=32` (indexed by `n - 1`).
-const FLBA_MAX_DECIMAL_PRECISION: [i32; 32] = [
-    2, 4, 6, 9, 11, 14, 16, 18, 21, 23, 26, 28, 31, 33, 35, 38, 40, 43, 45, 47, 50, 52, 55, 57, 59,
-    62, 64, 67, 69, 71, 74, 76,
-];
-
-/// Returns the minimum `FIXED_LEN_BYTE_ARRAY` byte length needed to store a signed decimal
-/// with `precision` digits (`1..=76`).
-const fn min_fixed_len_for_decimal_precision(precision: i32) -> Option<u32> {
-    if precision < 1 {
-        return None;
-    }
-    let mut idx = 0;
-    while idx < FLBA_MAX_DECIMAL_PRECISION.len() {
-        if precision <= FLBA_MAX_DECIMAL_PRECISION[idx] {
-            return Some((idx + 1) as u32);
-        }
-        idx += 1;
-    }
-    None
-}
 
 /// One container step from a top-level Arrow `RecordBatch` column down to a leaf array.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,7 +104,15 @@ pub(crate) fn arrow_to_parquet_schema_plan(
 
     for (root_column, field) in schema.fields().iter().enumerate() {
         let mut steps = Vec::new();
-        add_top_level_field(&mut builder, field, root_column, &mut steps, &mut ctx)?;
+        add_field(
+            &mut builder,
+            field,
+            root_column,
+            field.name(),
+            0,
+            &mut steps,
+            &mut ctx,
+        )?;
     }
 
     let parquet_schema = builder.build()?;
@@ -197,152 +184,39 @@ fn extension_metadata(field: &Field) -> Option<&str> {
         .map(String::as_str)
 }
 
-fn add_top_level_field(
-    builder: &mut SchemaBuilder,
-    field: &Field,
-    root_column: usize,
-    steps: &mut Vec<ContainerStep>,
-    ctx: &mut BuildCtx<'_>,
-) -> Result<(), ArrowError> {
-    let path = field.name().clone();
-    let field_id = parse_field_id(field, &path)?;
-    match field.data_type() {
-        DataType::Struct(_)
-        | DataType::List(_)
-        | DataType::LargeList(_)
-        | DataType::FixedSizeList(_, _)
-        | DataType::ListView(_)
-        | DataType::LargeListView(_)
-        | DataType::Map(_, _) => {
-            add_group_top(builder, field, field_id, root_column, &path, steps, ctx)
-        }
-        _ => {
-            let (spec, value_kind, is_dictionary) = build_leaf_spec(
-                field,
-                field.name(),
-                field_repetition(field),
-                field_id,
-                &path,
-            )?;
-            builder.push_leaf(spec);
-            ctx.plans.push(LeafWritePlan {
-                root_column,
-                parquet_column: 0,
-                path,
-                steps: steps.clone(),
-                def_max: 0,
-                rep_max: 0,
-                leaf_slot_def_min: 0,
-                leaf_is_optional: false,
-                is_dictionary,
-                value_kind,
-            });
-            Ok(())
-        }
+/// Unified sink over [`SchemaBuilder`] (root) and [`GroupBuilder`] (nested group) so
+/// top-level and nested Arrow fields share one schema-conversion implementation.
+trait NodeSink {
+    fn emit_leaf(&mut self, spec: LeafSpec);
+    fn emit_group(&mut self, spec: GroupSpec, body: impl FnOnce(&mut GroupBuilder<'_>));
+}
+
+impl NodeSink for SchemaBuilder {
+    fn emit_leaf(&mut self, spec: LeafSpec) {
+        self.push_leaf(spec);
+    }
+
+    fn emit_group(&mut self, spec: GroupSpec, body: impl FnOnce(&mut GroupBuilder<'_>)) {
+        self.push_group(spec, body);
     }
 }
 
-fn add_group_top(
-    builder: &mut SchemaBuilder,
-    field: &Field,
-    field_id: Option<i32>,
-    root_column: usize,
-    path: &str,
-    steps: &mut Vec<ContainerStep>,
-    ctx: &mut BuildCtx<'_>,
-) -> Result<(), ArrowError> {
-    let mut inner_err: Option<ArrowError> = None;
-    let rep = field_repetition(field);
-    match field.data_type() {
-        DataType::Struct(children) => {
-            let spec = build_struct_group_spec(field, rep, field_id, path, children)?;
-            builder.push_group(spec, |grp| {
-                if let Err(err) = populate_struct_children(
-                    grp,
-                    children,
-                    field.is_nullable(),
-                    root_column,
-                    path,
-                    1,
-                    steps,
-                    ctx,
-                ) {
-                    inner_err = Some(err);
-                }
-            });
-        }
-        DataType::List(item)
-        | DataType::LargeList(item)
-        | DataType::FixedSizeList(item, _)
-        | DataType::ListView(item)
-        | DataType::LargeListView(item) => {
-            let step = list_container_step(field, path)?;
-            let mut spec = GroupSpec::new(field.name(), rep).with_logical_type(LogicalType::List);
-            if let Some(id) = field_id {
-                spec = spec.with_field_id(id);
-            }
-            builder.push_group(spec, |outer| {
-                outer.add_group(GroupSpec::new("list", Repetition::Repeated), |elem_grp| {
-                    steps.push(step);
-                    if let Err(err) = add_nested_field(
-                        elem_grp,
-                        item,
-                        root_column,
-                        &format!("{path}.{}", item.name()),
-                        2,
-                        steps,
-                        ctx,
-                    ) {
-                        inner_err = Some(err);
-                    }
-                    steps.pop();
-                });
-            });
-        }
-        DataType::Map(entries_field, _) => {
-            let (key_field, val_field) = validate_map_entries_field(field, entries_field, path)?;
-            let mut spec = GroupSpec::new(field.name(), rep).with_logical_type(LogicalType::Map);
-            if let Some(id) = field_id {
-                spec = spec.with_field_id(id);
-            }
-            let entries_id =
-                parse_field_id(entries_field, &format!("{path}.{}", entries_field.name()))?;
-            let mut kv_spec = GroupSpec::new(entries_field.name(), Repetition::Repeated);
-            if let Some(id) = entries_id {
-                kv_spec = kv_spec.with_field_id(id);
-            }
-            builder.push_group(spec, |outer| {
-                outer.add_group(kv_spec, |kv_grp| {
-                    if let Err(err) = populate_map_kv(
-                        kv_grp,
-                        key_field,
-                        val_field,
-                        field.is_nullable(),
-                        root_column,
-                        path,
-                        2,
-                        steps,
-                        ctx,
-                    ) {
-                        inner_err = Some(err);
-                    }
-                });
-            });
-        }
-        _ => unreachable!("non-group passed to add_group_top"),
+impl NodeSink for GroupBuilder<'_> {
+    fn emit_leaf(&mut self, spec: LeafSpec) {
+        self.add_leaf(spec);
     }
-    if let Some(err) = inner_err {
-        return Err(err);
+
+    fn emit_group(&mut self, spec: GroupSpec, body: impl FnOnce(&mut GroupBuilder<'_>)) {
+        self.add_group(spec, body);
     }
-    Ok(())
 }
 
 #[expect(
     clippy::too_many_lines,
     reason = "bounded recursive schema builder dispatching Struct, List, Map, and Leaf"
 )]
-fn add_nested_field(
-    parent: &mut GroupBuilder<'_>,
+fn add_field(
+    parent: &mut impl NodeSink,
     field: &Field,
     root_column: usize,
     path: &str,
@@ -365,7 +239,7 @@ fn add_nested_field(
     match field.data_type() {
         DataType::Struct(children) => {
             let spec = build_struct_group_spec(field, rep, field_id, path, children)?;
-            parent.add_group(spec, |grp| {
+            parent.emit_group(spec, |grp| {
                 if let Err(err) = populate_struct_children(
                     grp,
                     children,
@@ -390,10 +264,10 @@ fn add_nested_field(
             if let Some(id) = field_id {
                 spec = spec.with_field_id(id);
             }
-            parent.add_group(spec, |outer| {
+            parent.emit_group(spec, |outer| {
                 outer.add_group(GroupSpec::new("list", Repetition::Repeated), |elem_grp| {
                     steps.push(step);
-                    if let Err(err) = add_nested_field(
+                    if let Err(err) = add_field(
                         elem_grp,
                         item,
                         root_column,
@@ -420,7 +294,7 @@ fn add_nested_field(
             if let Some(id) = entries_id {
                 kv_spec = kv_spec.with_field_id(id);
             }
-            parent.add_group(spec, |outer| {
+            parent.emit_group(spec, |outer| {
                 outer.add_group(kv_spec, |kv_grp| {
                     if let Err(err) = populate_map_kv(
                         kv_grp,
@@ -441,7 +315,7 @@ fn add_nested_field(
         _ => {
             let (spec, value_kind, is_dictionary) =
                 build_leaf_spec(field, field.name(), rep, field_id, path)?;
-            parent.add_leaf(spec);
+            parent.emit_leaf(spec);
             ctx.plans.push(LeafWritePlan {
                 root_column,
                 parquet_column: 0,
@@ -483,7 +357,7 @@ fn populate_struct_children(
             is_nullable: struct_nullable,
         });
         let child_path = format!("{path}.{}", child.name());
-        let res = add_nested_field(grp, child, root_column, &child_path, depth, steps, ctx);
+        let res = add_field(grp, child, root_column, &child_path, depth, steps, ctx);
         steps.pop();
         res?;
     }
@@ -510,7 +384,7 @@ fn populate_map_kv(
         is_nullable: map_nullable,
     });
     let key_path = format!("{path}.{}", key_field.name());
-    let key_res = add_nested_field(kv_grp, key_field, root_column, &key_path, depth, steps, ctx);
+    let key_res = add_field(kv_grp, key_field, root_column, &key_path, depth, steps, ctx);
     steps.pop();
     key_res?;
 
@@ -519,7 +393,7 @@ fn populate_map_kv(
         is_nullable: map_nullable,
     });
     let val_path = format!("{path}.{}", val_field.name());
-    let val_res = add_nested_field(kv_grp, val_field, root_column, &val_path, depth, steps, ctx);
+    let val_res = add_field(kv_grp, val_field, root_column, &val_path, depth, steps, ctx);
     steps.pop();
     val_res?;
     Ok(())
@@ -824,12 +698,6 @@ fn leaf_spec_for_type(
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
             let logical = match ext {
                 Some("arrow.json") => LogicalType::Json,
-                Some("arrow.uuid" | "geoarrow.wkb" | "parquet.variant") => {
-                    return Err(make_incompat(format!(
-                        "extension `{}` is not valid on UTF-8 column",
-                        ext.unwrap_or_default()
-                    )));
-                }
                 _ => LogicalType::String,
             };
             let kind = match dt {
@@ -845,22 +713,13 @@ fn leaf_spec_for_type(
         }
         DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
             let mut spec = LeafSpec::new(name, PhysicalType::ByteArray, rep);
-            match ext {
-                Some("geoarrow.wkb") => {
-                    let (logical, crs) =
-                        parse_geoarrow_wkb_metadata(extension_metadata(field), &make_incompat)?;
-                    spec = spec.with_logical_type(logical);
-                    if let Some(crs_str) = crs {
-                        spec = spec.with_crs(crs_str);
-                    }
+            if ext == Some("geoarrow.wkb") {
+                let (logical, crs) =
+                    parse_geoarrow_wkb_metadata(extension_metadata(field), &make_incompat)?;
+                spec = spec.with_logical_type(logical);
+                if let Some(crs_str) = crs {
+                    spec = spec.with_crs(crs_str);
                 }
-                Some("arrow.uuid" | "arrow.json" | "parquet.variant") => {
-                    return Err(make_incompat(format!(
-                        "extension `{}` is not valid on binary column",
-                        ext.unwrap_or_default()
-                    )));
-                }
-                _ => {}
             }
             let kind = match dt {
                 DataType::Binary => LeafValueKind::ByteArray32 { is_utf8: false },
@@ -880,22 +739,13 @@ fn leaf_spec_for_type(
             let byte_len = u32::try_from(*len).unwrap_or(u32::MAX);
             let mut spec = LeafSpec::new(name, PhysicalType::FixedLenByteArray, rep)
                 .with_type_length(byte_len);
-            match ext {
-                Some("arrow.uuid") => {
-                    if byte_len != 16 {
-                        return Err(make_incompat(format!(
-                            "extension `arrow.uuid` requires FixedSizeBinary(16), got FixedSizeBinary({byte_len})"
-                        )));
-                    }
-                    spec = spec.with_logical_type(LogicalType::Uuid);
-                }
-                Some("arrow.json" | "geoarrow.wkb" | "parquet.variant") => {
+            if ext == Some("arrow.uuid") {
+                if byte_len != 16 {
                     return Err(make_incompat(format!(
-                        "extension `{}` is not valid on FixedSizeBinary",
-                        ext.unwrap_or_default()
+                        "extension `arrow.uuid` requires FixedSizeBinary(16), got FixedSizeBinary({byte_len})"
                     )));
                 }
-                _ => {}
+                spec = spec.with_logical_type(LogicalType::Uuid);
             }
             (spec, LeafValueKind::Fixed(byte_len))
         }
@@ -1049,224 +899,13 @@ fn validate_decimal_params(
     Ok(())
 }
 
-/// Minimal safe JSON object parser for `GeoArrow` `geoarrow.wkb` extension metadata
-/// (`{"crs": ..., "edges": "spherical" | "planar" | ...}`), avoiding any `serde_json`
-/// dependency in `parkay-arrow`.
-fn parse_geoarrow_wkb_metadata(
-    meta: Option<&str>,
-    make_incompat: &impl Fn(String) -> ArrowError,
-) -> Result<(LogicalType, Option<String>), ArrowError> {
-    let Some(raw) = meta.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok((LogicalType::Geometry, None));
-    };
-    if !raw.starts_with('{') || !raw.ends_with('}') {
-        return Err(make_incompat(format!(
-            "invalid geoarrow.wkb metadata `{raw}`: expected JSON object"
-        )));
-    }
-    let bytes = raw.as_bytes();
-    let mut pos = 1_usize;
-    let end = bytes.len() - 1;
-    let mut crs: Option<String> = None;
-    let mut edges: Option<String> = None;
-
-    skip_ws(bytes, &mut pos, end);
-    while pos < end {
-        let key = parse_json_string(bytes, &mut pos, end)
-            .ok_or_else(|| make_incompat("invalid JSON key in geoarrow.wkb metadata".to_owned()))?;
-        skip_ws(bytes, &mut pos, end);
-        if pos >= end || bytes[pos] != b':' {
-            return Err(make_incompat(
-                "missing ':' in geoarrow.wkb metadata".to_owned(),
-            ));
-        }
-        pos += 1;
-        skip_ws(bytes, &mut pos, end);
-        let val_start = pos;
-        let val_str = parse_json_value(bytes, &mut pos, end).ok_or_else(|| {
-            make_incompat("invalid JSON value in geoarrow.wkb metadata".to_owned())
-        })?;
-        match key.as_str() {
-            "crs" => {
-                if val_str != "null" {
-                    if bytes[val_start] == b'"' {
-                        let mut p = val_start;
-                        crs = parse_json_string(bytes, &mut p, pos);
-                    } else {
-                        crs = Some(val_str.to_owned());
-                    }
-                }
-            }
-            "edges" if val_str != "null" => {
-                if bytes[val_start] != b'"' {
-                    return Err(make_incompat(
-                        "geoarrow.wkb `edges` field must be a string".to_owned(),
-                    ));
-                }
-                let mut p = val_start;
-                edges = parse_json_string(bytes, &mut p, pos);
-            }
-            _ => {}
-        }
-        skip_ws(bytes, &mut pos, end);
-        if pos < end {
-            if bytes[pos] == b',' {
-                pos += 1;
-                skip_ws(bytes, &mut pos, end);
-            } else {
-                return Err(make_incompat(
-                    "expected ',' in geoarrow.wkb metadata".to_owned(),
-                ));
-            }
-        }
-    }
-
-    let logical = match edges.as_deref() {
-        None | Some("planar") => LogicalType::Geometry,
-        Some("spherical") => LogicalType::Geography {
-            algorithm: EdgeInterpolationAlgorithm::Spherical,
-        },
-        Some("vincenty") => LogicalType::Geography {
-            algorithm: EdgeInterpolationAlgorithm::Vincenty,
-        },
-        Some("thomas") => LogicalType::Geography {
-            algorithm: EdgeInterpolationAlgorithm::Thomas,
-        },
-        Some("andoyer") => LogicalType::Geography {
-            algorithm: EdgeInterpolationAlgorithm::Andoyer,
-        },
-        Some("karney") => LogicalType::Geography {
-            algorithm: EdgeInterpolationAlgorithm::Karney,
-        },
-        Some(other) => {
-            return Err(make_incompat(format!(
-                "unsupported geoarrow.wkb edge interpolation `{other}`"
-            )));
-        }
-    };
-
-    Ok((logical, crs))
-}
-
-fn skip_ws(bytes: &[u8], pos: &mut usize, end: usize) {
-    while *pos < end && matches!(bytes[*pos], b' ' | b'\t' | b'\r' | b'\n') {
-        *pos += 1;
-    }
-}
-
-fn parse_json_string(bytes: &[u8], pos: &mut usize, end: usize) -> Option<String> {
-    if *pos >= end || bytes[*pos] != b'"' {
-        return None;
-    }
-    *pos += 1;
-    let mut out = String::new();
-    while *pos < end {
-        let b = bytes[*pos];
-        *pos += 1;
-        match b {
-            b'"' => return Some(out),
-            b'\\' => {
-                if *pos >= end {
-                    return None;
-                }
-                let esc = bytes[*pos];
-                *pos += 1;
-                match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'b' => out.push('\u{0008}'),
-                    b'f' => out.push('\u{000C}'),
-                    b'u' => {
-                        if *pos + 4 > end {
-                            return None;
-                        }
-                        let hex = std::str::from_utf8(&bytes[*pos..*pos + 4]).ok()?;
-                        let code = u32::from_str_radix(hex, 16).ok()?;
-                        *pos += 4;
-                        out.push(char::from_u32(code)?);
-                    }
-                    _ => return None,
-                }
-            }
-            _ => {
-                // Copy UTF-8 scalar cleanly.
-                let start = *pos - 1;
-                let rest = std::str::from_utf8(&bytes[start..end]).ok()?;
-                let ch = rest.chars().next()?;
-                out.push(ch);
-                *pos = start + ch.len_utf8();
-            }
-        }
-    }
-    None
-}
-
-fn parse_json_value<'a>(bytes: &'a [u8], pos: &mut usize, end: usize) -> Option<&'a str> {
-    if *pos >= end {
-        return None;
-    }
-    let start = *pos;
-    match bytes[*pos] {
-        b'"' => {
-            drop(parse_json_string(bytes, pos, end)?);
-        }
-        b'{' | b'[' => {
-            let mut depth = 0_usize;
-            let mut in_str = false;
-            let mut escaped = false;
-            while *pos < end {
-                let b = bytes[*pos];
-                *pos += 1;
-                if in_str {
-                    if escaped {
-                        escaped = false;
-                    } else if b == b'\\' {
-                        escaped = true;
-                    } else if b == b'"' {
-                        in_str = false;
-                    }
-                } else {
-                    match b {
-                        b'"' => in_str = true,
-                        b'{' | b'[' => {
-                            depth += 1;
-                            if depth > 64 {
-                                return None;
-                            }
-                        }
-                        b'}' | b']' => {
-                            depth = depth.checked_sub(1)?;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            if depth != 0 {
-                return None;
-            }
-        }
-        _ => {
-            while *pos < end && !matches!(bytes[*pos], b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n') {
-                *pos += 1;
-            }
-        }
-    }
-    std::str::from_utf8(&bytes[start..*pos]).ok()
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
     use arrow_schema::Fields;
+    use parkay::types::EdgeInterpolationAlgorithm;
 
     use super::*;
 

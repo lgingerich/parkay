@@ -16,8 +16,6 @@ pub use cipher::{
     sign_plaintext_footer, verify_plaintext_footer_signature,
 };
 pub use column::{ColumnDecryptor, ColumnEncryptor, GCM_FRAME_OVERHEAD, PageAad};
-pub use properties::{
-    ColumnEncryptionProperties, FileDecryptionProperties, FileEncryptionProperties, KeyRetriever,
-};
+pub use properties::{FileDecryptionProperties, FileEncryptionProperties, KeyRetriever};
 
 pub use crate::errors::CryptoError;

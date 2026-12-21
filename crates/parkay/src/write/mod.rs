@@ -20,6 +20,7 @@ mod stats;
 
 pub use crate::errors::WriteError;
 pub use crate::page::{BrotliLevel, Compression, Compressors, GzipLevel, ZstdLevel};
+pub use crate::types::SortingColumn;
 pub use column::{ChunkBuffer, ColumnWriter, FinishedChunk, FinishedChunkMeta};
 #[cfg(feature = "encryption")]
 pub use file::PARQUET_ENCRYPTED_MAGIC;
@@ -33,6 +34,6 @@ pub use options::{
     ColumnWriterOptions, CompatibilityProfile, DATA_PAGE_ROW_COUNT_LIMIT_DEFAULT,
     DATA_PAGE_SIZE_TARGET_DEFAULT, DICTIONARY_ENTRY_COUNT_LIMIT_DEFAULT,
     DICTIONARY_PAGE_SIZE_LIMIT_DEFAULT, EncodingPolicy, PageVersion,
-    ROW_GROUP_ROW_COUNT_LIMIT_DEFAULT, ROW_GROUP_SIZE_TARGET_DEFAULT,
-    STATISTICS_TRUNCATE_LENGTH_DEFAULT, SortingColumn, StatisticsLevel, WriterOptions,
+    ROW_GROUP_ROW_COUNT_LIMIT_DEFAULT, STATISTICS_TRUNCATE_LENGTH_DEFAULT, StatisticsLevel,
+    WriterOptions,
 };

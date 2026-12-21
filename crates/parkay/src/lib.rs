@@ -174,7 +174,6 @@ const _: () = {
         movable_and_shareable::<crypto::FileAad>();
         movable_and_shareable::<crypto::ColumnDecryptor>();
         movable_and_shareable::<crypto::ColumnEncryptor>();
-        movable_and_shareable::<crypto::ColumnEncryptionProperties>();
         movable_and_shareable::<crypto::FileDecryptionProperties>();
         movable_and_shareable::<crypto::FileEncryptionProperties>();
         movable_and_shareable::<errors::CryptoError>();

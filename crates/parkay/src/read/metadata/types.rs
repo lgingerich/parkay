@@ -338,34 +338,6 @@ impl BloomFilterLocation {
     }
 }
 
-/// Sort order of one leaf column within a row group.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SortingColumn {
-    pub(super) column_index: u32,
-    pub(super) descending: bool,
-    pub(super) nulls_first: bool,
-}
-
-impl SortingColumn {
-    /// The ordinal position of the leaf column in the row group.
-    #[must_use]
-    pub const fn column_index(&self) -> u32 {
-        self.column_index
-    }
-
-    /// Whether the column is sorted in descending order.
-    #[must_use]
-    pub const fn descending(&self) -> bool {
-        self.descending
-    }
-
-    /// Whether nulls come before non-null values (`false` means nulls come last).
-    #[must_use]
-    pub const fn nulls_first(&self) -> bool {
-        self.nulls_first
-    }
-}
-
 /// A run of entries in a [`ChunkFacts`](super::ChunkFacts) slab, by starting index and
 /// count.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

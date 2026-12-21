@@ -8,7 +8,7 @@ use crate::errors::WriteError;
 use crate::limits::Limits;
 use crate::page::{Compression, ZstdLevel};
 use crate::schema::Schema;
-use crate::types::{Encoding, PhysicalType};
+use crate::types::{Encoding, PhysicalType, SortingColumn};
 
 /// Default target uncompressed data page size (`1 MiB`).
 pub const DATA_PAGE_SIZE_TARGET_DEFAULT: u32 = 1024 * 1024;
@@ -20,8 +20,6 @@ pub const DICTIONARY_PAGE_SIZE_LIMIT_DEFAULT: u32 = 1024 * 1024;
 pub const DICTIONARY_ENTRY_COUNT_LIMIT_DEFAULT: u32 = 65_536;
 /// Default target maximum rows per row group (`1,000,000`).
 pub const ROW_GROUP_ROW_COUNT_LIMIT_DEFAULT: u64 = 1_000_000;
-/// Default target encoded uncompressed bytes per row group (`128 MiB`).
-pub const ROW_GROUP_SIZE_TARGET_DEFAULT: u64 = 128 * 1024 * 1024;
 /// Default statistics min/max truncation length in bytes (`64`).
 pub const STATISTICS_TRUNCATE_LENGTH_DEFAULT: u32 = 64;
 /// Default Bloom filter target false-positive probability (`0.05`).
@@ -159,17 +157,6 @@ impl BloomFilterOptions {
     pub const fn ndv(self) -> Option<u64> {
         self.ndv
     }
-}
-
-/// One column in a row group's `RowGroup.sorting_columns` metadata.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SortingColumn {
-    /// Zero-based leaf column index.
-    pub column_idx: u32,
-    /// `true` if sorted descending, `false` if ascending.
-    pub descending: bool,
-    /// `true` if nulls sort before non-null values.
-    pub nulls_first: bool,
 }
 
 /// Optional override for a nullable setting in [`ColumnWriterOptions`].
@@ -429,7 +416,7 @@ pub struct WriterOptions {
     data_page_size_target: u32,
     data_page_row_count_limit: u32,
     row_group_row_count_limit: u64,
-    row_group_size_target: u64,
+    row_group_size_target: Option<u64>,
     write_checksums: bool,
     statistics_level: StatisticsLevel,
     statistics_truncate_length: Option<u32>,
@@ -479,7 +466,7 @@ impl WriterOptions {
             data_page_size_target: DATA_PAGE_SIZE_TARGET_DEFAULT,
             data_page_row_count_limit: DATA_PAGE_ROW_COUNT_LIMIT_DEFAULT,
             row_group_row_count_limit: ROW_GROUP_ROW_COUNT_LIMIT_DEFAULT,
-            row_group_size_target: ROW_GROUP_SIZE_TARGET_DEFAULT,
+            row_group_size_target: None,
             write_checksums: true,
             statistics_level: StatisticsLevel::Page,
             statistics_truncate_length: Some(STATISTICS_TRUNCATE_LENGTH_DEFAULT),
@@ -566,9 +553,10 @@ impl WriterOptions {
         self
     }
 
-    /// Sets the target encoded uncompressed bytes per row group (default `128 MiB`).
+    /// Sets an optional target uncompressed byte size per row group (`None` disables byte-based
+    /// flushing so only [`Self::row_group_row_count_limit`] bounds row groups).
     #[must_use]
-    pub const fn with_row_group_size_target(mut self, target: u64) -> Self {
+    pub const fn with_row_group_size_target(mut self, target: Option<u64>) -> Self {
         self.row_group_size_target = target;
         self
     }
@@ -684,9 +672,9 @@ impl WriterOptions {
         self.row_group_row_count_limit
     }
 
-    /// Configured target uncompressed bytes per row group.
+    /// Configured optional target uncompressed bytes per row group.
     #[must_use]
-    pub const fn row_group_size_target(&self) -> u64 {
+    pub const fn row_group_size_target(&self) -> Option<u64> {
         self.row_group_size_target
     }
 
@@ -744,13 +732,7 @@ impl WriterOptions {
         if !self.column_overrides_by_path.is_empty()
             && let Some(node) = schema.column(column_index)
         {
-            let mut path = Vec::new();
-            let mut cur = node;
-            while let Some(parent) = cur.parent() {
-                path.push(cur.name().to_owned());
-                cur = parent;
-            }
-            path.reverse();
+            let path: Vec<String> = node.path().into_iter().map(str::to_owned).collect();
             if let Some(ov) = self.column_overrides_by_path.get(&path) {
                 apply_override(&mut out, ov);
             }

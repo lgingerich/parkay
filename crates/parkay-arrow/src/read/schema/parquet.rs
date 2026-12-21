@@ -16,9 +16,7 @@ use parkay::types::{
 
 use super::{ArrowSchemaOptions, SCHEMA_DEPTH_MAX};
 use crate::ArrowError;
-
-/// Arrow field metadata key preserving Parquet's numeric `field_id` (matches `arrow-rs`).
-const PARQUET_FIELD_ID_META_KEY: &str = "PARQUET:field_id";
+use crate::schema::PARQUET_FIELD_ID_META_KEY;
 
 /// Canonical Arrow extension type metadata keys.
 const ARROW_EXTENSION_NAME_KEY: &str = "ARROW:extension:name";
