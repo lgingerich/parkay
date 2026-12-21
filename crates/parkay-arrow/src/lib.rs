@@ -1,8 +1,10 @@
-//! Zero-copy Apache Arrow adapter for [`parkay`].
+//! Zero-copy Apache Arrow reader and writer adapter for [`parkay`].
 //!
 //! `parkay-arrow` builds Apache Arrow [`RecordBatch`](arrow_array::RecordBatch) values
 //! directly on top of [`parkay`]'s sans-I/O column reader without copying decoded value,
-//! offset, view, or validity buffers.
+//! offset, view, or validity buffers, and encodes Arrow batches into Parquet via
+//! [`ArrowWriter`], [`AsyncArrowWriter`] (`async` feature), and sans-I/O
+//! [`ArrowPushEncoder`] (zero `unsafe` on the write path).
 //!
 //! # Quick Start
 //!

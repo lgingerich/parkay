@@ -1,8 +1,9 @@
 //! Apache `DataFusion` integration for [`parkay`] and [`parkay_arrow`].
 //!
-//! `parkay-datafusion` plugs Parkay's zero-copy asynchronous Parquet reader into
+//! `parkay-datafusion` plugs Parkay's zero-copy asynchronous Parquet reader and writer into
 //! `DataFusion`'s [`FileFormat`](datafusion_datasource::file_format::FileFormat),
-//! [`FileSource`](datafusion_datasource::file::FileSource), and
+//! [`FileSource`](datafusion_datasource::file::FileSource),
+//! [`FileSink`](datafusion_datasource::file_sink_config::FileSink), and
 //! [`TableProvider`](datafusion_catalog::TableProvider) traits with zero runtime
 //! dependency on `arrow-rs`'s `parquet` crate.
 //!
@@ -14,12 +15,16 @@
 //! - [`ParkayFormat`][] / [`ParkayFormatFactory`][]:
 //!   [`FileFormat`](datafusion_datasource::file_format::FileFormat) and
 //!   [`FileFormatFactory`](datafusion_datasource::file_format::FileFormatFactory)
-//!   implementations for schema/statistics inference, SQL `CREATE EXTERNAL TABLE`, and
-//!   physical plan construction.
+//!   implementations for schema/statistics inference, SQL `CREATE EXTERNAL TABLE`, `COPY TO`,
+//!   `INSERT INTO`, and physical plan construction.
 //! - [`ParkaySource`][]: [`FileSource`](datafusion_datasource::file::FileSource)
 //!   implementation supporting native `Morselizer` I/O, nested struct projection pruning,
 //!   virtual `file_row_index()` columns, static & dynamic filter pushdown, reverse
 //!   row-group sort pushdown, byte-range repartitioning, and two-phase lazy column fetching.
+//! - [`ParkaySink`][] / [`ObjectStoreWriter`][]:
+//!   [`FileSink`](datafusion_datasource::file_sink_config::FileSink) and pipelined multipart
+//!   [`AsyncFileWriter`](parkay_arrow::AsyncFileWriter) adapter for writing Parquet files to
+//!   [`object_store::ObjectStore`].
 //! - [`ParkayAccessPlan`][] / [`RowGroupAccess`][]: External row-group and row-range
 //!   selection plans attachable to `PartitionedFile::extensions`.
 //! - [`ParkayFileReaderFactory`][] / [`DefaultParkayFileReaderFactory`][] /

@@ -1,8 +1,9 @@
 //! Parquet Modular Encryption primitives (Layer 1, behind the `encryption` feature).
 //!
-//! Provides AES-GCM-V1 and AES-GCM-CTR-V1 decryption across 128-, 192-, and 256-bit keys,
-//! Parquet AAD construction, plaintext-footer signature verification, and caller-supplied
-//! [`FileDecryptionProperties`]. Imports nothing above Layer 0.
+//! Provides AES-GCM-V1 and AES-GCM-CTR-V1 decryption and encryption across 128-, 192-, and
+//! 256-bit keys, Parquet AAD construction, plaintext-footer signing and verification, and
+//! caller-supplied [`FileDecryptionProperties`] / [`FileEncryptionProperties`]. Imports
+//! nothing above Layer 0.
 
 mod aad;
 mod cipher;

@@ -79,33 +79,40 @@ Rates are reported in **input (uncompressed logical) bytes per second**, paired 
 
 ---
 
-## Measured baseline (2026-12-20, Apple Silicon, `bench` profile)
+## Measured results (2026-12-20, Apple Silicon, `bench` profile, matched `Zstd(3)`)
+
+Paired Criterion runs comparing `pre-opt` (post-cleanup baseline `35c3c52`) vs post-optimization (`a509269`) against `arrow-rs` `parquet` 60.2 with matched `Zstd(3)` on all compressed benchmarks (`--warm-up-time 1 --measurement-time 2 --sample-size 20`).
 
 ### Core writer (`crates/parkay/benches/writer.rs`, 100,000 rows/chunk)
 
-| Benchmark | Parkay | `arrow-rs` (`parquet` 60.2) | Notes |
-|---|---:|---:|---|
-| `write_i64_plain_uncompressed` | **11.94 GiB/s** (`62.4 µs`) | 9.44 GiB/s (`78.9 µs`) | **1.27× faster**; both `V1`, `Uncompressed`, `PLAIN`, `Page` stats; Parkay also emits CRC-32 + `SizeStatistics` |
-| `write_string_dict_zstd` | **1.14 GiB/s** (`1.63 ms`) | 964.7 MiB/s (`1.98 ms`) | **1.18× faster** even though Parkay uses `Zstd(3)` + CRC-32 vs `arrow-rs` `ZstdLevel::default()` (`Zstd(1)`) |
-| `write_i64_delta_zstd` | 2.75 GiB/s (`271 µs`) | 3.07 GiB/s (`243 µs`) | Parkay runs `Auto` selector + `Zstd(3)` + CRC-32; `arrow-rs` runs explicit `DELTA_BINARY_PACKED` + `Zstd(1)` |
-| `write_f64_telemetry_zstd` (`Compact` ALP) | 835.9 MiB/s (`913 µs`) | — | Parkay `Compact` (`ALP` + `Zstd(3)` + CRC-32); compresses 2-decimal telemetry substantially smaller than BSS |
-| `write_f64_telemetry_zstd` (`Modern` BSS) | 995.0 MiB/s (`767 µs`) | 1.91 GiB/s (`390 µs`) | Parkay `Zstd(3)` + `Auto` + CRC-32 vs `arrow-rs` explicit `BSS` + `Zstd(1)` |
+| Benchmark | `pre-opt` (`35c3c52`) | Optimized (`a509269`) | Delta | `arrow-rs` 60.2 (matched) | Parkay vs `arrow-rs` |
+|---|---:|---:|---:|---:|---:|
+| `write_i64_plain_uncompressed` | 61.32 µs (`12.15 GiB/s`) | **61.57 µs (`12.10 GiB/s`)** | +0.6% (noise) | 78.07 µs (`9.54 GiB/s`) | **1.27× faster** |
+| `write_string_dict_zstd` | 1.522 ms (`1.22 GiB/s`) | **1.140 ms (`1.63 GiB/s`)** | **−25.1% (+33.6%)** | 1.986 ms (`960 MiB/s`) | **1.74× faster** |
+| `write_i64_delta_zstd` (`Auto` vs explicit) | 269.5 µs (`2.77 GiB/s`) | **224.1 µs (`3.32 GiB/s`)** | **−16.3% (+19.5%)** | 213.5 µs (`3.49 GiB/s`) | 0.95× *(Parkay runs `Auto` selector + CRC-32)* |
+| `write_f64_telemetry_zstd` (`Modern` BSS) | 723.4 µs (`1.03 GiB/s`) | **350.5 µs (`2.13 GiB/s`)** | **−51.9% (+107.9%)** | 420.3 µs (`1.77 GiB/s`) | **1.20× faster** |
+| `write_f64_telemetry_zstd` (`Compact` ALP) | 876.5 µs (`871 MiB/s`) | **496.3 µs (`1.50 GiB/s`)** | **−43.5% (+76.9%)** | — | Parkay `Compact` (`Auto` ALP/BSS + `Zstd(3)` + CRC-32) |
 
 ### Arrow writer (`crates/parkay-arrow/benches/arrow_write.rs`, matched `Zstd(3)` + `V2` + `Page` stats)
 
-| Benchmark | Parkay (`Modern`, `Zstd(3)`) | `arrow-rs` (`V2`, `Zstd(3)`) | Ratio | Notes |
-|---|---:|---:|---:|---|
-| `arrow_write_numeric_zstd3` | **814.3 MiB/s** | 422.3 MiB/s | **1.93× faster** | Zero-copy flat fixed-width ingest + `Auto` selector + V2 backoff |
-| `arrow_write_string_view_zstd3` | **1.71 GiB/s** | 1.41 GiB/s | **1.22× faster** | Zero-copy `StringView` (`ValuesInput::ByteView`) + geometric dictionary slabs |
-| `arrow_write_nested_list_struct_zstd3` | 478.1 MiB/s | 667.1 MiB/s | 0.72× | Parkay also emits CRC-32 + `SizeStatistics` + `ColumnIndex` level histograms + `Auto` selector; future profiling target if nested write shows up in ClickBench/TPC-H |
+| Benchmark | `pre-opt` (`35c3c52`) | Optimized (`a509269`) | Delta | `arrow-rs` 60.2 (`V2`, `Zstd(3)`) | Parkay vs `arrow-rs` |
+|---|---:|---:|---:|---:|---:|
+| `arrow_write_numeric_zstd3` | 2.284 ms (`841 MiB/s`) | **1.225 ms (`1.53 GiB/s`)** | **−46.2% (+86.0%)** | 4.549 ms (`422 MiB/s`) | **3.71× faster** |
+| `arrow_write_string_view_zstd3` | 4.416 ms (`1.75 GiB/s`) | **3.789 ms (`2.04 GiB/s`)** | **−14.3% (+16.7%)** | 5.492 ms (`1.41 GiB/s`) | **1.45× faster** |
+| `arrow_write_nested_list_struct_zstd3` | 2.907 ms (`477 MiB/s`) | **1.442 ms (`962 MiB/s`)** | **−50.3% (+101.2%)** | 2.082 ms (`666 MiB/s`) | **1.44× faster** |
 
-### Complexity rent & follow-up opportunities
+### Optimizations kept, complexity rent, and pruned experiments
 
-- **Zero hidden complexity debt:** Every layer boundary (`Common` / `read/` / `write/`) is mechanically checked across all 3 crates by `xtask/src/layers.rs`; `parkay`, `parkay-datafusion`, and `parkay-arrow::write` carry `#![deny(unsafe_code)]`.
-- **Follow-up tuning (only when end-to-end profiles justify it):**
-  - Match `Zstd(3)` explicitly in `benches/writer.rs` for `arrow-rs` (`ZstdLevel::try_new(3)`) and add wide-table / encrypted benchmarks.
-  - Profile `arrow_write_nested_list_struct_zstd3` vs `arrow-rs` to see whether the gap is `Auto` selector sampling + `SizeStatistics` histograms vs Dremel level generation.
-  - Measure full ClickBench / TPC-H end-to-end write throughput and compressed file sizes in `../columnar-bench`.
+- **Kept (high payoff, low complexity, all safe Rust):**
+  - **Branchless float slice stats (`write/stats/mod.rs`):** Removing per-element `if v.is_nan()` / `has_non_nan` branches let LLVM auto-vectorize `fmin`/`fmax` + NaN counts (−51.9% on `write_f64_telemetry_zstd/parkay_modern_bss`, −46.2% on `arrow_write_numeric_zstd3`, net fewer lines).
+  - **Page-flush dictionary stats (`record_page_dict_ids`):** Eliminated per-row `stats.update_dict_id` calls from all flat/nested dict loops, scanning `&page_dict_ids` once per page flush with exact NaN occurrence counting only when a float page actually contains NaNs (−25.1% on `write_string_dict_zstd`, −14.3% on `arrow_write_string_view_zstd3`).
+  - **Pre-downcast nested Dremel extraction + SWAR `RleEncoder::push_slice_u8` + chunked nested/flat `ColumnWriter` loops:** Eliminated per-row `downcast_ref`, per-row `def_level_encoder.push`, and per-row `should_flush_page()` (−50.3% on `arrow_write_nested_list_struct_zstd3`, swinging from 0.72× to **1.44×** faster than `arrow-rs`).
+  - **Zero-copy `ArrowWriter` `RowGroupSink` flush + zero-staging V1 plaintext framing + `Zstd` `CCtx` reset guard + `ByteView` stack `[&[u8]; 16]` fast path.**
+  - **Encoder kernels:** 4×4/8×8 register-blocked `BYTE_STREAM_SPLIT` transposes, single-pass `DELTA_BINARY_PACKED` block computation + stack `pack_miniblock_u32/u64` (−16.3% on `write_i64_delta_zstd`), and branch-and-bound `ALP` sampling + hoisted vector scratch (−43.5% on `write_f64_telemetry_zstd/parkay_compact_alp`).
+- **Pruned after measurement (rejected):**
+  - **Dedicated `zstd_probe: Option<CCtx>` in `Compressors`:** Regressed `arrow_write_numeric_zstd3` by **+10.5%** because per-file writers allocated/freed two `CCtx` instances instead of one. Replaced by guarding `ResetDirective::SessionAndParameters` to `*last_level >= 10 && target_level < *last_level` on the single `CCtx`.
+  - **Manual 4-way unroll of integer slice stats (`update_slice_i32/u32/i64/u64`):** Regressed `write_i64_plain_uncompressed` by **+8.7%** (+5.1 µs) by preventing LLVM NEON auto-vectorization; reverted to simple 1-variable loops (which also beat 4-way unroll on floats by ~6 µs).
+- **Follow-up validation:** Measure full ClickBench / TPC-H end-to-end write throughput and compressed file sizes in `../columnar-bench`.
 
 ---
 

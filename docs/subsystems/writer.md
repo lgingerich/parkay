@@ -22,7 +22,7 @@ crates/parkay/src/
 │   ├── Layer 0: types.rs, limits.rs, errors/
 │   ├── Layer 1: primitives/   # varint (R+W), bitpack (unpack+pack), bitmap, float16, spread, bytes
 │   │            thrift/       # CompactReader + CompactWriter, shared wire/types/errors
-│   │            crypto/       # AAD, AesKey, CipherMode (decrypt + future encrypt)
+│   │            crypto/       # AAD, AesKey, CipherMode, FileDecryption/FileEncryptionProperties, ColumnDecryptor/Encryptor
 │   │            variant/      # Variant v1 decode + encode (already bidirectional)
 │   └── Layer 2: schema/       # Schema, Node, SchemaBuilder, SchemaElement wire decode+encode
 │                order.rs      # Canonical Parquet value ordering (ValueOrder & comparators)
@@ -43,26 +43,26 @@ crates/parkay/src/
         ├── mod.rs             # Public writer API surface & `Compressors` re-export
         ├── options.rs         # WriterOptions, ColumnWriterOptions, CompatibilityProfile, EncodingPolicy
         ├── input.rs           # ColumnInput, ValuesInput, ValidityInput, BitSlice, DictionaryValuesInput
-        ├── stats.rs           # Page/chunk min/max/null/NaN/±0.0, UTF-8/binary truncation, WKB bbox
+        ├── stats/             # mod.rs, geospatial.rs, truncate.rs: page/chunk stats, UTF-8/binary truncation, WKB bbox
         ├── dictionary.rs      # Hash table, geometric slabs, adjacent cache, two-stage abandonment
         ├── selector.rs        # Dual-bounded compressed/uncompressed sampling selector
         ├── levels.rs          # Dremel (rep, def) validation, record-boundary tracking, histograms
-        ├── column.rs          # ColumnWriter, ChunkBuffer, FinishedChunk, FinishedChunkMeta
+        ├── column/            # mod.rs, flat.rs, nested.rs, flush.rs: ColumnWriter, ChunkBuffer, FinishedChunk
         └── file.rs            # FileWriter, RowGroupWriter, FileMetaData/tail Thrift encoders
 
 crates/parkay-arrow/src/
-├── COMMON: schema/ (ipc.rs decoupled from Metadata, write.rs arrow_to_parquet_schema, shared keys),
+├── COMMON: schema/ (mod.rs, ipc.rs decoupled from Metadata, write.rs arrow_to_parquet_schema, geoarrow.rs),
 │           error.rs, variant.rs
 ├── READ:   read/ (schema/ ArrowSchemaPlan/merge/parquet/Projection/DictionaryPolicy, unchecked.rs,
 │                  reader/, async_reader/, decoder/, filter/, array/, selection.rs, metrics.rs)
 └── WRITE:  write/ (writer.rs, async_writer.rs AsyncFileWriter, push.rs ArrowPushEncoder,
-                    array/ Arrow-to-ColumnInput + level gen, metrics.rs)
+                    array.rs Arrow-to-ColumnInput + depth-bounded Dremel extraction, metrics.rs)
 
 crates/parkay-datafusion/src/
 ├── COMMON:       options.rs (read + write TableParquetOptions, column_specific_options, kv metadata)
 ├── READ:         read/ (source.rs, reader.rs, morsel.rs, projection.rs, pruning.rs, filter.rs,
 │                        coercion.rs, access_plan.rs, virtual_column.rs, stats.rs, metrics.rs)
-├── WRITE:        write/ (sink.rs ParkaySink, writer.rs ObjectStoreWriter, metrics.rs)
+├── WRITE:        write/ (sink.rs ParkaySink, writer.rs pipelined ObjectStoreWriter)
 └── ORCHESTRATOR: format.rs (ParkayFormat/Factory -> read + write), table.rs
 ```
 
@@ -166,7 +166,7 @@ On disk, Parquet requires `[DictPage][DataPage 0][DataPage 1]...` (`dictionary_p
 - **`src/types.rs`:** Add `pub(crate) const fn to_code(self) -> i32` on `PhysicalType`, `Repetition`, `EdgeInterpolationAlgorithm`, `CompressionCodec`, `Encoding`, `PageType`, and `BoundaryOrder`, with `const _: () = assert!(...)` round-trip proofs against `from_code`. Add `Encodings::insert(&mut self, encoding: Encoding)` and `Encodings::iter(self)`.
 - **`src/errors/writer.rs`:** Public Layer 0 error types re-exported from `errors`, `write`, and `schema`:
   - `SchemaBuildError`: empty root / empty group, duplicate sibling field names (if disallowed), invalid repetition/physical/logical combination, missing/zero `type_length` on `FIXED_LEN_BYTE_ARRAY`, `type_length` set on non-FLBA, invalid decimal `precision`/`scale` for physical type, depth `> u8::MAX` (`255`) or exceeding `Limits::schema_depth_max`, definition/repetition level `> u8::MAX`.
-  - `WriteError`: input contract errors (`InputLengthMismatch`, `MissingValidity`, `UnexpectedValidity`, `MissingLevels`, `UnexpectedLevels`, `LevelOutOfRange`, `InvalidLevels`, `InvalidOffsets`, `InvalidView`, `InvalidUtf8`, `DecimalOutOfRange`, `DictionaryIndexOutOfRange`, `ColumnCountMismatch`, `ColumnOrderMismatch`, `RowCountMismatch`, `EmptyRowGroup`), codec/feature errors (`UnsupportedCodec`, `CompressionFailed`, `InvalidOption`), format wire-limit overflows (`PageTooLarge`, `FooterTooLarge`, `RowGroupTooLarge`, `OffsetOverflow`), and lifecycle errors (`FileAlreadyFinished`, `ChunkNotStarted`, `ChunkAlreadyStarted`).
+  - `WriteError`: input contract errors (`InputLengthMismatch`, `MissingValidity`, `UnexpectedValidity`, `MissingLevels`, `UnexpectedLevels`, `LevelOutOfRange`, `InvalidLevels`, `InvalidOffsets`, `InvalidView`, `InvalidUtf8`, `DecimalOutOfRange`, `DictionaryIndexOutOfRange`, `ColumnCountMismatch`, `ColumnOrderMismatch`, `RowCountMismatch`, `EmptyRowGroup`), codec/feature errors (`UnsupportedCodec`, `CompressionFailed`, `InvalidOption`), format wire-limit overflows (`PageTooLarge`, `FooterTooLarge`, `RowGroupTooLarge`, `OffsetOverflow`), and lifecycle errors (`ChunkNotStarted`, `ChunkAlreadyStarted`). (`FileWriter::finish(self)` consumes `self` by value, making double-finish unrepresentable at compile time.)
 
 ### Layer 1: Primitives & Thrift Writer (`src/primitives/`, `src/thrift/writer.rs`)
 
@@ -232,9 +232,9 @@ Isolated sibling modules with zero Arrow knowledge, zero `simdutf8`, and zero st
        - Handles arbitrary `bit_offset & 7 != 0` via 9-byte shifted loads (matching `encoding/rle/bit.rs`), carries `(pending_bits: u8, pending_count: u8)` across multi-batch calls (zero-padding only in `finish()`), and masks dirty tail bits above `rem`.
      - **`RLE` `BOOLEAN` framing:** Always writes the **4-byte LE byte-length prefix** `[rle_byte_len: u32 LE][rle_stream]` in **both V1 and V2 pages** (matching `rle_boolean.rs`).
 2. **`encoding/plain.rs`:** Fixed-width `extend_from_slice`; `BOOLEAN` shifted bit copy; `BYTE_ARRAY` `[len: u32 LE][bytes]`.
-3. **`encoding/byte_stream_split.rs`:** Blocked stack transpose (`BLOCK = 64` or `128`) for widths `2, 4, 8, 16` + general `W`.
+3. **`encoding/byte_stream_split.rs`:** 4×4 and 8×8 register-blocked byte-matrix transposes for widths `4` and `8`, blocked stack transposes (`BLOCK = 64`) for widths `2` and `16`, and general `W`.
 4. **`encoding/delta_binary_packed.rs`:**
-   - Native-width `DeltaEncoder32` (`i32`) and `DeltaEncoder64` (`i64`), default `block_size = 128`, `miniblocks_per_block = 4` (32 values/miniblock).
+   - Native-width `INT32` and `INT64` encoders with `block_size = 128`, `miniblocks_per_block = 4` (32 values/miniblock), single-pass relative-delta block computation, and zero-fill-free stack miniblock bit-packing (`pack_miniblock_u32`/`pack_miniblock_u64`).
    - Wrapping delta arithmetic: `delta = val[i].wrapping_sub(val[i - 1])`; `min_delta` in native signed `i32`/`i64`; unsigned relative delta `delta.wrapping_sub(min_delta).cast_unsigned()` (`u32`/`u64`) to prevent signed overflow.
    - Edge cases: `count == 0` -> 4-varint header (`[128, 4, 0, 0]`) or empty slice; `count == 1` -> 4-varint header ONLY (0 blocks); partial last block emits all `miniblocks_per_block` bit-width bytes (`0` for unused trailing miniblocks), zero-pads only the final active miniblock, and writes 0 bytes for unused trailing miniblocks. Width-0 constant-delta miniblocks emit 0 bytes.
 5. **`encoding/delta_length_byte_array.rs` & `encoding/delta_byte_array/`:**
@@ -417,11 +417,11 @@ pub struct ColumnInput<'a> {
      - `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`: must beat `PLAIN` by **≥ 15%** (offsetting slower reader decode).
   5. Lock the winner for the row group (except `ALP`, which retains its per-page fallback escape hatch).
 
-#### Statistics accumulator (`src/write/stats.rs`, Step 11b)
+#### Statistics accumulator (`src/write/stats/`, Step 11b)
 Guarantees 100% compliance with `format/parquet.thrift` and [`docs/subsystems/pruning.md`](pruning.md):
 - **Fast paths per type:**
-  - Fixed-width primitives (`INT32`/`INT64`/`FLOAT`/`DOUBLE`): direct sequential SIMD-friendly min/max pass over input values (faster than deferred bitset scanning).
-  - `BYTE_ARRAY` / `FLBA` dictionary pages: `page_seen` bitset checked **during ingest** (`!page_seen.test_and_set(id)` -> compare value while hot in L1 from hash lookup, store only `page_min_id`/`page_max_id` with zero byte copies until page flush; clear only `words[0..=(max_id_seen >> 6)]`). Chunk stats fold page extremes (or scan dictionary once).
+  - Fixed-width primitives (`INT32`/`INT64`/`FLOAT`/`DOUBLE`): direct branchless sequential SIMD-friendly min/max pass over input slices (auto-vectorized by LLVM).
+  - Dictionary pages: `record_page_dict_ids` runs once at page flush (or page-0 abandonment) over `&page_dict_ids` using a reusable `page_seen` bitset (zero per-row stats work during dictionary ingest, zero `memcmp` on repeats, zero byte copies until page flush; NaN occurrence scan only runs if a float page actually saw a NaN entry). Chunk stats fold page extremes.
 - **Float exactness (`FLOAT`, `DOUBLE`, `FLOAT16`):**
   - Always count and emit `nan_count` (even `0`). Exclude `NaN` from `min_value`/`max_value` under `TypeDefined`.
   - Canonicalize `min == +0.0 -> -0.0` and `max == -0.0 -> +0.0`.
@@ -447,8 +447,8 @@ Guarantees 100% compliance with `format/parquet.thrift` and [`docs/subsystems/pr
 | `page_size_max` (`Limits`) | `i32::MAX` (~2 GiB) | Hard wire ceiling (allows oversized single giant records to succeed cleanly) |
 | `dictionary_page_size_limit` | `1 MiB` | Caps dictionary page & read-time gather footprint |
 | `dictionary_entry_count_limit` | `65_536` entries | Keeps dictionary codes `<= 16` bits and hash tables `<= 1.5–3 MiB/col` |
-| `row_group_row_count_max` | `1_048_576` rows | Balances compression, parallelism, and pruning |
-| `row_group_size_target` | `128 MiB` encoded uncompressed | Measured on `flushed_uncompressed + open_page + dict_plain` (healthy S3 RGs on compressed data, bounded RAM on wide tables) |
+| `row_group_row_count_limit` | `1_000_000` rows | Balances compression, parallelism, and pruning |
+| `row_group_size_target` | `None` (optional `Option<u64>`, e.g. `128 MiB`) | When set, splits row groups on encoded uncompressed bytes (`flushed_uncompressed + open_page + dict_plain`) |
 | `write_checksums` | `true` | Hardware CRC-32 (`crc32fast`) |
 | `statistics_level` | `StatisticsLevel::Page` (`None` / `Chunk` / `Page`) | Contiguous tail `ColumnIndex` + `OffsetIndex` on by default |
 | `statistics_truncate_length` | `Some(64)` | Row-group `Statistics` min/max cap |
@@ -540,7 +540,7 @@ sink.write_all(&tail)?;
     - Metadata & extensions: propagates `"PARQUET:field_id"` into `SchemaElement.field_id`; strictly validates canonical extension types (`"arrow.uuid"` on `FixedSizeBinary(16)`, `"arrow.json"` on UTF-8, `"parquet.variant"` on `Struct`, `"geoarrow.wkb"` on binary with safe JSON `"crs"`/`"edges"` parsing); embeds `"ARROW:schema"` IPC message via `arrow-ipc` (`IpcDataGenerator`, works with `default-features = false`) unless disabled.
 - **Sliced & masked nested arrays:**
   - Always applies `array.offset()` when slicing `PrimitiveArray`, `FixedSizeBinaryArray`, `BooleanArray`, `NullBuffer`, `StringArray`/`LargeStringArray` (`offsets[0] > 0`), `ListArray`, `FixedSizeListArray`, `MapArray`, and `StructArray`.
-  - Iterative nested level generator (`SCHEMA_DEPTH_MAX <= 255`) emits `(def_levels, rep_levels)` in bounded chunks (4,096–8,192 entries) into reusable `Vec<u8>`s.
+  - Depth-bounded nested level extractor (`ExtractCtx::walk_range`, strictly bounded by `steps.len() <= u8::MAX = 255`) pre-downcasts containers into `ResolvedStep<'a>`, collapses consecutive non-null `Struct` steps, and tracks contiguous live leaf ranges with zero allocation on the common unmasked path.
   - Detects masked child slots (`FixedSizeList` null rows with `size > 0`, `List`/`Map` null rows with `offsets[i + 1] > offsets[i]`, non-contiguous `ListView`): takes the **zero-copy contiguous fast path** whenever no child slots are skipped, and compacts live leaf slots (or emits contiguous sub-runs) on the slow path so masked garbage never leaks.
 - **Three writer surfaces (mirroring `read/`):**
   1. **`ArrowPushEncoder`** (sans-I/O, mirrors `ParquetPushDecoder`): slices oversized `RecordBatch`es to bounded chunk sizes, exposes `memory_usage_bytes()`, and yields owned `Bytes` chunks on row-group flush / `finish()`.
@@ -551,7 +551,7 @@ sink.write_all(&tail)?;
 - Implement **`FileFormat::create_writer_physical_plan(&self, input, state, conf: FileSinkConfig, order_requirements: Option<LexRequirement>) -> Result<Arc<dyn ExecutionPlan>>`** returning **`DataSinkExec`** wrapping **`ParkaySink`** (which implements DataFusion 56's **`FileSink`** + `DataSink`, getting demuxing, Hive partitioning, and writer-schema projection for free).
 - Retain all DF56 write settings in `ParkayOptions` (from `TableParquetOptions`): `compression`, `writer_version`, `dictionary_enabled`, `dictionary_page_size_limit`, `data_pagesize_limit`, `data_page_row_count_limit`, `max_row_group_size`, `max_row_group_bytes`, `statistics_enabled`, `statistics_truncate_length`, `column_index_truncate_length`, `bloom_filter_on_write`, `bloom_filter_fpp`, `bloom_filter_ndv`, `encoding`, `skip_arrow_metadata`, `created_by`, `write_batch_size`, `write_row_group_number_distinct_values`, `allow_single_file_parallelism`, `maximum_parallel_row_group_writers`, `maximum_buffered_record_batches_per_stream`, `column_specific_options: HashMap<String, ParquetColumnOptions>`, and `key_value_metadata`.
 - Persist `order_requirements` into `RowGroup.sorting_columns`.
-- Stream `Bytes` directly to `object_store::MultipartUpload` via `ObjectStoreWriter: AsyncFileWriter`.
+- Stream `Bytes` directly to `object_store::MultipartUpload` via `ObjectStoreWriter: AsyncFileWriter`, pipelining up to `max_concurrency` (default `4`) concurrent `put_part` requests with clean `abort()` on error.
 
 ---
 
@@ -581,7 +581,7 @@ Stacked on branch `feat/writer` in verified, benchmarked increments (`AGENTS.md`
 |---|---|---|
 | **11.0** | **Common / Read / Write refactor** | Pure zero-behavior-change reorganization across `parkay`, `parkay-arrow`, and `parkay-datafusion`: promote `schema/`, `order.rs`, `convert.rs`, `index/` to Layer 2 Common; move read-only subsystems under `read/` (incl. `parkay-arrow/src/read/unchecked.rs`); generalize `xtask/src/layers.rs` to enforce Common / Read / Write isolation across all 3 crates; update `ARCHITECTURE.md`, tests, benches, examples, and fuzz targets; full `cargo xtask check` green |
 | **11a** | **Foundation & first writer slice** | `types::to_code`, `primitives` varint write & scalar bit-packing, `thrift::CompactWriter` (`list<bool>` `1`/`2`), `SchemaBuilder` + schema/footer encoders (`version = 1`, `file_offset = 0`, `ConvertedType` rules), `page/` `Compressors` (two-scratch, lazy Snappy, cached Gzip, safe Zstd/LZ4) & V1/V2 framing + CRC-32, `encoding/{plain,rle}` (56-group 1-bit fast path, `bit_width = 0`), `write/{options,input,dictionary,column,file}` (owned `ChunkBuffer`, flat required & nullable, `PLAIN` & dict with two-stage abandonment + zero-orphan rule, all physical types + narrow ints & decimals), dual-reader oracle tests, `benches/writer.rs` skeleton |
-| **11b** | **Statistics, page indexes & Bloom filters** | `write/stats.rs` (exact min/max/null/mandatory `nan_count`/±0.0/UTF-8+binary truncation/post-truncation `BoundaryOrder`/all-NaN `ColumnIndex` suppression/dict `page_seen`/WKB `GEOMETRY` bbox + `geospatial_types`), `encoding_stats` (no `count == 0`), `column_orders`, contiguous tail `ColumnIndex` + `OffsetIndex` encoders, memory-bounded foldable `BloomFilterBuilder` (`BufferedHashes` + popcount NDV + raw-byte float hashing + dict fast path + atomic `rg.finish`), pruning soundness oracle tests |
+| **11b** | **Statistics, page indexes & Bloom filters** | `write/stats/` (exact min/max/null/mandatory `nan_count`/±0.0/UTF-8+binary truncation/post-truncation `BoundaryOrder`/all-NaN `ColumnIndex` suppression/page-flush dict `page_seen`/WKB `GEOMETRY` bbox + `geospatial_types`), `encoding_stats` (no `count == 0`), `column_orders`, contiguous tail `ColumnIndex` + `OffsetIndex` encoders, memory-bounded foldable `BloomFilterBuilder` (`BufferedHashes` + popcount NDV + raw-byte float hashing + dict fast path + atomic `rg.finish`), pruning soundness oracle tests |
 | **11c** | **Remaining encodings & byte-budgeted selection** | `BYTE_STREAM_SPLIT`, native-width wrapping `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, `RLE` `BOOLEAN` (4B length prefix V1+V2), `ALP` (2-level sampling + page fallback + exact Parquet 2.14 wire layout), V2 skip-unshrunk + incompressible circuit breaker, `write/selector.rs` dual-bounded output-domain selector & `CompatibilityProfile` presets, throughput & size benchmarks vs `arrow-rs` |
 | **11d** | **Nested writer** | `write/levels.rs` Dremel validator & streaming, record-aligned V2 & V1 pages (oversized single records up to `page_size_max`; auto-suppress page index on V1 mid-row split), repeated `OffsetIndex` row accounting, `SizeStatistics` level histograms, nested oracle + `writer_malformed_input` fuzz target |
 | **11e** | **Arrow & DataFusion writers** | `parkay-arrow::write` (complete Arrow 60.2 type mapping, `"PARQUET:field_id"`, `ARROW:schema`, sliced/masked array handling, `ArrowPushEncoder`, `ArrowWriter`, runtime-agnostic `AsyncFileWriter` + `AsyncArrowWriter`, zero-copy `ByteView`/`Dictionary`, optional parallel column encoding) + `parkay-datafusion::write` (`create_writer_physical_plan`, `ParkaySink: FileSink`, `ObjectStoreWriter`, full DF56 `TableParquetOptions` write parity + `sorting_columns`), `benches/arrow_write.rs` |
