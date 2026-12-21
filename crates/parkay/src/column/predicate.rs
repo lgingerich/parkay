@@ -16,6 +16,8 @@ use super::chunk::CompareOrder;
 use super::layout::StoredForm;
 use super::layout::convert::{convert_decimal_at_128, convert_decimal_at_256, int96_nanoseconds};
 use super::layout::dictionary::DictionaryBuffer;
+#[cfg(feature = "frse")]
+use crate::encoding::frse_codec::FrseFilterOp;
 use crate::encoding::{
     NumericCompareOp, ScalarCompareOp, ValueWidth, WIDTH_EIGHT, WIDTH_FOUR, WIDTH_ONE,
     WIDTH_SIXTEEN, WIDTH_THIRTY_TWO, WIDTH_TWO,
@@ -307,6 +309,80 @@ impl<'a> BytesPredicate<'a> {
                 ignore_ascii_case: false,
             } => Some(needle),
             _ => None,
+        }
+    }
+
+    /// Invokes `run` with the equivalent Layer 2 [`FrseFilterOp`] for compressed-domain
+    /// FRSE page evaluation.
+    #[cfg(feature = "frse")]
+    pub(in crate::column) fn with_frse_filter_op<R>(
+        self,
+        run: impl FnOnce(FrseFilterOp<'_>) -> R,
+    ) -> R {
+        match self.0 {
+            BytesCompare::Eq(v) => run(FrseFilterOp::Eq(v)),
+            BytesCompare::NotEq(v) => run(FrseFilterOp::NotEq(v)),
+            BytesCompare::Lt(v) => run(FrseFilterOp::Lt(v)),
+            BytesCompare::LtEq(v) => run(FrseFilterOp::LtEq(v)),
+            BytesCompare::Gt(v) => run(FrseFilterOp::Gt(v)),
+            BytesCompare::GtEq(v) => run(FrseFilterOp::GtEq(v)),
+            BytesCompare::Between { low, high } => run(FrseFilterOp::Between { low, high }),
+            BytesCompare::In(values) => {
+                const STACK_CAP: usize = 16;
+                if values.len() <= STACK_CAP {
+                    let mut buf: [&[u8]; STACK_CAP] = [&[]; STACK_CAP];
+                    let mut count = 0_usize;
+                    for val in values {
+                        if let Value::ByteArray(bytes) | Value::FixedLenByteArray(bytes) = *val {
+                            buf[count] = bytes;
+                            count += 1;
+                        }
+                    }
+                    run(FrseFilterOp::In(&buf[..count]))
+                } else {
+                    let needles: Vec<&[u8]> = values
+                        .iter()
+                        .filter_map(|val| match *val {
+                            Value::ByteArray(bytes) | Value::FixedLenByteArray(bytes) => {
+                                Some(bytes)
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    run(FrseFilterOp::In(&needles))
+                }
+            }
+            BytesCompare::StartsWith {
+                prefix,
+                ignore_ascii_case,
+            } => run(FrseFilterOp::StartsWith {
+                prefix,
+                ignore_ascii_case,
+            }),
+            BytesCompare::EndsWith {
+                suffix,
+                ignore_ascii_case,
+            } => run(FrseFilterOp::EndsWith {
+                suffix,
+                ignore_ascii_case,
+            }),
+            BytesCompare::Contains {
+                needle,
+                ignore_ascii_case,
+            } => run(FrseFilterOp::Contains {
+                needle,
+                ignore_ascii_case,
+            }),
+            BytesCompare::Like {
+                pattern,
+                ignore_ascii_case,
+            } => run(FrseFilterOp::Like {
+                pattern,
+                ignore_ascii_case,
+            }),
+            BytesCompare::EqIgnoreAsciiCase(v) => run(FrseFilterOp::EqIgnoreAsciiCase(v)),
+            BytesCompare::NotEqIgnoreAsciiCase(v) => run(FrseFilterOp::NotEqIgnoreAsciiCase(v)),
+            BytesCompare::InIgnoreAsciiCase(values) => run(FrseFilterOp::InIgnoreAsciiCase(values)),
         }
     }
 }

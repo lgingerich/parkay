@@ -23,6 +23,8 @@ pub(super) use dictionary::PendingDictionary;
 pub(super) use filter::{EncodedFilter, FilterContext};
 pub(super) use header::{PageEncoding, ParsedHeader, parse_page_header};
 pub(super) use prepare::StoredBody;
+#[cfg(feature = "frse")]
+pub(super) use values::FrseScratch;
 pub(super) use values::{
     DeltaByteArrayState, DeltaByteArrayValues, DeltaLengthValues, DeltaValues, SplitValues,
     ValuesBuffers,
@@ -1312,6 +1314,8 @@ mod tests {
         let mut delta_byte_array = DeltaByteArrayState::default();
         let (mut dense_staging, mut index_buf, mut alp_unsorted_scratch) =
             (Vec::new(), None, Vec::new());
+        #[cfg(feature = "frse")]
+        let mut frse_scratch = FrseScratch::default();
         #[cfg(feature = "encryption")]
         let (mut decrypt_buf, mut aad_buf) = (Vec::new(), Vec::new());
         let mut buffers = ReaderBuffers {
@@ -1323,6 +1327,8 @@ mod tests {
                 dense_staging: &mut dense_staging,
                 index_buf: &mut index_buf,
                 alp_unsorted_scratch: &mut alp_unsorted_scratch,
+                #[cfg(feature = "frse")]
+                frse_scratch: &mut frse_scratch,
             },
             #[cfg(feature = "encryption")]
             decryptor: None,
@@ -1461,6 +1467,8 @@ mod tests {
         let mut delta_byte_array = DeltaByteArrayState::default();
         let (mut dense_staging, mut index_buf, mut alp_unsorted_scratch) =
             (Vec::new(), None, Vec::new());
+        #[cfg(feature = "frse")]
+        let mut frse_scratch = FrseScratch::default();
         #[cfg(feature = "encryption")]
         let (mut decrypt_buf, mut aad_buf) = (Vec::new(), Vec::new());
         let mut buffers = ReaderBuffers {
@@ -1472,6 +1480,8 @@ mod tests {
                 dense_staging: &mut dense_staging,
                 index_buf: &mut index_buf,
                 alp_unsorted_scratch: &mut alp_unsorted_scratch,
+                #[cfg(feature = "frse")]
+                frse_scratch: &mut frse_scratch,
             },
             #[cfg(feature = "encryption")]
             decryptor: None,

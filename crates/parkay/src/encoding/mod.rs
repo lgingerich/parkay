@@ -11,6 +11,8 @@ pub(crate) mod byte_stream_split;
 pub(crate) mod delta_binary_packed;
 pub(crate) mod delta_byte_array;
 pub(crate) mod delta_length_byte_array;
+#[cfg(feature = "frse")]
+pub(crate) mod frse_codec;
 pub(crate) mod plain;
 pub(crate) mod rle;
 

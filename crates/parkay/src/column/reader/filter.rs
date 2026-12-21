@@ -686,6 +686,12 @@ fn resolve_non_dictionary_filter<'a>(
             }
             | DeltaByteArrayValues::Fixed(_),
         ) => prepared.as_bytes_predicate().map(EncodedFilter::Bytes),
+        #[cfg(feature = "frse")]
+        PageEncoding::Frse { validate_utf8 } if !validate_utf8 => {
+            prepared.as_bytes_predicate().map(EncodedFilter::Bytes)
+        }
+        #[cfg(feature = "frse")]
+        PageEncoding::Frse { .. } => None,
         PageEncoding::Dictionary(_)
         | PageEncoding::DeltaLengthByteArray(_)
         | PageEncoding::DeltaByteArray(_) => None,
