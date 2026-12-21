@@ -29,15 +29,16 @@ use std::sync::Arc;
 use libfuzzer_sys::arbitrary::Unstructured;
 use libfuzzer_sys::fuzz_target;
 use parkay::Limits;
-use parkay::column::{
+use parkay::index::OffsetIndex;
+use parkay::read::column::{
     AncestorOutput, AncestorState, Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader,
     OutputState, ReadOptions, RowSelection, RowSelectionMut, Stopped, ValuesLayout,
 };
-use parkay::metadata::{
-    ChunkFacts, ChunkSlot, Columns, Node, Opened, PageIndexLocations, Repetition, Request, Schema,
-    open,
+use parkay::read::metadata::{
+    ChunkFacts, ChunkSlot, Columns, Opened, PageIndexLocations, Repetition, Request, open,
 };
-use parkay::pruning::{OffsetIndex, Predicate, Value};
+use parkay::read::pruning::{Predicate, Value};
+use parkay::schema::{Node, Schema};
 use parquet::basic::{Compression, Encoding};
 use parquet::data_type::{
     BoolType, ByteArray, ByteArrayType, DataType, DoubleType, FixedLenByteArray,

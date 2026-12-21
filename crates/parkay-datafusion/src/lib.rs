@@ -1,8 +1,9 @@
 //! Apache `DataFusion` integration for [`parkay`] and [`parkay_arrow`].
 //!
-//! `parkay-datafusion` plugs Parkay's zero-copy asynchronous Parquet reader into
+//! `parkay-datafusion` plugs Parkay's zero-copy asynchronous Parquet reader and writer into
 //! `DataFusion`'s [`FileFormat`](datafusion_datasource::file_format::FileFormat),
-//! [`FileSource`](datafusion_datasource::file::FileSource), and
+//! [`FileSource`](datafusion_datasource::file::FileSource),
+//! [`FileSink`](datafusion_datasource::file_sink_config::FileSink), and
 //! [`TableProvider`](datafusion_catalog::TableProvider) traits with zero runtime
 //! dependency on `arrow-rs`'s `parquet` crate.
 //!
@@ -14,12 +15,16 @@
 //! - [`ParkayFormat`][] / [`ParkayFormatFactory`][]:
 //!   [`FileFormat`](datafusion_datasource::file_format::FileFormat) and
 //!   [`FileFormatFactory`](datafusion_datasource::file_format::FileFormatFactory)
-//!   implementations for schema/statistics inference, SQL `CREATE EXTERNAL TABLE`, and
-//!   physical plan construction.
+//!   implementations for schema/statistics inference, SQL `CREATE EXTERNAL TABLE`, `COPY TO`,
+//!   `INSERT INTO`, and physical plan construction.
 //! - [`ParkaySource`][]: [`FileSource`](datafusion_datasource::file::FileSource)
 //!   implementation supporting native `Morselizer` I/O, nested struct projection pruning,
 //!   virtual `file_row_index()` columns, static & dynamic filter pushdown, reverse
 //!   row-group sort pushdown, byte-range repartitioning, and two-phase lazy column fetching.
+//! - [`ParkaySink`][] / [`ObjectStoreWriter`][]:
+//!   [`FileSink`](datafusion_datasource::file_sink_config::FileSink) and pipelined multipart
+//!   [`AsyncFileWriter`](parkay_arrow::AsyncFileWriter) adapter for writing Parquet files to
+//!   [`object_store::ObjectStore`].
 //! - [`ParkayAccessPlan`][] / [`RowGroupAccess`][]: External row-group and row-range
 //!   selection plans attachable to `PartitionedFile::extensions`.
 //! - [`ParkayFileReaderFactory`][] / [`DefaultParkayFileReaderFactory`][] /
@@ -57,42 +62,36 @@
     clippy::print_stdout
 )]
 
-mod access_plan;
-mod coercion;
-mod filter;
 mod format;
-mod metrics;
-mod morsel;
 mod options;
-mod projection;
-mod pruning;
-mod reader;
-mod source;
-mod stats;
+pub mod read;
 mod table;
-mod virtual_column;
+pub mod write;
 
-pub use access_plan::{ParkayAccessPlan, RowGroupAccess};
 pub use format::{ParkayFormat, ParkayFormatFactory};
-pub use metrics::ParkayFileMetrics;
 pub use options::ParkayOptions;
 #[cfg(feature = "encryption")]
-pub use parkay_arrow::{AesKey, CryptoError, FileDecryptionProperties, KeyRetriever};
-#[cfg(feature = "encryption")]
-pub use reader::ParkayEncryptionFactory;
-pub use reader::{
-    DefaultParkayFileReaderFactory, ObjectStoreReader, ParkayFileReaderFactory,
-    ParkayFileSchemaProvider,
+pub use parkay_arrow::{
+    AesKey, CipherMode, CryptoError, FileDecryptionProperties, FileEncryptionProperties,
+    KeyRetriever,
 };
-pub use source::ParkaySource;
+#[cfg(feature = "encryption")]
+pub use read::ParkayEncryptionFactory;
+pub use read::{
+    DefaultParkayFileReaderFactory, ObjectStoreReader, ParkayAccessPlan, ParkayFileMetrics,
+    ParkayFileReaderFactory, ParkayFileSchemaProvider, ParkaySource, ParkayVirtualColumn,
+    ROW_GROUP_INDEX_EXTENSION_NAME, ROW_NUMBER_EXTENSION_NAME, RowGroupAccess,
+};
 pub use table::ParkayTable;
-pub use virtual_column::{
-    ParkayVirtualColumn, ROW_GROUP_INDEX_EXTENSION_NAME, ROW_NUMBER_EXTENSION_NAME,
+pub use write::{
+    OBJECT_STORE_WRITER_CHUNK_SIZE_DEFAULT, OBJECT_STORE_WRITER_MAX_CONCURRENCY_DEFAULT,
+    ObjectStoreWriter, ParkaySink, lex_requirement_to_sorting_columns,
 };
 
 // Keep public types Send + Sync so DataFusion can share them across execution partitions.
 const _: () = {
     const fn movable_and_shareable<T: Send + Sync>() {}
+    const fn movable<T: Send>() {}
     movable_and_shareable::<DefaultParkayFileReaderFactory>();
     movable_and_shareable::<ObjectStoreReader>();
     movable_and_shareable::<ParkayAccessPlan>();
@@ -104,4 +103,6 @@ const _: () = {
     movable_and_shareable::<ParkayTable>();
     movable_and_shareable::<ParkayVirtualColumn>();
     movable_and_shareable::<RowGroupAccess>();
+    movable_and_shareable::<ParkaySink>();
+    movable::<ObjectStoreWriter>();
 };

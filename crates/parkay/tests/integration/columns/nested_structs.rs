@@ -7,11 +7,11 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use parkay::Limits;
-use parkay::column::{
+use parkay::read::column::{
     AncestorOutput, Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadError, ReadOptions,
     Stopped, ValuesLayout,
 };
-use parkay::metadata::PhysicalType;
+use parkay::types::PhysicalType;
 use parquet::basic::{Compression, Encoding, ZstdLevel};
 use parquet::data_type::{
     BoolType, ByteArray, ByteArrayType, DoubleType, FixedLenByteArray, FixedLenByteArrayType,
@@ -782,7 +782,7 @@ fn optional_struct_dictionary_codes_mode_with_ancestors() {
     );
     assert_eq!(
         reader.dictionary_code_width(),
-        Some(parkay::column::DictionaryCodeWidth::U8)
+        Some(parkay::read::column::DictionaryCodeWidth::U8)
     );
 
     let mut code_buf = vec![0xDE_u8; 520];
@@ -1126,10 +1126,10 @@ fn verify_parquet_testing_optional_structs(name: &str, file: &[u8]) -> u32 {
     {
         return 0;
     }
-    let Ok(parkay::metadata::Opened::File {
+    let Ok(parkay::read::metadata::Opened::File {
         metadata,
         schema: Some(schema),
-    }) = parkay::metadata::open(file, file.len() as u64, &Limits::new(), None)
+    }) = parkay::read::metadata::open(file, file.len() as u64, &Limits::new(), None)
     else {
         return 0;
     };
@@ -1148,7 +1148,7 @@ fn verify_parquet_testing_optional_structs(name: &str, file: &[u8]) -> u32 {
             let phys = chunk.physical_type();
             let is_decimal = matches!(
                 col_schema.logical_type(),
-                Some(parkay::metadata::LogicalType::Decimal { .. })
+                Some(parkay::types::LogicalType::Decimal { .. })
             );
             let thresholds: Vec<u8> = (1..=def_max).collect();
             let res = match read_rows_with_ancestors(
@@ -1162,7 +1162,7 @@ fn verify_parquet_testing_optional_structs(name: &str, file: &[u8]) -> u32 {
             ) {
                 Ok(res) => res,
                 Err(ReadError::Page {
-                    source: parkay::column::PageReadError::Unsupported(_),
+                    source: parkay::read::column::PageReadError::Unsupported(_),
                     ..
                 }) => continue,
                 Err(other) => panic!("{name} rg={rg} col={col}: unexpected {other:?}"),

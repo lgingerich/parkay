@@ -127,7 +127,7 @@ impl fmt::Display for SchemaProblem {
 ///
 /// Every offset is a byte offset within the footer. Add the footer's position in the
 /// file, which [`OpenError::Footer`] and
-/// [`Metadata::footer_offset`](crate::metadata::Metadata::footer_offset) give, for a
+/// [`Metadata::footer_offset`](crate::read::metadata::Metadata::footer_offset) give, for a
 /// position in the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
@@ -226,9 +226,9 @@ pub enum FooterError {
 impl FooterError {
     /// Shifts any byte offset in this error by `delta`, saturating at `u32::MAX`.
     ///
-    /// [`Metadata`](crate::metadata::Metadata) trims the leading version+schema prefix
+    /// [`Metadata`](crate::read::metadata::Metadata) trims the leading version+schema prefix
     /// from its retained footer bytes; cold error paths call this so reported offsets
-    /// stay relative to [`Metadata::footer_offset`](crate::metadata::Metadata::footer_offset).
+    /// stay relative to [`Metadata::footer_offset`](crate::read::metadata::Metadata::footer_offset).
     #[must_use]
     pub(crate) const fn shift_offset(self, delta: u32) -> Self {
         match self {

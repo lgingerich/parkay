@@ -2,7 +2,7 @@
 //! (both 1-bit flat and multi-bit optional structs), plus multi-bit raw-page error and
 //! truncated-group checks.
 
-use parkay::column::{
+use parkay::read::column::{
     AncestorOutput, Codecs, ColumnOutput, PageError, ReadError, ReadOptions, RleError,
 };
 
@@ -186,7 +186,7 @@ fn a_page_too_short_for_its_bit_packed_levels_is_an_error() {
             read_nullable(&page, 20, Values::Int32, compressed, 0, 20),
             Err(ReadError::Page {
                 offset: CHUNK_OFFSET,
-                source: parkay::column::PageReadError::Framing(PageError::LevelsTruncated {
+                source: parkay::read::column::PageReadError::Framing(PageError::LevelsTruncated {
                     needed: 3,
                     found: 2,
                 }),
@@ -319,7 +319,7 @@ fn multi_bit_out_of_range_and_truncated_final_group_pages() {
         reader.read(raw_bad.bytes(), &mut Codecs::new(), &mut out, 5),
         Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            source: parkay::column::PageReadError::Rle(RleError::ValueOutOfRange {
+            source: parkay::read::column::PageReadError::Rle(RleError::ValueOutOfRange {
                 value: 3,
                 max: 2,
             }),
@@ -342,7 +342,7 @@ fn multi_bit_out_of_range_and_truncated_final_group_pages() {
         reader2.read(raw_v2.bytes(), &mut Codecs::new(), &mut out2, 4),
         Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            source: parkay::column::PageReadError::Rle(RleError::ValueOutOfRange {
+            source: parkay::read::column::PageReadError::Rle(RleError::ValueOutOfRange {
                 value: 3,
                 max: 2,
             }),
@@ -444,7 +444,7 @@ fn all_valid_bit_packed_levels_hold_plain_values_to_every_row() {
     let page = v1_bit_packed_page(13, PLAIN, &body(&[true; 13], &plain_int32s(12)), false);
     let values_size = ReadError::Page {
         offset: CHUNK_OFFSET,
-        source: parkay::column::PageReadError::ValuesSize {
+        source: parkay::read::column::PageReadError::ValuesSize {
             values: 13,
             expected: 52,
             found: 48,
@@ -458,7 +458,7 @@ fn all_null_bit_packed_levels_hold_no_values() {
     let page = v1_bit_packed_page(13, PLAIN, &body(&[false; 13], &plain_int32s(1)), false);
     let values_size = ReadError::Page {
         offset: CHUNK_OFFSET,
-        source: parkay::column::PageReadError::ValuesSize {
+        source: parkay::read::column::PageReadError::ValuesSize {
             values: 0,
             expected: 0,
             found: 4,

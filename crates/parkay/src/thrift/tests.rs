@@ -8,7 +8,7 @@ use super::{
     CompactReader, ElementType, FieldCursor, FieldType, Marks, SKIP_DEPTH_MAX, ThriftError,
     VarintTarget,
 };
-use crate::primitives::varint::test_support::write_zigzag;
+use crate::primitives::varint::write_zigzag_i64 as write_zigzag;
 
 // ---------------------------------------------------------------------------
 // A generic decoder over the dynamic value tree of `test_support`, for round trips.

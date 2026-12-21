@@ -8,11 +8,12 @@ use std::sync::Arc;
 use arrow_array::{Array, Int32Array, StringArray};
 use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use parkay::Limits;
-use parkay::column::{
+use parkay::read::column::{
     AncestorOutput, AncestorState, Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader,
     OutputBuffer, OutputState, ReadError, ReadOptions, Stopped, ValuesLayout,
 };
-use parkay::metadata::{Node, PhysicalType, Repetition};
+use parkay::schema::Node;
+use parkay::types::{PhysicalType, Repetition};
 use parquet::basic::{Compression, Encoding, ZstdLevel};
 use parquet::column::reader::ColumnReader as ArrowColumnReader;
 use parquet::data_type::{ByteArray, ByteArrayType, FixedLenByteArray, Int32Type};
@@ -1044,7 +1045,7 @@ fn list_of_dictionary_codes() {
     assert_eq!(dp.stopped(), Stopped::Done);
     assert_eq!(
         reader.dictionary_code_width(),
-        Some(parkay::column::DictionaryCodeWidth::U8)
+        Some(parkay::read::column::DictionaryCodeWidth::U8)
     );
     let dict_count = dp.row_count() as usize;
     let dict_strings: Vec<&str> = (0..dict_count)
@@ -1130,7 +1131,7 @@ fn parquet_testing_repeated_files_match_arrow_oracle() {
             }
             if matches!(
                 leaf.logical_type(),
-                Some(parkay::metadata::LogicalType::Decimal { .. })
+                Some(parkay::types::LogicalType::Decimal { .. })
             ) {
                 continue;
             }

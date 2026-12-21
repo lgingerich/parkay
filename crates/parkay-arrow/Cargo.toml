@@ -3,7 +3,7 @@ name = "parkay-arrow"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Zero-copy Apache Arrow adapter for the Parkay Parquet reader"
+description = "Zero-copy Apache Arrow adapter for the Parkay Parquet reader and writer"
 readme = "../../README.md"
 repository.workspace = true
 license.workspace = true
@@ -48,6 +48,11 @@ tokio = { workspace = true }
 
 [[bench]]
 name = "arrow_read"
+harness = false
+required-features = ["zstd"]
+
+[[bench]]
+name = "arrow_write"
 harness = false
 required-features = ["zstd"]
 

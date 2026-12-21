@@ -29,7 +29,7 @@ const BROTLI_MIN_TABLE_RETAIN_BYTES: usize = 1024 * 1024;
 pub(super) struct BrotliBuffers {
     bytes: Vec<Vec<u8>>,
     words: Vec<Vec<u32>>,
-    codes: Vec<Vec<brotli_decompressor::HuffmanCode>>,
+    codes: Vec<Vec<brotli::HuffmanCode>>,
     /// Maximum per-buffer capacity (in bytes) that `bytes` may retain, derived from the
     /// largest valid page decompressed so far (`0` until a valid page succeeds).
     bytes_retain_cap: usize,
@@ -54,7 +54,7 @@ impl BrotliBuffers {
                 .retain(|buf| buf.capacity().saturating_mul(size_of::<u32>()) <= table_cap);
             self.codes.retain(|buf| {
                 buf.capacity()
-                    .saturating_mul(size_of::<brotli_decompressor::HuffmanCode>())
+                    .saturating_mul(size_of::<brotli::HuffmanCode>())
                     <= table_cap
             });
         }
@@ -83,19 +83,19 @@ impl<T> Default for BrotliBuffer<T> {
     }
 }
 
-impl<T> brotli_decompressor::SliceWrapper<T> for BrotliBuffer<T> {
+impl<T> brotli::SliceWrapper<T> for BrotliBuffer<T> {
     fn slice(&self) -> &[T] {
         &self.buf[..self.len]
     }
 }
 
-impl<T> brotli_decompressor::SliceWrapperMut<T> for BrotliBuffer<T> {
+impl<T> brotli::SliceWrapperMut<T> for BrotliBuffer<T> {
     fn slice_mut(&mut self) -> &mut [T] {
         &mut self.buf[..self.len]
     }
 }
 
-impl<T: Clone + Default> brotli_decompressor::Allocator<T> for BrotliAllocator<'_, T> {
+impl<T: Clone + Default> brotli::Allocator<T> for BrotliAllocator<'_, T> {
     type AllocatedMemory = BrotliBuffer<T>;
 
     fn alloc_cell(&mut self, len: usize) -> BrotliBuffer<T> {
@@ -143,7 +143,7 @@ pub(super) fn decompress_brotli(
     input: &[u8],
     output: &mut [u8],
 ) -> Result<(), PageError> {
-    use brotli_decompressor::{BrotliDecompressStream, BrotliResult, BrotliState};
+    use brotli::{BrotliDecompressStream, BrotliResult, BrotliState};
 
     let failed = PageError::Decompression {
         codec: CompressionCodec::Brotli,
@@ -253,7 +253,7 @@ mod tests {
 
     #[test]
     fn brotli_allocator_preserves_high_water_mark_without_truncating() {
-        use brotli_decompressor::{Allocator, SliceWrapper, SliceWrapperMut};
+        use brotli::{Allocator, SliceWrapper, SliceWrapperMut};
 
         let mut pool: Vec<Vec<u8>> = Vec::new();
         {
@@ -334,7 +334,7 @@ mod tests {
 
     #[test]
     fn brotli_does_not_retain_oversized_ring_buffer_from_corrupt_wbits24_stream() {
-        use brotli_decompressor::{BrotliDecompressStream, BrotliState};
+        use brotli::{BrotliDecompressStream, BrotliState};
 
         // Corrupt 8-byte Brotli stream declaring WBITS=24 (16 MiB window), ISLAST=0,
         // MNIBBLES=2 (24-bit MLEN-1 = 0xFF_FFFF -> 16 MiB), ISUNCOMPRESSED=1, followed

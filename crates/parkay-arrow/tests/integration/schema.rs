@@ -7,8 +7,8 @@ use std::sync::Arc;
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Field, Fields, IntervalUnit, Schema, TimeUnit};
 use parkay::Limits;
-use parkay::column::BinaryLayout;
-use parkay::metadata::{Opened, open};
+use parkay::read::column::BinaryLayout;
+use parkay::read::metadata::{Opened, open};
 use parkay_arrow::{ArrowError, ArrowSchemaOptions, ArrowSchemaPlan, DictionaryPolicy, Projection};
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
@@ -28,7 +28,7 @@ fn write_empty_arrow_parquet(schema: Arc<Schema>, skip_arrow_metadata: bool) -> 
     buf
 }
 
-fn open_parkay(bytes: &[u8]) -> (parkay::metadata::Metadata, parkay::metadata::Schema) {
+fn open_parkay(bytes: &[u8]) -> (parkay::read::metadata::Metadata, parkay::schema::Schema) {
     let Opened::File {
         metadata,
         schema: Some(schema),

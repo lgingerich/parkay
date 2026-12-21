@@ -6,16 +6,29 @@ use std::sync::Arc;
 
 use arrow_schema::TimeUnit;
 use datafusion_common::config::TableParquetOptions;
+use datafusion_common::parquet_config::{
+    DFParquetCompression, DFParquetEncoding, DFParquetStatistics, DFParquetWriterVersion,
+};
 use parkay::Limits;
+use parkay::types::Encoding;
+use parkay::write::{
+    BloomFilterOptions, BrotliLevel, ColumnWriterOptions, CompatibilityProfile, Compression,
+    EncodingPolicy, GzipLevel, PageVersion, StatisticsLevel, ZstdLevel,
+};
+use parkay_arrow::{
+    ArrowReaderOptions, ArrowSchemaOptions, ArrowWriterOptions, CoalesceConfig, DictionaryPolicy,
+};
 #[cfg(feature = "encryption")]
-use parkay_arrow::FileDecryptionProperties;
-use parkay_arrow::{ArrowReaderOptions, ArrowSchemaOptions, CoalesceConfig, DictionaryPolicy};
+use parkay_arrow::{FileDecryptionProperties, FileEncryptionProperties};
 
 /// Configuration controlling schema resolution, filter pushdown, pruning, I/O coalescing,
-/// and safety bounds for `DataFusion` Parquet scans backed by Parkay.
+/// write encoding/compression, and safety bounds for `DataFusion` Parquet scans and sinks
+/// backed by Parkay.
 #[derive(Debug, Clone)]
 pub struct ParkayOptions {
     reader_options: ArrowReaderOptions,
+    writer_options: ArrowWriterOptions,
+    write_option_error: Option<String>,
     skip_metadata: bool,
     pruning: bool,
     prefetch_row_groups: bool,
@@ -29,6 +42,10 @@ impl ParkayOptions {
     ///   `DictionaryPolicy::FollowSchema`, `binary_as_string = false`,
     ///   `metadata_size_hint = 512 KiB`, `verify_checksums = true`,
     ///   `encoded_pushdown = true`, `Limits::new()`
+    /// - `writer_options`: [`ArrowWriterOptions::new()`] honoring `DataFusion` 56's default
+    ///   `Zstd(3)` compression (when the `zstd` feature is enabled), `DataPageV1`,
+    ///   `write_batch_size = 1024`, `row_group_row_count_limit = 1_048_576`, and `Page`
+    ///   statistics
     /// - `skip_metadata`: `true` (strips non-extension Arrow metadata during schema
     ///   inference to avoid multi-file merge conflicts)
     /// - `pushdown_filters`: `true`
@@ -43,8 +60,19 @@ impl ParkayOptions {
     pub fn new() -> Self {
         let schema_options = ArrowSchemaOptions::new().with_force_view_types(true);
         let reader_options = ArrowReaderOptions::new().with_schema_options(schema_options);
+        let writer_options = ArrowWriterOptions::from_profile(CompatibilityProfile::Portable)
+            .with_write_batch_size(1024)
+            .with_row_group_row_count_limit(1024 * 1024)
+            .with_created_by(Some(format!(
+                "parkay-datafusion version {}",
+                env!("CARGO_PKG_VERSION")
+            )));
+        #[cfg(feature = "zstd")]
+        let writer_options = writer_options.with_compression(Compression::Zstd(ZstdLevel::DEFAULT));
         Self {
             reader_options,
+            writer_options,
+            write_option_error: None,
             skip_metadata: true,
             pruning: true,
             prefetch_row_groups: true,
@@ -59,8 +87,8 @@ impl ParkayOptions {
         Self::new().with_table_parquet_options(options)
     }
 
-    /// Applies every supported read setting from `DataFusion`'s [`TableParquetOptions`]
-    /// onto `self`.
+    /// Applies every supported read and write setting from `DataFusion`'s
+    /// [`TableParquetOptions`] onto `self`.
     #[must_use]
     pub fn with_table_parquet_options(mut self, options: &TableParquetOptions) -> Self {
         let global = &options.global;
@@ -96,7 +124,36 @@ impl ParkayOptions {
         self.reader_options = reader_options;
         self.skip_metadata = global.skip_metadata;
         self.pruning = global.pruning;
+
+        match apply_table_write_options(self.writer_options.clone(), options) {
+            Ok(writer_options) => {
+                self.writer_options = writer_options;
+                self.write_option_error = None;
+            }
+            Err(err) => {
+                self.write_option_error = Some(err);
+            }
+        }
         self
+    }
+
+    /// Replaces the underlying [`ArrowWriterOptions`].
+    #[must_use]
+    pub fn with_writer_options(mut self, writer_options: ArrowWriterOptions) -> Self {
+        self.writer_options = writer_options;
+        self.write_option_error = None;
+        self
+    }
+
+    /// Returns the underlying [`ArrowWriterOptions`].
+    #[must_use]
+    pub const fn writer_options(&self) -> &ArrowWriterOptions {
+        &self.writer_options
+    }
+
+    /// Returns any deferred configuration parse error from [`TableParquetOptions`].
+    pub(crate) fn write_option_error(&self) -> Option<&str> {
+        self.write_option_error.as_deref()
     }
 
     /// Replaces the underlying [`ArrowReaderOptions`].
@@ -390,6 +447,7 @@ impl ParkayOptions {
     #[must_use]
     pub fn with_limits(mut self, limits: Limits) -> Self {
         self.reader_options = self.reader_options.with_limits(limits);
+        self.writer_options = self.writer_options.with_limits(limits);
         self
     }
 
@@ -431,6 +489,21 @@ impl ParkayOptions {
     pub fn decryption_properties(&self) -> Option<&FileDecryptionProperties> {
         self.reader_options.decryption_properties()
     }
+
+    /// Configures Parquet Modular Encryption properties for writing encrypted Parquet files.
+    #[cfg(feature = "encryption")]
+    #[must_use]
+    pub fn with_encryption_properties(mut self, properties: FileEncryptionProperties) -> Self {
+        self.writer_options = self.writer_options.with_encryption_properties(properties);
+        self
+    }
+
+    /// Returns the configured Parquet Modular Encryption write properties, if any.
+    #[cfg(feature = "encryption")]
+    #[must_use]
+    pub const fn encryption_properties(&self) -> Option<&FileEncryptionProperties> {
+        self.writer_options.encryption_properties()
+    }
 }
 
 impl Default for ParkayOptions {
@@ -443,4 +516,169 @@ impl From<&TableParquetOptions> for ParkayOptions {
     fn from(options: &TableParquetOptions) -> Self {
         Self::from_table_parquet_options(options)
     }
+}
+
+fn map_df_compression(codec: DFParquetCompression) -> Result<Compression, String> {
+    match codec {
+        DFParquetCompression::Uncompressed => Ok(Compression::Uncompressed),
+        DFParquetCompression::Snappy => Ok(Compression::Snappy),
+        DFParquetCompression::Gzip(level) => {
+            let lvl = GzipLevel::new(level).map_err(|err| err.to_string())?;
+            Ok(Compression::Gzip(lvl))
+        }
+        DFParquetCompression::Brotli(level) => {
+            let lvl = BrotliLevel::new(level).map_err(|err| err.to_string())?;
+            Ok(Compression::Brotli(lvl))
+        }
+        DFParquetCompression::Lz4 => Ok(Compression::Lz4),
+        DFParquetCompression::Lz4Raw => Ok(Compression::Lz4Raw),
+        DFParquetCompression::Zstd(level) => {
+            let level_i32 =
+                i32::try_from(level).map_err(|_err| format!("invalid Zstd level {level}"))?;
+            let lvl = ZstdLevel::new(level_i32).map_err(|err| err.to_string())?;
+            Ok(Compression::Zstd(lvl))
+        }
+    }
+}
+
+const fn map_df_statistics(stats: DFParquetStatistics) -> StatisticsLevel {
+    match stats {
+        DFParquetStatistics::None => StatisticsLevel::None,
+        DFParquetStatistics::Chunk => StatisticsLevel::Chunk,
+        DFParquetStatistics::Page => StatisticsLevel::Page,
+    }
+}
+
+fn map_df_encoding(enc: DFParquetEncoding) -> Result<EncodingPolicy, String> {
+    let mapped = match enc {
+        DFParquetEncoding::Plain => Encoding::Plain,
+        DFParquetEncoding::Rle => Encoding::Rle,
+        DFParquetEncoding::DeltaBinaryPacked => Encoding::DeltaBinaryPacked,
+        DFParquetEncoding::DeltaLengthByteArray => Encoding::DeltaLengthByteArray,
+        DFParquetEncoding::DeltaByteArray => Encoding::DeltaByteArray,
+        DFParquetEncoding::ByteStreamSplit => Encoding::ByteStreamSplit,
+        DFParquetEncoding::Alp => Encoding::Alp,
+        DFParquetEncoding::PlainDictionary
+        | DFParquetEncoding::RleDictionary
+        | DFParquetEncoding::BitPacked => {
+            return Err(format!(
+                "encoding {enc:?} cannot be set as an explicit fallback encoding; use dictionary_enabled instead"
+            ));
+        }
+    };
+    Ok(EncodingPolicy::Explicit(mapped))
+}
+
+fn build_bloom_options(fpp: Option<f64>, ndv: Option<u64>) -> Result<BloomFilterOptions, String> {
+    let mut bloom = BloomFilterOptions::new();
+    if let Some(p) = fpp {
+        bloom = bloom.with_fpp(p).map_err(|err| err.to_string())?;
+    }
+    if let Some(n) = ndv {
+        bloom = bloom.with_ndv(n);
+    }
+    Ok(bloom)
+}
+
+fn apply_table_write_options(
+    mut writer: ArrowWriterOptions,
+    options: &TableParquetOptions,
+) -> Result<ArrowWriterOptions, String> {
+    let global = &options.global;
+
+    writer = writer
+        .with_page_version(match global.writer_version {
+            DFParquetWriterVersion::V1_0 => PageVersion::V1,
+            DFParquetWriterVersion::V2_0 => PageVersion::V2,
+        })
+        .with_skip_arrow_metadata(global.skip_arrow_metadata)
+        .with_write_batch_size(global.write_batch_size.max(1))
+        .with_data_page_size_target(u32::try_from(global.data_pagesize_limit).unwrap_or(u32::MAX))
+        .with_data_page_row_count_limit(
+            u32::try_from(global.data_page_row_count_limit)
+                .unwrap_or(i32::MAX as u32)
+                .min(i32::MAX as u32),
+        )
+        .with_dictionary_page_size_limit(
+            u32::try_from(global.dictionary_page_size_limit).unwrap_or(u32::MAX),
+        )
+        .with_row_group_row_count_limit(global.max_row_group_size as u64)
+        .with_row_group_size_target(global.max_row_group_bytes.map(|b| b.get() as u64))
+        .with_created_by(Some(global.created_by.clone()))
+        .with_statistics_truncate_length(
+            global
+                .statistics_truncate_length
+                .map(|v| u32::try_from(v).unwrap_or(u32::MAX)),
+        )
+        .with_column_index_truncate_length(
+            global
+                .column_index_truncate_length
+                .map(|v| u32::try_from(v).unwrap_or(u32::MAX)),
+        );
+
+    if let Some(compression) = global.compression {
+        writer = writer.with_compression(map_df_compression(compression)?);
+    }
+    if let Some(dict_enabled) = global.dictionary_enabled {
+        writer = writer.with_dictionary_enabled(dict_enabled);
+    }
+    if let Some(stats) = global.statistics_enabled {
+        writer = writer.with_statistics_level(map_df_statistics(stats));
+    }
+    if let Some(enc) = global.encoding {
+        writer = writer.with_encoding(map_df_encoding(enc)?);
+    }
+    if global.bloom_filter_on_write {
+        let bloom = build_bloom_options(global.bloom_filter_fpp, global.bloom_filter_ndv)?;
+        writer = writer.with_bloom_filter(Some(bloom));
+    } else {
+        writer = writer.with_bloom_filter(None);
+    }
+
+    for (key, value) in &options.key_value_metadata {
+        writer = writer.with_key_value_metadata(key.clone(), value.clone());
+    }
+
+    for (col_path, col_opts) in &options.column_specific_options {
+        let mut ov = ColumnWriterOptions::new();
+        if let Some(comp_str) = &col_opts.compression {
+            let parsed = comp_str
+                .parse::<DFParquetCompression>()
+                .map_err(|err| err.to_string())?;
+            ov = ov.with_compression(map_df_compression(parsed)?);
+        }
+        if let Some(enc_str) = &col_opts.encoding {
+            let parsed = enc_str
+                .parse::<DFParquetEncoding>()
+                .map_err(|err| err.to_string())?;
+            ov = ov.with_encoding(map_df_encoding(parsed)?);
+        }
+        if let Some(dict) = col_opts.dictionary_enabled {
+            ov = ov.with_dictionary_enabled(dict);
+        }
+        if let Some(stats_str) = &col_opts.statistics_enabled {
+            let parsed = stats_str
+                .parse::<DFParquetStatistics>()
+                .map_err(|err| err.to_string())?;
+            ov = ov.with_statistics_level(map_df_statistics(parsed));
+        }
+        if let Some(bloom_enabled) = col_opts.bloom_filter_enabled {
+            if bloom_enabled {
+                let fpp = col_opts.bloom_filter_fpp.or(global.bloom_filter_fpp);
+                let ndv = col_opts.bloom_filter_ndv.or(global.bloom_filter_ndv);
+                ov = ov.with_bloom_filter(Some(build_bloom_options(fpp, ndv)?));
+            } else {
+                ov = ov.with_bloom_filter(None);
+            }
+        } else if col_opts.bloom_filter_fpp.is_some() || col_opts.bloom_filter_ndv.is_some() {
+            let fpp = col_opts.bloom_filter_fpp.or(global.bloom_filter_fpp);
+            let ndv = col_opts.bloom_filter_ndv.or(global.bloom_filter_ndv);
+            ov = ov.with_bloom_filter(Some(build_bloom_options(fpp, ndv)?));
+        }
+
+        let segments: Vec<&str> = col_path.split('.').collect();
+        writer = writer.with_column_path_options(&segments, ov);
+    }
+
+    Ok(writer)
 }

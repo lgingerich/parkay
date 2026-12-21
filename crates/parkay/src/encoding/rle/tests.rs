@@ -8,7 +8,7 @@ use crate::errors::RleError;
 use crate::primitives::pack_lsb_u32;
 
 fn write_varint(out: &mut Vec<u8>, value: u32) {
-    crate::primitives::varint::test_support::write_uleb128(out, u64::from(value));
+    crate::primitives::varint::write_uleb128_u32(out, value);
 }
 
 fn bit_at(bytes: &[u8], index: usize) -> bool {

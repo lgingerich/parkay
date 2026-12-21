@@ -4,14 +4,14 @@
 //! pushdown (`encoded_pushdown(true)` vs `encoded_pushdown(false)`), error paths, and
 //! feature-disabled unsupported-encoding behavior.
 
-#[cfg(feature = "frse")]
-use parkay::column::BinaryLayout;
-use parkay::column::{Codecs, ColumnOutput, ReadError, ReadOptions};
-#[cfg(feature = "frse")]
-use parkay::column::{RowSelection, RowSelectionMut};
 use parkay::errors::PageReadError;
 #[cfg(feature = "frse")]
-use parkay::pruning::{Predicate, Value};
+use parkay::read::column::BinaryLayout;
+use parkay::read::column::{Codecs, ColumnOutput, ReadError, ReadOptions};
+#[cfg(feature = "frse")]
+use parkay::read::column::{RowSelection, RowSelectionMut};
+#[cfg(feature = "frse")]
+use parkay::read::pruning::{Predicate, Value};
 
 #[cfg(feature = "frse")]
 use super::support::TYPE_INT32;
@@ -87,8 +87,8 @@ fn read_all_offsets32(
         let prog = reader.read(raw.bytes(), &mut codecs, &mut output, ask)?;
         let before = done;
         done = output.row_count();
-        assert!(done > before || prog.stopped() == parkay::column::Stopped::ChunkEnd);
-        if prog.stopped() == parkay::column::Stopped::ChunkEnd {
+        assert!(done > before || prog.stopped() == parkay::read::column::Stopped::ChunkEnd);
+        if prog.stopped() == parkay::read::column::Stopped::ChunkEnd {
             break;
         }
     }
@@ -140,7 +140,7 @@ fn read_all_views(
         let ask = (row_count - done).min(batch_rows);
         let prog = reader.read(raw.bytes(), &mut codecs, &mut output, ask)?;
         done = output.row_count();
-        if prog.stopped() == parkay::column::Stopped::ChunkEnd {
+        if prog.stopped() == parkay::read::column::Stopped::ChunkEnd {
             break;
         }
     }

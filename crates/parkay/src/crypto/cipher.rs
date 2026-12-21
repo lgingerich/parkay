@@ -7,11 +7,20 @@ use std::fmt;
 
 use aes::{Aes128, Aes192, Aes256};
 use aes_gcm::aead::consts::U12;
-use aes_gcm::aead::{AeadInPlace, KeyInit};
+use aes_gcm::aead::rand_core::RngCore as _;
+use aes_gcm::aead::{AeadInPlace, KeyInit, OsRng};
 use aes_gcm::{Aes128Gcm, Aes256Gcm, AesGcm, Nonce, Tag};
 use ctr::cipher::{InnerIvInit, StreamCipher};
 
 use crate::errors::CryptoError;
+
+/// Generates `N` cryptographically secure random bytes using the OS CSPRNG.
+#[must_use]
+pub fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut out = [0_u8; N];
+    OsRng.fill_bytes(&mut out);
+    out
+}
 
 /// Length of the 4-byte little-endian ciphertext frame length prefix.
 pub const SIZE_PREFIX_LEN: usize = 4;
@@ -188,6 +197,62 @@ impl AesGcmCipher {
         self.decrypt_raw(aad, body, out)?;
         Ok(consumed)
     }
+
+    /// Appends a length-prefixed AES-GCM module
+    /// (`len(u32 LE) || nonce(12) || ciphertext || tag(16)`) to `out`.
+    pub(crate) fn encrypt_framed_append(
+        &self,
+        aad: &[u8],
+        plaintext: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), CryptoError> {
+        let frame_len = NONCE_SIZE
+            .checked_add(plaintext.len())
+            .and_then(|n| n.checked_add(TAG_SIZE))
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or(CryptoError::FrameLengthMismatch)?;
+        let nonce_bytes = random_bytes::<NONCE_SIZE>();
+        let nonce = Nonce::from_slice(&nonce_bytes);
+
+        out.reserve(SIZE_PREFIX_LEN + frame_len as usize);
+        out.extend_from_slice(&frame_len.to_le_bytes());
+        out.extend_from_slice(&nonce_bytes);
+        let ct_start = out.len();
+        out.extend_from_slice(plaintext);
+        let ct_slice = &mut out[ct_start..];
+        let tag = match self {
+            Self::Aes128(cipher) => cipher.encrypt_in_place_detached(nonce, aad, ct_slice),
+            Self::Aes192(cipher) => cipher.encrypt_in_place_detached(nonce, aad, ct_slice),
+            Self::Aes256(cipher) => cipher.encrypt_in_place_detached(nonce, aad, ct_slice),
+        }
+        .map_err(|_err| CryptoError::AuthenticationFailed)?;
+        out.extend_from_slice(tag.as_slice());
+        Ok(())
+    }
+
+    /// Computes the 28-byte AES-GCM signature (`nonce(12) || tag(16)`) for a plaintext
+    /// Parquet footer (`PAR1` with `FileMetaData.encryption_algorithm`).
+    pub(crate) fn sign_plaintext_footer(
+        &self,
+        footer_aad: &[u8],
+        footer_bytes: &[u8],
+        scratch: &mut Vec<u8>,
+    ) -> Result<[u8; PLAINTEXT_FOOTER_SIGNATURE_SIZE], CryptoError> {
+        let nonce_bytes = random_bytes::<NONCE_SIZE>();
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        scratch.clear();
+        scratch.extend_from_slice(footer_bytes);
+        let tag = match self {
+            Self::Aes128(cipher) => cipher.encrypt_in_place_detached(nonce, footer_aad, scratch),
+            Self::Aes192(cipher) => cipher.encrypt_in_place_detached(nonce, footer_aad, scratch),
+            Self::Aes256(cipher) => cipher.encrypt_in_place_detached(nonce, footer_aad, scratch),
+        }
+        .map_err(|_err| CryptoError::AuthenticationFailed)?;
+        let mut sig = [0_u8; PLAINTEXT_FOOTER_SIGNATURE_SIZE];
+        sig[..NONCE_SIZE].copy_from_slice(&nonce_bytes);
+        sig[NONCE_SIZE..].copy_from_slice(tag.as_slice());
+        Ok(sig)
+    }
 }
 
 /// Pre-expanded AES block cipher reusable across AES-CTR page payloads in a column chunk.
@@ -252,6 +317,45 @@ impl AesCtrCipher {
         }
         Ok(consumed)
     }
+
+    /// Appends a length-prefixed AES-CTR payload (`len(u32 LE) || nonce(12) || ciphertext`)
+    /// to `out`.
+    pub(crate) fn encrypt_framed_append(
+        &self,
+        plaintext: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), CryptoError> {
+        let frame_len = NONCE_SIZE
+            .checked_add(plaintext.len())
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or(CryptoError::FrameLengthMismatch)?;
+        let nonce_bytes = random_bytes::<NONCE_SIZE>();
+        let mut iv = [0_u8; 16];
+        iv[..NONCE_SIZE].copy_from_slice(&nonce_bytes);
+        iv[15] = 1;
+
+        out.reserve(SIZE_PREFIX_LEN + frame_len as usize);
+        out.extend_from_slice(&frame_len.to_le_bytes());
+        out.extend_from_slice(&nonce_bytes);
+        let ct_start = out.len();
+        out.extend_from_slice(plaintext);
+        let ct_slice = &mut out[ct_start..];
+        match self {
+            Self::Aes128(cipher) => {
+                Aes128Ctr32Be::from_core(ctr::CtrCore::inner_iv_init(cipher.clone(), &iv.into()))
+                    .apply_keystream(ct_slice);
+            }
+            Self::Aes192(cipher) => {
+                Aes192Ctr32Be::from_core(ctr::CtrCore::inner_iv_init(cipher.clone(), &iv.into()))
+                    .apply_keystream(ct_slice);
+            }
+            Self::Aes256(cipher) => {
+                Aes256Ctr32Be::from_core(ctr::CtrCore::inner_iv_init(cipher.clone(), &iv.into()))
+                    .apply_keystream(ct_slice);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Decrypts an unframed AES-GCM buffer (`nonce(12) || ciphertext || tag(16)`) into `out`.
@@ -309,6 +413,38 @@ pub fn decrypt_ctr_framed(
     out: &mut Vec<u8>,
 ) -> Result<usize, CryptoError> {
     AesCtrCipher::new(key).decrypt_framed(input, out)
+}
+
+/// Encrypts `plaintext` as a length-prefixed AES-GCM module
+/// (`len(u32 LE) || nonce(12) || ciphertext || tag(16)`), clearing and writing into `out`.
+///
+/// # Errors
+///
+/// Returns [`CryptoError::FrameLengthMismatch`] if the framed payload exceeds `u32::MAX`
+/// bytes, or [`CryptoError::AuthenticationFailed`] if AES-GCM encryption fails.
+pub fn encrypt_gcm_framed(
+    key: &AesKey,
+    aad: &[u8],
+    plaintext: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), CryptoError> {
+    out.clear();
+    AesGcmCipher::new(key).encrypt_framed_append(aad, plaintext, out)
+}
+
+/// Computes the 28-byte AES-GCM signature (`nonce(12) || tag(16)`) appended to a plaintext
+/// Parquet footer (`PAR1` with `FileMetaData.encryption_algorithm`).
+///
+/// # Errors
+///
+/// Returns [`CryptoError::AuthenticationFailed`] if AES-GCM tag computation fails.
+pub fn sign_plaintext_footer(
+    key: &AesKey,
+    footer_aad: &[u8],
+    footer_bytes: &[u8],
+    scratch: &mut Vec<u8>,
+) -> Result<[u8; PLAINTEXT_FOOTER_SIGNATURE_SIZE], CryptoError> {
+    AesGcmCipher::new(key).sign_plaintext_footer(footer_aad, footer_bytes, scratch)
 }
 
 /// Verifies the 28-byte AES-GCM signature (`nonce(12) || tag(16)`) trailing a plaintext

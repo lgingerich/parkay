@@ -12,12 +12,13 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use parkay::Limits;
-use parkay::column::{
+use parkay::index::OffsetIndex;
+use parkay::read::column::{
     AncestorOutput, AncestorState, ChunkBytes, Codecs, ColumnOutput, ColumnReader, OutputBuffer,
     OutputState, ReadError, ReadOptions, RowSelection, Stopped, ValuesLayout,
 };
-use parkay::metadata::{Node, Repetition};
-use parkay::pruning::OffsetIndex;
+use parkay::schema::Node;
+use parkay::types::Repetition;
 use parquet::basic::{Compression, Encoding, ZstdLevel};
 use parquet::data_type::{ByteArray, FixedLenByteArray, Int96};
 use parquet::file::properties::{WriterProperties, WriterPropertiesBuilder, WriterVersion};
@@ -122,7 +123,10 @@ struct ReadResult {
 
 /// Collects optional ancestor definition-level thresholds (from outer to inner) for a
 /// single-column file.
-fn optional_ancestor_thresholds(opened: &OpenedFile, chunk: &parkay::column::Chunk) -> Vec<u8> {
+fn optional_ancestor_thresholds(
+    opened: &OpenedFile,
+    chunk: &parkay::read::column::Chunk,
+) -> Vec<u8> {
     let leaf = leaf_of(opened, chunk);
     let mut thresholds = Vec::new();
     let mut cur = leaf.parent();

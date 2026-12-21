@@ -3,7 +3,7 @@
 //! V1 pages, V2 header-only whole-page skips, `MissingBytes` mid-row, `BIT_PACKED`
 //! repetition levels, and every repeated-column error case.
 
-use parkay::column::{
+use parkay::read::column::{
     AncestorOutput, ChunkBytes, Codecs, ColumnOutput, OutputBuffer, OutputState, PageReadError,
     ReadError, ReadOptions, RleError, Stopped,
 };
@@ -632,7 +632,7 @@ fn v2_compressed_partial_skip_then_read_loads_dictionary_verifies_crc_and_decode
     assert!(matches!(
         bad_reader.read(bad_raw.bytes(), &mut codecs, &mut bad_out, 3),
         Err(ReadError::Page {
-            source: PageReadError::Framing(parkay::column::PageError::Checksum { .. }),
+            source: PageReadError::Framing(parkay::read::column::PageError::Checksum { .. }),
             ..
         })
     ));
@@ -708,7 +708,7 @@ fn skip_before_read_dictionary_in_dictionary_codes_mode_on_compressed_v1_repeate
     assert_eq!(dict_out_buf, dict_plain);
     assert_eq!(
         reader.dictionary_code_width(),
-        Some(parkay::column::DictionaryCodeWidth::U8)
+        Some(parkay::read::column::DictionaryCodeWidth::U8)
     );
 
     // Now skipping Row 0 and reading Row 1 yields code 2 cleanly.

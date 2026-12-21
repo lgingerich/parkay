@@ -159,7 +159,8 @@ pub(crate) fn choose_second_probe_pos(needle: &[u8]) -> usize {
 /// `v2 = splat(needle[pos2])`.
 ///
 /// Uses an overlapping final 16-byte SIMD chunk when `search_len >= 16` so haystacks of
-/// `>= needle.len() + 15` bytes execute zero scalar tail iterations.
+/// `>= needle.len() + 15` bytes execute zero scalar tail iterations and skip non-matching
+/// 16-byte blocks with a single `any()` horizontal check (`vmaxvq_u8` on NEON).
 #[inline(always)]
 pub(crate) fn find_subslice_simd<S: Simd>(
     simd: S,

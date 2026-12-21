@@ -27,9 +27,10 @@ use std::sync::OnceLock;
 
 use libfuzzer_sys::fuzz_target;
 use parkay::Limits;
-use parkay::metadata::{
-    ChunkFacts, ChunkSlot, Columns, ExtractError, Metadata, Opened, Request, Schema, open,
+use parkay::read::metadata::{
+    ChunkFacts, ChunkSlot, Columns, ExtractError, Metadata, Opened, Request, open,
 };
+use parkay::schema::Schema;
 
 /// Columns checked one at a time. A fuzzed schema can claim far more.
 const COLUMNS_ALONE_MAX: u32 = 4;

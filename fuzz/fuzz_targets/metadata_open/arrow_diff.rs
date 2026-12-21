@@ -18,10 +18,11 @@
 //!   `common::walk`.
 
 use parkay::Limits;
-use parkay::metadata::{
+use parkay::read::metadata::{
     ChunkFacts, ChunkSlot, ColumnOrder, Columns, CompressionCodec, Encoding, Location, LogicalType,
-    Metadata, Opened, PhysicalType, Repetition, Request, Schema, Statistics, TimeUnit, open,
+    Metadata, Opened, PhysicalType, Repetition, Request, Statistics, TimeUnit, open,
 };
+use parkay::schema::Schema;
 use parkay::thrift::{CompactReader, ElementType};
 use parquet::basic::{
     ColumnOrder as ArrowColumnOrder, CompressionCodec as ArrowCompressionCodec, ConvertedType,

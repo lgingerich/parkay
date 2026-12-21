@@ -91,6 +91,20 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "writer_malformed_input"
+path = "fuzz_targets/writer_malformed_input.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "writer_roundtrip_arrow_diff"
+path = "fuzz_targets/writer_roundtrip_arrow_diff.rs"
+test = false
+doc = false
+bench = false
+
 [lints.rust]
 unsafe_code = "deny"
 dead_code = "warn"

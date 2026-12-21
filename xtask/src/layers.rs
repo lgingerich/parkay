@@ -27,9 +27,22 @@ struct Rule {
     gated: &'static [&'static str],
 }
 
-/// External crates confined to particular layers: Arrow-specific validation belongs in
-/// Layer 3, and cryptographic backends belong in Layer 1 `crypto/`.
-const GATED_CRATES: &[&str] = &["simdutf8", "aes", "aes_gcm", "ctr", "frse"];
+/// Layer rules and root re-exports for one workspace library crate.
+struct CrateSpec {
+    /// Repository-relative source root (e.g. `crates/parkay/src`).
+    src_dir: &'static str,
+    /// Per-module layer rules for this crate.
+    rules: &'static [Rule],
+    /// Items re-exported at the crate root, mapped to the module that defines them.
+    root_reexports: &'static [(&'static str, &'static str)],
+    /// External crates confined to particular layers in this crate.
+    gated_crates: &'static [&'static str],
+}
+
+/// External crates confined to particular layers in `parkay`: Arrow-specific validation
+/// belongs in Layer 3, cryptographic backends belong in Layer 1 `crypto/`, and `frse`
+/// belongs in Layer 2 `encoding::frse_codec`.
+const PARKAY_GATED_CRATES: &[&str] = &["simdutf8", "aes", "aes_gcm", "ctr", "frse"];
 
 /// Allowed imports for every Layer 2 encoding: wire-level vocabulary, primitives, encoding
 /// errors, and the small helpers in `encoding/mod.rs`.
@@ -44,8 +57,10 @@ const ENCODING_BASE: &[&str] = &[
 /// prefix and suffix lengths as `DELTA_BINARY_PACKED`, so those encodings compose it.
 const ENCODING_DELTA_LENGTHS: &[&str] = &["encoding::delta_binary_packed::**"];
 
-/// The 4-layer DAG import matrix (`ARCHITECTURE.md`). A file belongs
-/// to the rule with the longest matching `unit`; anything inside its own unit is allowed.
+/// The 4-layer DAG import matrix for `crates/parkay/src` (`ARCHITECTURE.md`):
+/// Layers 0–2 are Common (never import `read` or `write`), and Layer 3 separates
+/// `read::*` from `write::*` cleanly. A file belongs to the rule with the longest
+/// matching `unit`; anything inside its own unit is allowed.
 const RULES: &[Rule] = &[
     // Layer 0: vocabulary, bounds, and public errors.
     Rule {
@@ -91,14 +106,52 @@ const RULES: &[Rule] = &[
         allow: &[&["errors::{VariantError}"]],
         gated: &[],
     },
-    // Layer 2: Parquet page framing and pure wire encodings.
+    // Layer 2: shared format structures, ordering, conversions, page framing, and pure encodings.
+    Rule {
+        unit: "schema",
+        isolate_children: false,
+        allow: &[&[
+            "types::**",
+            "limits::**",
+            "errors::**",
+            "primitives::**",
+            "thrift::**",
+        ]],
+        gated: &[],
+    },
+    Rule {
+        unit: "order",
+        isolate_children: false,
+        allow: &[&["types::**", "errors::**", "primitives::**"]],
+        gated: &[],
+    },
+    Rule {
+        unit: "convert",
+        isolate_children: false,
+        allow: &[&["types::**", "errors::**", "primitives::**"]],
+        gated: &[],
+    },
+    Rule {
+        unit: "index",
+        isolate_children: false,
+        allow: &[&[
+            "types::**",
+            "limits::**",
+            "errors::**",
+            "primitives::**",
+            "thrift::**",
+            "crypto::**",
+            "order::**",
+        ]],
+        gated: &[],
+    },
     Rule {
         unit: "page",
         isolate_children: false,
         allow: &[&[
             "types::**",
             "limits::**",
-            "errors::{PageError, PageStructure}",
+            "errors::{PageError, PageStructure, WriteError}",
             "thrift::**",
             "crypto::**",
         ]],
@@ -128,9 +181,15 @@ const RULES: &[Rule] = &[
         allow: &[ENCODING_BASE],
         gated: &["frse"],
     },
-    // Layer 3: public sans-I/O subsystems.
+    // Layer 3 (Read): public sans-I/O reading subsystems (acyclic: metadata -> pruning -> column).
     Rule {
-        unit: "metadata",
+        unit: "read",
+        isolate_children: false,
+        allow: &[],
+        gated: &[],
+    },
+    Rule {
+        unit: "read::metadata",
         isolate_children: false,
         allow: &[&[
             "types::**",
@@ -139,44 +198,74 @@ const RULES: &[Rule] = &[
             "primitives::**",
             "thrift::**",
             "crypto::**",
-        ]],
-        gated: &["simdutf8"],
-    },
-    Rule {
-        unit: "column",
-        isolate_children: false,
-        // `metadata::*` and `pruning::*` admit only what those modules export at their
-        // roots: their public APIs. Layer 3 remains acyclic (`metadata -> pruning -> column`).
-        allow: &[&[
-            "types::**",
-            "limits::**",
-            "errors::**",
-            "primitives::**",
-            "crypto::**",
-            "page::**",
-            "encoding::**",
-            "metadata::*",
-            "pruning::*",
-        ]],
-        gated: &["simdutf8"],
-    },
-    Rule {
-        unit: "pruning",
-        isolate_children: false,
-        allow: &[&[
-            "types::**",
-            "limits::**",
-            "errors::**",
-            "primitives::**",
-            "thrift::**",
-            "crypto::**",
-            "metadata::*",
+            "schema::*",
+            "index::*",
         ]],
         gated: &[],
     },
+    Rule {
+        unit: "read::pruning",
+        isolate_children: false,
+        allow: &[&[
+            "types::**",
+            "limits::**",
+            "errors::**",
+            "primitives::**",
+            "thrift::**",
+            "crypto::**",
+            "schema::*",
+            "order::**",
+            "index::*",
+            "read::metadata::*",
+        ]],
+        gated: &[],
+    },
+    Rule {
+        unit: "read::column",
+        isolate_children: false,
+        // `read::metadata::*` and `read::pruning::*` admit only what those modules export
+        // at their roots: their public APIs. Layer 3 remains acyclic (`metadata -> pruning -> column`).
+        allow: &[&[
+            "types::**",
+            "limits::**",
+            "errors::**",
+            "primitives::**",
+            "crypto::**",
+            "schema::*",
+            "order::**",
+            "convert::**",
+            "index::*",
+            "page::**",
+            "encoding::**",
+            "read::metadata::*",
+            "read::pruning::*",
+        ]],
+        gated: &["simdutf8"],
+    },
+    // Layer 3 (Write): public sans-I/O writing subsystem (isolated from `read::*`).
+    Rule {
+        unit: "write",
+        isolate_children: false,
+        allow: &[&[
+            "types::**",
+            "limits::**",
+            "errors::**",
+            "primitives::**",
+            "thrift::**",
+            "crypto::**",
+            "schema::*",
+            "order::**",
+            "convert::**",
+            "index::*",
+            "page::**",
+            "encoding::**",
+        ]],
+        gated: &["simdutf8"],
+    },
 ];
 
-/// Items `lib.rs` re-exports at the crate root, mapped to the module that defines them.
+/// Items `crates/parkay/src/lib.rs` re-exports at the crate root, mapped to the module
+/// that defines them.
 const ROOT_REEXPORTS: &[(&str, &str)] = &[
     ("Limits", "limits"),
     ("BLOOM_FILTER_SIZE_MAX_DEFAULT", "limits"),
@@ -187,10 +276,106 @@ const ROOT_REEXPORTS: &[(&str, &str)] = &[
     ("SCHEMA_DEPTH_MAX_DEFAULT", "limits"),
 ];
 
-/// Checks every source file under `root/crates/parkay/src` against [`RULES`], printing a
-/// report on failure.
+/// Common / Read / Write isolation rules for `crates/parkay-arrow/src`.
+const ARROW_RULES: &[Rule] = &[
+    Rule {
+        unit: "error",
+        isolate_children: false,
+        allow: &[],
+        gated: &[],
+    },
+    Rule {
+        unit: "variant",
+        isolate_children: false,
+        allow: &[&["error::*"]],
+        gated: &[],
+    },
+    Rule {
+        unit: "schema",
+        isolate_children: false,
+        allow: &[&["error::*"]],
+        gated: &[],
+    },
+    Rule {
+        unit: "read",
+        isolate_children: false,
+        allow: &[&["error::*", "variant::*", "schema::**"]],
+        gated: &[],
+    },
+    Rule {
+        unit: "write",
+        isolate_children: false,
+        allow: &[&["error::*", "variant::*", "schema::**"]],
+        gated: &[],
+    },
+];
+
+const ARROW_ROOT_REEXPORTS: &[(&str, &str)] = &[("ArrowError", "error")];
+
+/// Common / Read / Write / Orchestrator isolation rules for `crates/parkay-datafusion/src`.
+const DATAFUSION_RULES: &[Rule] = &[
+    Rule {
+        unit: "options",
+        isolate_children: false,
+        allow: &[],
+        gated: &[],
+    },
+    Rule {
+        unit: "read",
+        isolate_children: false,
+        allow: &[&["options::*"]],
+        gated: &[],
+    },
+    Rule {
+        unit: "write",
+        isolate_children: false,
+        allow: &[&["options::*"]],
+        gated: &[],
+    },
+    Rule {
+        unit: "format",
+        isolate_children: false,
+        allow: &[&["options::*", "read::**", "write::**"]],
+        gated: &[],
+    },
+    Rule {
+        unit: "table",
+        isolate_children: false,
+        allow: &[&["options::*", "format::*", "read::**", "write::**"]],
+        gated: &[],
+    },
+];
+
+const DATAFUSION_ROOT_REEXPORTS: &[(&str, &str)] = &[];
+
+const CRATE_SPECS: &[CrateSpec] = &[
+    CrateSpec {
+        src_dir: "crates/parkay/src",
+        rules: RULES,
+        root_reexports: ROOT_REEXPORTS,
+        gated_crates: PARKAY_GATED_CRATES,
+    },
+    CrateSpec {
+        src_dir: "crates/parkay-arrow/src",
+        rules: ARROW_RULES,
+        root_reexports: ARROW_ROOT_REEXPORTS,
+        gated_crates: &[],
+    },
+    CrateSpec {
+        src_dir: "crates/parkay-datafusion/src",
+        rules: DATAFUSION_RULES,
+        root_reexports: DATAFUSION_ROOT_REEXPORTS,
+        gated_crates: &[],
+    },
+];
+
+/// Checks every workspace library crate (`parkay`, `parkay-arrow`, `parkay-datafusion`)
+/// against its layer DAG rules, printing a report on failure.
 pub fn check_layers(root: &Path) -> Result<(), String> {
-    let violations = scan_crate(&root.join("crates/parkay/src"))?;
+    let mut violations = Vec::new();
+    for spec in CRATE_SPECS {
+        violations.extend(scan_crate_with_spec(&root.join(spec.src_dir), spec)?);
+    }
     if violations.is_empty() {
         return Ok(());
     }
@@ -202,7 +387,7 @@ pub fn check_layers(root: &Path) -> Result<(), String> {
         );
     }
     println!(
-        "  hint: the allowed imports per layer are `RULES` in {}; see ARCHITECTURE.md",
+        "  hint: the allowed imports per layer are in {}; see ARCHITECTURE.md",
         rel_path(&crate::root().join("xtask/src/layers.rs"))
     );
     Err("check failed at `layers`".into())
@@ -218,7 +403,7 @@ struct Violation {
     target: String,
 }
 
-fn scan_crate(src: &Path) -> Result<Vec<Violation>, String> {
+fn scan_crate_with_spec(src: &Path, spec: &CrateSpec) -> Result<Vec<Violation>, String> {
     let files = source_files(src)?;
     let mut test_modules = Vec::new();
     let mut scanned = Vec::new();
@@ -228,7 +413,7 @@ fn scan_crate(src: &Path) -> Result<Vec<Violation>, String> {
         };
         let text = std::fs::read_to_string(file)
             .map_err(|e| format!("failed to read {}: {e}", file.display()))?;
-        let scan = scan_tokens(&tokenize(&text), &module);
+        let scan = scan_tokens(&tokenize(&text), &module, spec.gated_crates);
         for child in &scan.test_children {
             let mut path = module.clone();
             path.push(child.clone());
@@ -242,8 +427,8 @@ fn scan_crate(src: &Path) -> Result<Vec<Violation>, String> {
         if test_modules.iter().any(|test| module.starts_with(test)) {
             continue;
         }
-        let file_name = format!("src/{}", relative_display(src, file));
-        let Some((unit, rule)) = rule_for(&module) else {
+        let file_name = format!("{}/{}", spec.src_dir, relative_display(src, file));
+        let Some((unit, rule)) = rule_for_in(spec.rules, &module) else {
             violations.push(Violation {
                 file: file_name,
                 line: 1,
@@ -254,7 +439,7 @@ fn scan_crate(src: &Path) -> Result<Vec<Violation>, String> {
         };
         let unit_name = unit.join("::");
         for reference in scan.references {
-            let target = match resolve(src, &reference.segments) {
+            let target = match resolve(src, &reference.segments, spec.root_reexports) {
                 Ok(target) => target,
                 Err(message) => {
                     violations.push(Violation {
@@ -289,6 +474,19 @@ fn scan_crate(src: &Path) -> Result<Vec<Violation>, String> {
         }
     }
     Ok(violations)
+}
+
+#[cfg(test)]
+fn scan_crate(src: &Path) -> Result<Vec<Violation>, String> {
+    scan_crate_with_spec(
+        src,
+        &CrateSpec {
+            src_dir: "src",
+            rules: RULES,
+            root_reexports: ROOT_REEXPORTS,
+            gated_crates: PARKAY_GATED_CRATES,
+        },
+    )
 }
 
 /// Every `.rs` file under `src`, sorted, so reports are stable.
@@ -338,8 +536,8 @@ fn module_path(src: &Path, file: &Path) -> Option<Vec<String>> {
 
 /// The rule a module falls under and its unit (the rule's module, or its child when the
 /// rule isolates children).
-fn rule_for(module: &[String]) -> Option<(Vec<String>, &'static Rule)> {
-    let rule = RULES
+fn rule_for_in(rules: &'static [Rule], module: &[String]) -> Option<(Vec<String>, &'static Rule)> {
+    let rule = rules
         .iter()
         .filter(|rule| module.starts_with(&segments(rule.unit)))
         .max_by_key(|rule| rule.unit.split("::").count())?;
@@ -350,6 +548,11 @@ fn rule_for(module: &[String]) -> Option<(Vec<String>, &'static Rule)> {
         unit.push(child.clone());
     }
     Some((unit, rule))
+}
+
+#[cfg(test)]
+fn rule_for(module: &[String]) -> Option<(Vec<String>, &'static Rule)> {
+    rule_for_in(RULES, module)
 }
 
 fn segments(path: &str) -> Vec<String> {
@@ -374,7 +577,7 @@ impl std::fmt::Display for Target {
 }
 
 /// Resolves an absolute path (segments after `crate::`) against the module files on disk.
-fn resolve(src: &Path, path: &[String]) -> Result<Target, String> {
+fn resolve(src: &Path, path: &[String], root_reexports: &[(&str, &str)]) -> Result<Target, String> {
     let mut module = Vec::new();
     let mut dir = src.to_path_buf();
     for segment in path {
@@ -400,7 +603,7 @@ fn resolve(src: &Path, path: &[String]) -> Result<Target, String> {
     let Some(item) = item else {
         return Err("`crate` itself".into());
     };
-    let Some(&(_, owner)) = ROOT_REEXPORTS.iter().find(|(name, _)| *name == item) else {
+    let Some(&(_, owner)) = root_reexports.iter().find(|(name, _)| *name == item) else {
         return Err(format!(
             "crate::{item} (unknown root item; add it to ROOT_REEXPORTS)"
         ));
@@ -667,7 +870,7 @@ fn is_path_sep(token: Option<&Token>) -> bool {
 }
 
 /// Collects references from a file's tokens, skipping `#[cfg(test)]` items and `pub(...)`.
-fn scan_tokens(tokens: &[Token], file_module: &[String]) -> Scan {
+fn scan_tokens(tokens: &[Token], file_module: &[String], gated_crates: &[&str]) -> Scan {
     let mut scan = Scan::default();
     // Inline `mod name { .. }` blocks, with the brace depth inside each.
     let mut inline: Vec<(String, usize)> = Vec::new();
@@ -703,7 +906,7 @@ fn scan_tokens(tokens: &[Token], file_module: &[String]) -> Scan {
                     continue;
                 }
             }
-            Kind::Ident(name) if GATED_CRATES.contains(&name.as_str()) => {
+            Kind::Ident(name) if gated_crates.contains(&name.as_str()) => {
                 scan.gated.push((token.line, name.clone()));
             }
             Kind::Ident(name)
@@ -893,8 +1096,8 @@ fn parse_path_tree(
 #[cfg(test)]
 mod tests {
     use super::{
-        Kind, RULES, Reference, Target, module_path, pattern_allows, rule_for, scan_crate,
-        scan_tokens, tokenize,
+        CRATE_SPECS, Kind, PARKAY_GATED_CRATES, Reference, Target, module_path, pattern_allows,
+        rule_for, scan_crate, scan_tokens, tokenize,
     };
     use crate::TempDir;
     use std::path::Path;
@@ -914,7 +1117,7 @@ mod tests {
     }
 
     fn paths(text: &str, module: &[&str]) -> Vec<Vec<String>> {
-        scan_tokens(&tokenize(text), &strings(module))
+        scan_tokens(&tokenize(text), &strings(module), PARKAY_GATED_CRATES)
             .references
             .into_iter()
             .map(|r| r.segments)
@@ -1002,7 +1205,11 @@ mod tests {
                     #[cfg(test)]\nuse crate::thrift::Y;\n\
                     #[cfg(any(test, feature = \"internals\"))]\nuse crate::thrift::Z;\n\
                     pub(in crate::metadata) fn f() { simdutf8::basic::from_utf8(b); }";
-        let scan = scan_tokens(&tokenize(text), &strings(&["metadata"]));
+        let scan = scan_tokens(
+            &tokenize(text),
+            &strings(&["read", "metadata"]),
+            PARKAY_GATED_CRATES,
+        );
         assert_eq!(scan.test_children, strings(&["tests", "test_support"]));
         assert_eq!(
             scan.references,
@@ -1027,9 +1234,11 @@ mod tests {
             Some(strings(&["encoding", "delta_byte_array"]))
         );
         assert_eq!(
-            unit(&["metadata", "wire", "statistics"]),
-            Some(strings(&["metadata"]))
+            unit(&["read", "metadata", "wire", "statistics"]),
+            Some(strings(&["read", "metadata"]))
         );
+        assert_eq!(unit(&["read"]), Some(strings(&["read"])));
+        assert_eq!(unit(&["write", "column"]), Some(strings(&["write"])));
         assert_eq!(unit(&["unknown"]), None);
     }
 
@@ -1067,10 +1276,12 @@ mod tests {
             "errors::{A, B}",
             &target(&["errors"], None)
         ));
-        // Every pattern in the table parses.
-        for rule in RULES {
-            for pattern in rule.allow.iter().flat_map(|group| group.iter()) {
-                pattern_allows(pattern, &target(&["x"], None));
+        // Every pattern in every crate's rule table parses.
+        for spec in CRATE_SPECS {
+            for rule in spec.rules {
+                for pattern in rule.allow.iter().flat_map(|group| group.iter()) {
+                    pattern_allows(pattern, &target(&["x"], None));
+                }
             }
         }
     }
@@ -1153,9 +1364,9 @@ mod tests {
     fn crate_scan_rejects_unknown_modules_and_root_items() {
         let base = TempDir::new("layers-unknown");
         let src = base.join("src");
-        write(&src, "lib.rs", "mod brand_new; mod column;");
+        write(&src, "lib.rs", "mod brand_new; mod read;");
         write(&src, "brand_new.rs", "");
-        write(&src, "column/mod.rs", "use crate::Mystery;");
+        write(&src, "read/column/mod.rs", "use crate::Mystery;");
         let violations = scan_crate(&src).expect("scan");
         let targets: Vec<_> = violations.iter().map(|v| v.target.as_str()).collect();
         assert_eq!(

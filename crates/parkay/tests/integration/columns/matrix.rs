@@ -5,11 +5,11 @@
 //! [`ColumnCase`] and keeps only what is specific to it.
 
 use parkay::Limits;
-use parkay::column::{
+use parkay::read::column::{
     Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadError, ReadOptions, Stopped,
     ValuesLayout,
 };
-use parkay::metadata::PhysicalType;
+use parkay::types::PhysicalType;
 use parquet::basic::{Compression, Encoding};
 use parquet::file::properties::{WriterProperties, WriterPropertiesBuilder, WriterVersion};
 

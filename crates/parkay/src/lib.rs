@@ -1,17 +1,25 @@
-//! A high-performance, sans-I/O Parquet reader (with writer planned).
+//! A high-performance, sans-I/O Parquet reader and writer.
 //!
-//! Parkay decodes Parquet footers and metadata lazily (see [`metadata`]), reads column
-//! chunks—flat, inside optional structs, and repeated lists/maps—directly into
-//! caller-owned Arrow-layout buffers (see [`mod@column`]), evaluates single-column
-//! predicates against statistics, page indexes, Bloom filters, and encoded pages (see
-//! [`pruning`]), decodes binary Parquet `VARIANT` values (see [`variant`]), and supports
-//! Parquet Modular Encryption behind the `encryption` feature.
+//! Parkay separates shared format layers from reading and writing:
+//!
+//! - **Common format layers:** [`types`], [`Limits`], [`errors`], [`schema`] (`Schema`,
+//!   `Node`, `SchemaBuilder`), [`index`] (`OffsetIndex`, `ColumnIndex`, `BloomFilter`),
+//!   [`variant`] (Parquet binary Variant v1), and [`crypto`] (Parquet Modular Encryption
+//!   behind the `encryption` feature).
+//! - **Reading ([`read`]):** [`read::metadata`] (lazy footer opening and batched
+//!   chunk-fact extraction), [`read::pruning`] (single-column row-group, page-index, and
+//!   Bloom-filter pruning), and [`read::column`] (sans-I/O column chunk reading directly
+//!   into caller-owned Arrow-layout buffers).
+//! - **Writing ([`mod@write`]):** [`write::ColumnWriter`] (sans-I/O column chunk encoding into
+//!   reusable [`write::ChunkBuffer`]s with dictionary/ALP/delta/BSS/Auto encoding, statistics,
+//!   page indexes, Bloom filters, nested Dremel levels, all 8 codecs, and Modular Encryption),
+//!   [`write::Compressors`], and [`write::FileWriter`] / [`write::RowGroupWriter`].
 //!
 //! # Quick Start (Sans-I/O)
 //!
 //! ```no_run
 //! use parkay::Limits;
-//! use parkay::metadata::{ChunkFacts, Columns, Opened, Request, open};
+//! use parkay::read::metadata::{ChunkFacts, Columns, Opened, Request, open};
 //!
 //! # fn example(tail: &[u8], file_size: u64) -> Result<(), Box<dyn std::error::Error>> {
 //! let Opened::File { metadata, schema: Some(schema) } =
@@ -42,17 +50,20 @@
     clippy::print_stdout
 )]
 
-pub mod column;
+mod convert;
 #[cfg(feature = "encryption")]
 pub mod crypto;
 mod encoding;
 pub mod errors;
+pub mod index;
 mod limits;
-pub mod metadata;
+mod order;
 mod primitives;
-pub mod pruning;
+pub mod read;
+pub mod schema;
 pub mod types;
 pub mod variant;
+pub mod write;
 
 pub use limits::{
     BLOOM_FILTER_SIZE_MAX_DEFAULT, FOOTER_SIZE_MAX_DEFAULT, Limits, PAGE_HEADER_SIZE_MAX_DEFAULT,
@@ -87,38 +98,38 @@ mod thrift;
 const _: () = {
     const fn movable_and_shareable<T: Send + Sync>() {}
     movable_and_shareable::<Limits>();
-    movable_and_shareable::<metadata::Metadata>();
-    movable_and_shareable::<metadata::Schema>();
-    movable_and_shareable::<metadata::ChunkFacts>();
-    movable_and_shareable::<metadata::ByteRange>();
-    movable_and_shareable::<metadata::PageIndexLocations>();
-    movable_and_shareable::<metadata::BloomFilterLocation>();
-    movable_and_shareable::<metadata::SortingColumn>();
-    movable_and_shareable::<metadata::SizeStatistics>();
-    movable_and_shareable::<column::Chunk>();
-    movable_and_shareable::<column::BinaryLayout>();
-    movable_and_shareable::<column::DictionaryCodeWidth>();
-    movable_and_shareable::<column::OwnedViewBuffer>();
-    movable_and_shareable::<column::ViewBuffer>();
-    movable_and_shareable::<column::ReadOptions>();
-    movable_and_shareable::<column::ColumnReader>();
-    movable_and_shareable::<column::Codecs>();
-    movable_and_shareable::<column::Progress>();
-    movable_and_shareable::<column::SelectionProgress>();
-    movable_and_shareable::<column::FilterProgress>();
-    movable_and_shareable::<column::RowSelection<'static>>();
-    movable_and_shareable::<column::RowSelectionMut<'static>>();
-    movable_and_shareable::<pruning::OffsetIndex>();
-    movable_and_shareable::<pruning::PageLocation>();
-    movable_and_shareable::<pruning::ColumnIndex>();
-    movable_and_shareable::<pruning::BloomFilterHeader>();
-    movable_and_shareable::<pruning::BloomFilter<'static>>();
-    movable_and_shareable::<pruning::Value<'static>>();
-    movable_and_shareable::<pruning::FloatOrder>();
-    movable_and_shareable::<pruning::Predicate<'static>>();
-    movable_and_shareable::<pruning::PruneResult>();
-    movable_and_shareable::<pruning::ColumnPruner>();
-    movable_and_shareable::<pruning::PageSelection>();
+    movable_and_shareable::<schema::Schema>();
+    movable_and_shareable::<read::metadata::Metadata>();
+    movable_and_shareable::<read::metadata::ChunkFacts>();
+    movable_and_shareable::<read::metadata::ByteRange>();
+    movable_and_shareable::<read::metadata::PageIndexLocations>();
+    movable_and_shareable::<read::metadata::BloomFilterLocation>();
+    movable_and_shareable::<read::metadata::SortingColumn>();
+    movable_and_shareable::<read::metadata::SizeStatistics>();
+    movable_and_shareable::<read::column::Chunk>();
+    movable_and_shareable::<read::column::BinaryLayout>();
+    movable_and_shareable::<read::column::DictionaryCodeWidth>();
+    movable_and_shareable::<read::column::OwnedViewBuffer>();
+    movable_and_shareable::<read::column::ViewBuffer>();
+    movable_and_shareable::<read::column::ReadOptions>();
+    movable_and_shareable::<read::column::ColumnReader>();
+    movable_and_shareable::<read::column::Codecs>();
+    movable_and_shareable::<read::column::Progress>();
+    movable_and_shareable::<read::column::SelectionProgress>();
+    movable_and_shareable::<read::column::FilterProgress>();
+    movable_and_shareable::<read::column::RowSelection<'static>>();
+    movable_and_shareable::<read::column::RowSelectionMut<'static>>();
+    movable_and_shareable::<index::OffsetIndex>();
+    movable_and_shareable::<index::PageLocation>();
+    movable_and_shareable::<index::ColumnIndex>();
+    movable_and_shareable::<index::BloomFilterHeader>();
+    movable_and_shareable::<index::BloomFilter<'static>>();
+    movable_and_shareable::<read::pruning::Value<'static>>();
+    movable_and_shareable::<read::pruning::FloatOrder>();
+    movable_and_shareable::<read::pruning::Predicate<'static>>();
+    movable_and_shareable::<read::pruning::PruneResult>();
+    movable_and_shareable::<read::pruning::ColumnPruner>();
+    movable_and_shareable::<read::pruning::PageSelection>();
     movable_and_shareable::<types::BoundaryOrder>();
     movable_and_shareable::<errors::ThriftError>();
     movable_and_shareable::<errors::FooterError>();
@@ -132,6 +143,21 @@ const _: () = {
     movable_and_shareable::<errors::PageError>();
     movable_and_shareable::<errors::IndexError>();
     movable_and_shareable::<errors::IndexStructure>();
+    movable_and_shareable::<errors::SchemaBuildError>();
+    movable_and_shareable::<errors::WriteError>();
+    movable_and_shareable::<schema::SchemaBuilder>();
+    movable_and_shareable::<schema::LeafSpec>();
+    movable_and_shareable::<schema::GroupSpec>();
+    movable_and_shareable::<write::Compressors>();
+    movable_and_shareable::<write::Compression>();
+    movable_and_shareable::<write::WriterOptions>();
+    movable_and_shareable::<write::ColumnWriterOptions>();
+    movable_and_shareable::<write::ChunkBuffer>();
+    movable_and_shareable::<write::ColumnWriter>();
+    movable_and_shareable::<write::FinishedChunk>();
+    movable_and_shareable::<write::FinishedChunkMeta>();
+    movable_and_shareable::<write::FileWriter>();
+    movable_and_shareable::<write::ColumnInput<'static>>();
     movable_and_shareable::<errors::RleError>();
     movable_and_shareable::<errors::DeltaError>();
     movable_and_shareable::<errors::DeltaByteArrayError>();
@@ -147,7 +173,9 @@ const _: () = {
         movable_and_shareable::<crypto::ModuleType>();
         movable_and_shareable::<crypto::FileAad>();
         movable_and_shareable::<crypto::ColumnDecryptor>();
+        movable_and_shareable::<crypto::ColumnEncryptor>();
         movable_and_shareable::<crypto::FileDecryptionProperties>();
+        movable_and_shareable::<crypto::FileEncryptionProperties>();
         movable_and_shareable::<errors::CryptoError>();
     }
 };

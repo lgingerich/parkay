@@ -25,7 +25,7 @@ use crate::errors::AlpError;
 use crate::primitives::{
     Bits, BitsMut, PackedU32Sink, PackedU32SinkFactory, PackedU64Sink, PackedU64SinkFactory,
     and_bits_in_place, any_bit_set, drive_packed_u32, drive_packed_u64, fill_bits_preserving,
-    unpack_group_padded, unpack_groups_u32, unpack_groups_u64,
+    pack_groups_u32, pack_groups_u64, unpack_group_padded, unpack_groups_u32, unpack_groups_u64,
 };
 
 /// Byte length of the ALP page-level header.
@@ -2414,6 +2414,674 @@ fn visit_unsorted_exceptions<const W: usize>(
     }
     vector.exceptions =
         ExceptionState::UnsortedCachedAt(u16::try_from(start + advanced).unwrap_or(u16::MAX));
+}
+
+// ============================================================================
+// Parquet 2.14.0 ALP Encoder (mode 0 = ALP, integer_encoding 0 = FOR + bitpack)
+// ============================================================================
+
+/// Default ALP encoding vector size (`1 << 10 = 1,024` elements per vector).
+const ALP_ENCODE_LOG_VECTOR_SIZE: u8 = 10;
+const ALP_ENCODE_VECTOR_SIZE: usize = 1 << ALP_ENCODE_LOG_VECTOR_SIZE;
+/// Top-K `(exponent, factor)` pairs cached once per chunk for 2-level ALP sampling.
+const ALP_TOP_K: usize = 5;
+
+/// Top-K `(exponent, factor)` candidates discovered once per chunk via coarse sampling.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AlpSampleCache {
+    pairs: [(u8, u8); ALP_TOP_K],
+    len: usize,
+}
+
+impl Default for AlpSampleCache {
+    fn default() -> Self {
+        Self {
+            pairs: [(0, 0); ALP_TOP_K],
+            len: 0,
+        }
+    }
+}
+
+impl AlpSampleCache {
+    #[inline]
+    fn as_slice(&self) -> &[(u8, u8)] {
+        &self.pairs[..self.len]
+    }
+}
+
+/// Exact IEEE-754 `-2^31` (`i32::MIN`) and `+2^31` (`i32::MAX + 1`) as `f32`.
+const F32_I32_MIN: f32 = f32::from_bits(0xCF00_0000);
+const F32_I32_BOUND: f32 = f32::from_bits(0x4F00_0000);
+/// Exact IEEE-754 `-2^63` (`i64::MIN`) and `+2^63` (`i64::MAX + 1`) as `f64`.
+const F64_I64_MIN: f64 = f64::from_bits(0xC3E0_0000_0000_0000);
+const F64_I64_BOUND: f64 = f64::from_bits(0x43E0_0000_0000_0000);
+
+#[inline]
+fn try_encode_f32_scalars(
+    v: f32,
+    pow_e: f32,
+    neg_e: f32,
+    pow_f: f32,
+    neg_f: f32,
+    has_f: bool,
+) -> Option<i32> {
+    let scaled = if has_f {
+        (v * pow_e) * neg_f
+    } else {
+        v * pow_e
+    };
+    let rounded = scaled.round_ties_even();
+    if !rounded.is_finite() || rounded < F32_I32_MIN || rounded >= F32_I32_BOUND {
+        return None;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "bounds check above guarantees finite value in [i32::MIN, 2^31)"
+    )]
+    let cand = rounded as i32;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "exact round-trip verified below against v.to_bits()"
+    )]
+    let decoded = if has_f {
+        ((cand as f32) * pow_f) * neg_e
+    } else {
+        (cand as f32) * neg_e
+    };
+    (decoded.to_bits() == v.to_bits()).then_some(cand)
+}
+
+#[inline]
+fn try_encode_f64_scalars(
+    v: f64,
+    pow_e: f64,
+    neg_e: f64,
+    pow_f: f64,
+    neg_f: f64,
+    has_f: bool,
+) -> Option<i64> {
+    let scaled = if has_f {
+        (v * pow_e) * neg_f
+    } else {
+        v * pow_e
+    };
+    let rounded = scaled.round_ties_even();
+    if !rounded.is_finite() || rounded < F64_I64_MIN || rounded >= F64_I64_BOUND {
+        return None;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "bounds check above guarantees finite value in [i64::MIN, 2^63)"
+    )]
+    let cand = rounded as i64;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "exact round-trip verified below against v.to_bits()"
+    )]
+    let decoded = if has_f {
+        ((cand as f64) * pow_f) * neg_e
+    } else {
+        (cand as f64) * neg_e
+    };
+    (decoded.to_bits() == v.to_bits()).then_some(cand)
+}
+
+/// Scores `(e, f)` on `sample`, returning `None` early via exact branch-and-bound once
+/// exception cost alone reaches `cutoff`.
+fn score_pair_f32_bounded(sample: &[f32], e: u8, f: u8, cutoff: usize) -> Option<(usize, usize)> {
+    const EXC_BITS: usize = 16 + 32;
+    let pow_e = POW10_F32[usize::from(e)];
+    let neg_e = NEG_POW10_F32[usize::from(e)];
+    let pow_f = POW10_F32[usize::from(f)];
+    let neg_f = NEG_POW10_F32[usize::from(f)];
+    let has_f = f != 0;
+
+    let mut exc = 0_usize;
+    let mut lo = i32::MAX;
+    let mut hi = i32::MIN;
+    let mut any = false;
+    for &v in sample {
+        if let Some(c) = try_encode_f32_scalars(v, pow_e, neg_e, pow_f, neg_f, has_f) {
+            lo = lo.min(c);
+            hi = hi.max(c);
+            any = true;
+        } else {
+            exc += 1;
+            if exc * EXC_BITS >= cutoff {
+                return None;
+            }
+        }
+    }
+    let bw = if any {
+        let range = hi.wrapping_sub(lo).cast_unsigned();
+        range.bit_width() as usize
+    } else {
+        0
+    };
+    let est_bits = sample.len() * bw + exc * EXC_BITS;
+    Some((est_bits, exc))
+}
+
+/// Scores `(e, f)` on `sample`, returning `None` early via exact branch-and-bound once
+/// exception cost alone reaches `cutoff`.
+fn score_pair_f64_bounded(sample: &[f64], e: u8, f: u8, cutoff: usize) -> Option<(usize, usize)> {
+    const EXC_BITS: usize = 16 + 64;
+    let pow_e = POW10_F64[usize::from(e)];
+    let neg_e = NEG_POW10_F64[usize::from(e)];
+    let pow_f = POW10_F64[usize::from(f)];
+    let neg_f = NEG_POW10_F64[usize::from(f)];
+    let has_f = f != 0;
+
+    let mut exc = 0_usize;
+    let mut lo = i64::MAX;
+    let mut hi = i64::MIN;
+    let mut any = false;
+    for &v in sample {
+        if let Some(c) = try_encode_f64_scalars(v, pow_e, neg_e, pow_f, neg_f, has_f) {
+            lo = lo.min(c);
+            hi = hi.max(c);
+            any = true;
+        } else {
+            exc += 1;
+            if exc * EXC_BITS >= cutoff {
+                return None;
+            }
+        }
+    }
+    let bw = if any {
+        let range = hi.wrapping_sub(lo).cast_unsigned();
+        range.bit_width() as usize
+    } else {
+        0
+    };
+    let est_bits = sample.len() * bw + exc * EXC_BITS;
+    Some((est_bits, exc))
+}
+
+fn insert_top_k(
+    top: &mut [(usize, u8, u8); ALP_TOP_K],
+    len: &mut usize,
+    cost: usize,
+    e: u8,
+    f: u8,
+) {
+    let mut pos = *len;
+    while pos > 0 && cost < top[pos - 1].0 {
+        if pos < ALP_TOP_K {
+            top[pos] = top[pos - 1];
+        }
+        pos -= 1;
+    }
+    if pos < ALP_TOP_K {
+        top[pos] = (cost, e, f);
+        if *len < ALP_TOP_K {
+            *len += 1;
+        }
+    }
+}
+
+/// Level-1 ALP chunk sampler for `FLOAT`: searches all 66 `(e, f)` pairs on up to 256
+/// strided values (with exact branch-and-bound pruning) and returns
+/// `(top_k_cache, best_exception_rate)`.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "exception ratio is a heuristic over <= 256 samples"
+)]
+pub(crate) fn alp_sample_chunk_f32(values_le: &[u8]) -> (AlpSampleCache, f64) {
+    let (chunks, _) = values_le.as_chunks::<4>();
+    if chunks.is_empty() {
+        return (AlpSampleCache::default(), 0.0);
+    }
+    let step = (chunks.len() / 256).max(1);
+    let mut sample = [0.0_f32; 256];
+    let mut n = 0_usize;
+    let mut idx = 0_usize;
+    while idx < chunks.len() && n < 256 {
+        sample[n] = f32::from_le_bytes(chunks[idx]);
+        n += 1;
+        idx += step;
+    }
+    let mut top = [(usize::MAX, 0_u8, 0_u8); ALP_TOP_K];
+    let mut top_len = 0_usize;
+    let mut best_exc = n;
+    let mut best_cost = usize::MAX;
+    for e in 0..=ALP_EXPONENT_MAX_F32 {
+        for f in 0..=e {
+            let cutoff = if top_len == ALP_TOP_K {
+                top[ALP_TOP_K - 1].0
+            } else {
+                usize::MAX
+            };
+            let Some((cost, exc)) = score_pair_f32_bounded(&sample[..n], e, f, cutoff) else {
+                continue;
+            };
+            if cost < best_cost {
+                best_cost = cost;
+                best_exc = exc;
+            }
+            insert_top_k(&mut top, &mut top_len, cost, e, f);
+        }
+    }
+    let mut cache = AlpSampleCache {
+        pairs: [(0, 0); ALP_TOP_K],
+        len: top_len,
+    };
+    for i in 0..top_len {
+        cache.pairs[i] = (top[i].1, top[i].2);
+    }
+    (cache, (best_exc as f64) / (n as f64))
+}
+
+/// Level-1 ALP chunk sampler for `DOUBLE`: searches all 190 `(e, f)` pairs on up to 256
+/// strided values (with exact branch-and-bound pruning) and returns
+/// `(top_k_cache, best_exception_rate)`.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "exception ratio is a heuristic over <= 256 samples"
+)]
+pub(crate) fn alp_sample_chunk_f64(values_le: &[u8]) -> (AlpSampleCache, f64) {
+    let (chunks, _) = values_le.as_chunks::<8>();
+    if chunks.is_empty() {
+        return (AlpSampleCache::default(), 0.0);
+    }
+    let step = (chunks.len() / 256).max(1);
+    let mut sample = [0.0_f64; 256];
+    let mut n = 0_usize;
+    let mut idx = 0_usize;
+    while idx < chunks.len() && n < 256 {
+        sample[n] = f64::from_le_bytes(chunks[idx]);
+        n += 1;
+        idx += step;
+    }
+    let mut top = [(usize::MAX, 0_u8, 0_u8); ALP_TOP_K];
+    let mut top_len = 0_usize;
+    let mut best_exc = n;
+    let mut best_cost = usize::MAX;
+    for e in 0..=ALP_EXPONENT_MAX_F64 {
+        for f in 0..=e {
+            let cutoff = if top_len == ALP_TOP_K {
+                top[ALP_TOP_K - 1].0
+            } else {
+                usize::MAX
+            };
+            let Some((cost, exc)) = score_pair_f64_bounded(&sample[..n], e, f, cutoff) else {
+                continue;
+            };
+            if cost < best_cost {
+                best_cost = cost;
+                best_exc = exc;
+            }
+            insert_top_k(&mut top, &mut top_len, cost, e, f);
+        }
+    }
+    let mut cache = AlpSampleCache {
+        pairs: [(0, 0); ALP_TOP_K],
+        len: top_len,
+    };
+    for i in 0..top_len {
+        cache.pairs[i] = (top[i].1, top[i].2);
+    }
+    (cache, (best_exc as f64) / (n as f64))
+}
+
+/// Reusable per-page scratch buffers for `FLOAT` ALP vector encoding (allocated once per
+/// page instead of re-zeroed per 1,024-value vector).
+struct AlpVectorScratchF32 {
+    encoded: [i32; ALP_ENCODE_VECTOR_SIZE],
+    exc_pos: [u16; ALP_ENCODE_VECTOR_SIZE],
+    exc_val: [u32; ALP_ENCODE_VECTOR_SIZE],
+    deltas: [u32; ALP_ENCODE_VECTOR_SIZE],
+}
+
+impl AlpVectorScratchF32 {
+    const fn new() -> Self {
+        Self {
+            encoded: [0; ALP_ENCODE_VECTOR_SIZE],
+            exc_pos: [0; ALP_ENCODE_VECTOR_SIZE],
+            exc_val: [0; ALP_ENCODE_VECTOR_SIZE],
+            deltas: [0; ALP_ENCODE_VECTOR_SIZE],
+        }
+    }
+}
+
+/// Reusable per-page scratch buffers for `DOUBLE` ALP vector encoding (allocated once per
+/// page instead of re-zeroed per 1,024-value vector).
+struct AlpVectorScratchF64 {
+    encoded: [i64; ALP_ENCODE_VECTOR_SIZE],
+    exc_pos: [u16; ALP_ENCODE_VECTOR_SIZE],
+    exc_val: [u64; ALP_ENCODE_VECTOR_SIZE],
+    deltas: [u64; ALP_ENCODE_VECTOR_SIZE],
+}
+
+impl AlpVectorScratchF64 {
+    const fn new() -> Self {
+        Self {
+            encoded: [0; ALP_ENCODE_VECTOR_SIZE],
+            exc_pos: [0; ALP_ENCODE_VECTOR_SIZE],
+            exc_val: [0; ALP_ENCODE_VECTOR_SIZE],
+            deltas: [0; ALP_ENCODE_VECTOR_SIZE],
+        }
+    }
+}
+
+/// Encodes packed little-endian `FLOAT` values into Parquet 2.14 `ALP` appended to `out`.
+///
+/// When `allow_fallback` is `true`, aborts and restores `out` (returning `false`) if the
+/// first 2 vectors exceed 15% exceptions or the finished page exceeds `0.95 * values_le.len()`.
+pub(crate) fn encode_alp_f32_bytes(
+    values_le: &[u8],
+    cache: &mut AlpSampleCache,
+    allow_fallback: bool,
+    out: &mut Vec<u8>,
+) -> bool {
+    debug_assert!(values_le.len().is_multiple_of(4));
+    let (chunks, _) = values_le.as_chunks::<4>();
+    if chunks.is_empty() {
+        return true;
+    }
+    if cache.len == 0 {
+        let (sampled, _) = alp_sample_chunk_f32(values_le);
+        *cache = sampled;
+    }
+    let start = out.len();
+    let vector_count = chunks.len().div_ceil(ALP_ENCODE_VECTOR_SIZE);
+    out.push(ALP_COMPRESSION_MODE);
+    out.push(ALP_INTEGER_ENCODING);
+    out.push(ALP_ENCODE_LOG_VECTOR_SIZE);
+    out.extend_from_slice(&(chunks.len() as u32).cast_signed().to_le_bytes());
+
+    let offset_table_start = out.len();
+    out.resize(offset_table_start + vector_count * 4, 0);
+
+    let mut scratch = AlpVectorScratchF32::new();
+    let mut early_exc = 0_usize;
+    let mut early_vals = 0_usize;
+    for (vec_idx, vec_chunks) in chunks.chunks(ALP_ENCODE_VECTOR_SIZE).enumerate() {
+        let rel_offset = (out.len() - offset_table_start) as u32;
+        let slot = offset_table_start + vec_idx * 4;
+        out[slot..slot + 4].copy_from_slice(&rel_offset.to_le_bytes());
+
+        let exc_count = encode_alp_vector_f32(vec_chunks, cache.as_slice(), &mut scratch, out);
+        if allow_fallback && vec_idx < 2 {
+            early_exc += exc_count;
+            early_vals += vec_chunks.len();
+            if vec_idx == 1 && early_exc * 100 > early_vals * 15 {
+                out.truncate(start);
+                return false;
+            }
+        }
+    }
+    if allow_fallback && (out.len() - start) * 20 > values_le.len() * 19 {
+        out.truncate(start);
+        return false;
+    }
+    true
+}
+
+fn encode_alp_vector_f32(
+    vec_chunks: &[[u8; 4]],
+    candidates: &[(u8, u8)],
+    scratch: &mut AlpVectorScratchF32,
+    out: &mut Vec<u8>,
+) -> usize {
+    let vec_len = vec_chunks.len();
+    let (e, f) = if candidates.len() == 1 {
+        candidates[0]
+    } else {
+        let step = (vec_len / 32).max(1);
+        let mut mini = [0.0_f32; 32];
+        let mut m = 0_usize;
+        let mut idx = 0_usize;
+        while idx < vec_len && m < 32 {
+            mini[m] = f32::from_le_bytes(vec_chunks[idx]);
+            m += 1;
+            idx += step;
+        }
+        let mut best = (0_u8, 0_u8);
+        let mut best_cost = usize::MAX;
+        for &(ce, cf) in candidates {
+            if let Some((cost, _)) = score_pair_f32_bounded(&mini[..m], ce, cf, best_cost)
+                && cost < best_cost
+            {
+                best_cost = cost;
+                best = (ce, cf);
+            }
+        }
+        best
+    };
+
+    let pow_e = POW10_F32[usize::from(e)];
+    let neg_e = NEG_POW10_F32[usize::from(e)];
+    let pow_f = POW10_F32[usize::from(f)];
+    let neg_f = NEG_POW10_F32[usize::from(f)];
+    let has_f = f != 0;
+
+    let mut exc_count = 0_usize;
+    let mut min_int = i32::MAX;
+    let mut max_int = i32::MIN;
+    let mut has_non_exc = false;
+
+    for (i, &raw) in vec_chunks.iter().enumerate() {
+        let v = f32::from_le_bytes(raw);
+        if let Some(c) = try_encode_f32_scalars(v, pow_e, neg_e, pow_f, neg_f, has_f) {
+            scratch.encoded[i] = c;
+            min_int = min_int.min(c);
+            max_int = max_int.max(c);
+            has_non_exc = true;
+        } else {
+            scratch.exc_pos[exc_count] = i as u16;
+            scratch.exc_val[exc_count] = v.to_bits();
+            exc_count += 1;
+        }
+    }
+
+    let for_val = if has_non_exc { min_int } else { 0 };
+    let max_delta = if has_non_exc {
+        max_int.wrapping_sub(for_val).cast_unsigned()
+    } else {
+        0
+    };
+    let bw = max_delta.bit_width() as u8;
+    for &p in &scratch.exc_pos[..exc_count] {
+        scratch.encoded[usize::from(p)] = for_val;
+    }
+
+    for (dst, &val) in scratch.deltas[..vec_len]
+        .iter_mut()
+        .zip(&scratch.encoded[..vec_len])
+    {
+        *dst = val.wrapping_sub(for_val).cast_unsigned();
+    }
+
+    out.push(e);
+    out.push(f);
+    out.extend_from_slice(&(exc_count as u16).to_le_bytes());
+    out.extend_from_slice(&for_val.to_le_bytes());
+    out.push(bw);
+
+    if bw > 0 {
+        let full_len = vec_len & !7;
+        let full_bytes = (full_len / 8) * usize::from(bw);
+        let p_start = out.len();
+        out.resize(p_start + full_bytes, 0);
+        pack_groups_u32(&scratch.deltas[..full_len], &mut out[p_start..], bw);
+        let rem = vec_len & 7;
+        if rem > 0 {
+            let mut tail_vals = [0_u32; 8];
+            tail_vals[..rem].copy_from_slice(&scratch.deltas[full_len..vec_len]);
+            let mut tail_bytes = [0_u8; 32];
+            pack_groups_u32(&tail_vals, &mut tail_bytes[..usize::from(bw)], bw);
+            let exact_rem_bytes = (rem * usize::from(bw)).div_ceil(8);
+            out.extend_from_slice(&tail_bytes[..exact_rem_bytes]);
+        }
+    }
+    for &p in &scratch.exc_pos[..exc_count] {
+        out.extend_from_slice(&p.to_le_bytes());
+    }
+    for &bits in &scratch.exc_val[..exc_count] {
+        out.extend_from_slice(&bits.to_le_bytes());
+    }
+    exc_count
+}
+
+/// Encodes packed little-endian `DOUBLE` values into Parquet 2.14 `ALP` appended to `out`.
+///
+/// When `allow_fallback` is `true`, aborts and restores `out` (returning `false`) if the
+/// first 2 vectors exceed 15% exceptions or the finished page exceeds `0.95 * values_le.len()`.
+pub(crate) fn encode_alp_f64_bytes(
+    values_le: &[u8],
+    cache: &mut AlpSampleCache,
+    allow_fallback: bool,
+    out: &mut Vec<u8>,
+) -> bool {
+    debug_assert!(values_le.len().is_multiple_of(8));
+    let (chunks, _) = values_le.as_chunks::<8>();
+    if chunks.is_empty() {
+        return true;
+    }
+    if cache.len == 0 {
+        let (sampled, _) = alp_sample_chunk_f64(values_le);
+        *cache = sampled;
+    }
+    let start = out.len();
+    let vector_count = chunks.len().div_ceil(ALP_ENCODE_VECTOR_SIZE);
+    out.push(ALP_COMPRESSION_MODE);
+    out.push(ALP_INTEGER_ENCODING);
+    out.push(ALP_ENCODE_LOG_VECTOR_SIZE);
+    out.extend_from_slice(&(chunks.len() as u32).cast_signed().to_le_bytes());
+
+    let offset_table_start = out.len();
+    out.resize(offset_table_start + vector_count * 4, 0);
+
+    let mut scratch = AlpVectorScratchF64::new();
+    let mut early_exc = 0_usize;
+    let mut early_vals = 0_usize;
+    for (vec_idx, vec_chunks) in chunks.chunks(ALP_ENCODE_VECTOR_SIZE).enumerate() {
+        let rel_offset = (out.len() - offset_table_start) as u32;
+        let slot = offset_table_start + vec_idx * 4;
+        out[slot..slot + 4].copy_from_slice(&rel_offset.to_le_bytes());
+
+        let exc_count = encode_alp_vector_f64(vec_chunks, cache.as_slice(), &mut scratch, out);
+        if allow_fallback && vec_idx < 2 {
+            early_exc += exc_count;
+            early_vals += vec_chunks.len();
+            if vec_idx == 1 && early_exc * 100 > early_vals * 15 {
+                out.truncate(start);
+                return false;
+            }
+        }
+    }
+    if allow_fallback && (out.len() - start) * 20 > values_le.len() * 19 {
+        out.truncate(start);
+        return false;
+    }
+    true
+}
+
+fn encode_alp_vector_f64(
+    vec_chunks: &[[u8; 8]],
+    candidates: &[(u8, u8)],
+    scratch: &mut AlpVectorScratchF64,
+    out: &mut Vec<u8>,
+) -> usize {
+    let vec_len = vec_chunks.len();
+    let (e, f) = if candidates.len() == 1 {
+        candidates[0]
+    } else {
+        let step = (vec_len / 32).max(1);
+        let mut mini = [0.0_f64; 32];
+        let mut m = 0_usize;
+        let mut idx = 0_usize;
+        while idx < vec_len && m < 32 {
+            mini[m] = f64::from_le_bytes(vec_chunks[idx]);
+            m += 1;
+            idx += step;
+        }
+        let mut best = (0_u8, 0_u8);
+        let mut best_cost = usize::MAX;
+        for &(ce, cf) in candidates {
+            if let Some((cost, _)) = score_pair_f64_bounded(&mini[..m], ce, cf, best_cost)
+                && cost < best_cost
+            {
+                best_cost = cost;
+                best = (ce, cf);
+            }
+        }
+        best
+    };
+
+    let pow_e = POW10_F64[usize::from(e)];
+    let neg_e = NEG_POW10_F64[usize::from(e)];
+    let pow_f = POW10_F64[usize::from(f)];
+    let neg_f = NEG_POW10_F64[usize::from(f)];
+    let has_f = f != 0;
+
+    let mut exc_count = 0_usize;
+    let mut min_int = i64::MAX;
+    let mut max_int = i64::MIN;
+    let mut has_non_exc = false;
+
+    for (i, &raw) in vec_chunks.iter().enumerate() {
+        let v = f64::from_le_bytes(raw);
+        if let Some(c) = try_encode_f64_scalars(v, pow_e, neg_e, pow_f, neg_f, has_f) {
+            scratch.encoded[i] = c;
+            min_int = min_int.min(c);
+            max_int = max_int.max(c);
+            has_non_exc = true;
+        } else {
+            scratch.exc_pos[exc_count] = i as u16;
+            scratch.exc_val[exc_count] = v.to_bits();
+            exc_count += 1;
+        }
+    }
+
+    let for_val = if has_non_exc { min_int } else { 0 };
+    let max_delta = if has_non_exc {
+        max_int.wrapping_sub(for_val).cast_unsigned()
+    } else {
+        0
+    };
+    let bw = max_delta.bit_width() as u8;
+    for &p in &scratch.exc_pos[..exc_count] {
+        scratch.encoded[usize::from(p)] = for_val;
+    }
+
+    for (dst, &val) in scratch.deltas[..vec_len]
+        .iter_mut()
+        .zip(&scratch.encoded[..vec_len])
+    {
+        *dst = val.wrapping_sub(for_val).cast_unsigned();
+    }
+
+    out.push(e);
+    out.push(f);
+    out.extend_from_slice(&(exc_count as u16).to_le_bytes());
+    out.extend_from_slice(&for_val.to_le_bytes());
+    out.push(bw);
+
+    if bw > 0 {
+        let full_len = vec_len & !7;
+        let full_bytes = (full_len / 8) * usize::from(bw);
+        let p_start = out.len();
+        out.resize(p_start + full_bytes, 0);
+        pack_groups_u64(&scratch.deltas[..full_len], &mut out[p_start..], bw);
+        let rem = vec_len & 7;
+        if rem > 0 {
+            let mut tail_vals = [0_u64; 8];
+            tail_vals[..rem].copy_from_slice(&scratch.deltas[full_len..vec_len]);
+            let mut tail_bytes = [0_u8; 64];
+            pack_groups_u64(&tail_vals, &mut tail_bytes[..usize::from(bw)], bw);
+            let exact_rem_bytes = (rem * usize::from(bw)).div_ceil(8);
+            out.extend_from_slice(&tail_bytes[..exact_rem_bytes]);
+        }
+    }
+    for &p in &scratch.exc_pos[..exc_count] {
+        out.extend_from_slice(&p.to_le_bytes());
+    }
+    for &bits in &scratch.exc_val[..exc_count] {
+        out.extend_from_slice(&bits.to_le_bytes());
+    }
+    exc_count
 }
 
 #[cfg(test)]

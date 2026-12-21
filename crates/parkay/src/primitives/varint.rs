@@ -237,31 +237,92 @@ fn varint_end_slow(input: &[u8], start: usize) -> Option<usize> {
     Some(start + last + 1)
 }
 
-/// Test-only encoders for building varint streams.
-#[cfg(test)]
-pub(crate) mod test_support {
-    /// Appends `value` as an unsigned LEB128 varint.
-    pub(crate) fn write_uleb128(out: &mut Vec<u8>, mut value: u64) {
-        while value >= 0x80 {
-            out.push(u8::try_from(value & 0x7F).unwrap() | 0x80);
-            value >>= 7;
-        }
-        out.push(u8::try_from(value).unwrap());
+/// Encodes `value` as an unsigned LEB128 varint into `out`.
+///
+/// Values `< 16_384` (nearly all RLE run headers and Thrift lengths/deltas) take the
+/// inline 1- or 2-byte fast path.
+#[inline]
+pub(crate) fn write_uleb128_u32(out: &mut Vec<u8>, value: u32) {
+    if value < 0x80 {
+        out.push(value as u8);
+        return;
     }
+    if value < 0x4000 {
+        out.extend_from_slice(&[((value & 0x7F) as u8) | 0x80, (value >> 7) as u8]);
+        return;
+    }
+    write_uleb128_u32_slow(out, value);
+}
 
-    /// Appends `value` zigzag-encoded as an unsigned LEB128 varint.
-    pub(crate) fn write_zigzag(out: &mut Vec<u8>, value: i64) {
-        write_uleb128(
-            out,
-            (value << 1).cast_unsigned() ^ (value >> 63).cast_unsigned(),
-        );
+#[cold]
+#[inline(never)]
+fn write_uleb128_u32_slow(out: &mut Vec<u8>, mut value: u32) {
+    let mut buf = [0_u8; 5];
+    let mut len = 0_usize;
+    while value >= 0x80 {
+        buf[len] = (value as u8 & 0x7F) | 0x80;
+        value >>= 7;
+        len += 1;
     }
+    buf[len] = value as u8;
+    out.extend_from_slice(&buf[..=len]);
+}
+
+/// Encodes `value` as an unsigned LEB128 varint into `out`.
+#[inline]
+pub(crate) fn write_uleb128_u64(out: &mut Vec<u8>, value: u64) {
+    if value < 0x80 {
+        out.push(value as u8);
+        return;
+    }
+    if value < 0x4000 {
+        out.extend_from_slice(&[((value & 0x7F) as u8) | 0x80, (value >> 7) as u8]);
+        return;
+    }
+    write_uleb128_u64_slow(out, value);
+}
+
+#[cold]
+#[inline(never)]
+fn write_uleb128_u64_slow(out: &mut Vec<u8>, mut value: u64) {
+    let mut buf = [0_u8; 10];
+    let mut len = 0_usize;
+    while value >= 0x80 {
+        buf[len] = (value as u8 & 0x7F) | 0x80;
+        value >>= 7;
+        len += 1;
+    }
+    buf[len] = value as u8;
+    out.extend_from_slice(&buf[..=len]);
+}
+
+/// Encodes `value` using zigzag + ULEB128 into `out`.
+#[inline]
+pub(crate) fn write_zigzag_i16(out: &mut Vec<u8>, value: i16) {
+    let encoded = ((value << 1) ^ (value >> 15)).cast_unsigned();
+    write_uleb128_u32(out, u32::from(encoded));
+}
+
+/// Encodes `value` using zigzag + ULEB128 into `out`.
+#[inline]
+pub(crate) fn write_zigzag_i32(out: &mut Vec<u8>, value: i32) {
+    let encoded = ((value << 1) ^ (value >> 31)).cast_unsigned();
+    write_uleb128_u32(out, encoded);
+}
+
+/// Encodes `value` using zigzag + ULEB128 into `out`.
+#[inline]
+pub(crate) fn write_zigzag_i64(out: &mut Vec<u8>, value: i64) {
+    let encoded = ((value << 1) ^ (value >> 63)).cast_unsigned();
+    write_uleb128_u64(out, encoded);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{write_uleb128, write_zigzag};
-    use super::{Uleb128, VarintError, decode_zigzag_i64, read_uleb128, varint_end};
+    use super::{
+        Uleb128, VarintError, decode_zigzag_i64, read_uleb128, varint_end, write_uleb128_u64,
+        write_zigzag_i64,
+    };
     use proptest::prelude::*;
     use std::num::NonZeroU8;
 
@@ -392,7 +453,7 @@ mod tests {
         #[test]
         fn round_trips_every_width(value: u64, signed: i64) {
             let mut bytes = Vec::new();
-            write_uleb128(&mut bytes, value);
+            write_uleb128_u64(&mut bytes, value);
             let length = u8::try_from(bytes.len()).unwrap();
             prop_assert_eq!(read_uleb128::<u64>(&bytes, 0), Ok((value, length)));
             // A minimal encoding too wide for the target overflows; it never runs out.
@@ -402,7 +463,7 @@ mod tests {
             prop_assert_eq!(read_uleb128::<u16>(&bytes, 0), as_u16);
 
             let mut zigzag = Vec::new();
-            write_zigzag(&mut zigzag, signed);
+            write_zigzag_i64(&mut zigzag, signed);
             let zlen = NonZeroU8::new(u8::try_from(zigzag.len()).unwrap()).unwrap();
             let (raw, _) = read_uleb128::<u64>(&zigzag, 0).unwrap();
             prop_assert_eq!(raw.zigzag_decode(), signed);
@@ -437,7 +498,7 @@ mod tests {
             i64::MIN,
         ] {
             let mut tight = Vec::new();
-            write_zigzag(&mut tight, value);
+            write_zigzag_i64(&mut tight, value);
             let len = NonZeroU8::new(u8::try_from(tight.len()).unwrap()).unwrap();
             assert_eq!(decode_zigzag_i64(&tight, 0), Ok((value, len)));
 

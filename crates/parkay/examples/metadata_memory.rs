@@ -14,7 +14,8 @@ use std::sync::Arc;
 
 use bench_support::{corpus, footer_tail};
 use parkay::Limits;
-use parkay::metadata::{Opened, Schema, open};
+use parkay::read::metadata::{Opened, open};
+use parkay::schema::Schema;
 use parquet::file::metadata::{
     FileMetaData, ParquetMetaData, ParquetMetaDataOptions, ParquetMetaDataReader,
 };

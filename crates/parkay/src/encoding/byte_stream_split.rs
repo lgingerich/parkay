@@ -138,6 +138,195 @@ fn decode_byte_stream_split_words<const W: usize>(lanes: &[&[u8]; W], dst: &mut 
     }
 }
 
+/// Encodes `values` (`N` fixed-width values of `width` bytes back to back) into
+/// `BYTE_STREAM_SPLIT` layout (`width` contiguous streams of `N` bytes) appended to `out`.
+///
+/// Uses register-blocked byte-matrix transposes for `width == 4` and `width == 8` and
+/// blocked stack transposes (`64` values per block) for widths `2, 16`.
+pub(crate) fn encode_byte_stream_split(values: &[u8], width: usize, out: &mut Vec<u8>) {
+    debug_assert!(width > 0);
+    debug_assert!(values.len().is_multiple_of(width));
+    if values.is_empty() {
+        return;
+    }
+    match width {
+        1 => out.extend_from_slice(values),
+        2 => encode_byte_stream_split_const::<2>(values, out),
+        4 => encode_byte_stream_split_4(values, out),
+        8 => encode_byte_stream_split_8(values, out),
+        16 => encode_byte_stream_split_const::<16>(values, out),
+        _ => encode_byte_stream_split_width(values, width, out),
+    }
+}
+
+/// 4×4 register-blocked byte transpose for `INT32`/`FLOAT`/`FLBA(4)`.
+fn encode_byte_stream_split_4(values: &[u8], out: &mut Vec<u8>) {
+    let count = values.len() / 4;
+    let start = out.len();
+    out.resize(start + values.len(), 0);
+    let dst = &mut out[start..];
+    let (p0, rest) = dst.split_at_mut(count);
+    let (p1, rest) = rest.split_at_mut(count);
+    let (p2, p3) = rest.split_at_mut(count);
+
+    let (items, _) = values.as_chunks::<4>();
+    let (quads, tail) = items.as_chunks::<4>();
+    for (idx, quad) in quads.iter().enumerate() {
+        let r0 = u32::from_le_bytes(quad[0]);
+        let r1 = u32::from_le_bytes(quad[1]);
+        let r2 = u32::from_le_bytes(quad[2]);
+        let r3 = u32::from_le_bytes(quad[3]);
+
+        let s0 = (r0 & 0x00FF_00FF) | ((r1 & 0x00FF_00FF) << 8);
+        let s1 = ((r0 >> 8) & 0x00FF_00FF) | (r1 & 0xFF00_FF00);
+        let s2 = (r2 & 0x00FF_00FF) | ((r3 & 0x00FF_00FF) << 8);
+        let s3 = ((r2 >> 8) & 0x00FF_00FF) | (r3 & 0xFF00_FF00);
+
+        let o0 = (s0 & 0x0000_FFFF) | (s2 << 16);
+        let o2 = (s0 >> 16) | (s2 & 0xFFFF_0000);
+        let o1 = (s1 & 0x0000_FFFF) | (s3 << 16);
+        let o3 = (s1 >> 16) | (s3 & 0xFFFF_0000);
+
+        let off = idx * 4;
+        p0[off..off + 4].copy_from_slice(&o0.to_le_bytes());
+        p1[off..off + 4].copy_from_slice(&o1.to_le_bytes());
+        p2[off..off + 4].copy_from_slice(&o2.to_le_bytes());
+        p3[off..off + 4].copy_from_slice(&o3.to_le_bytes());
+    }
+    let tail_base = quads.len() * 4;
+    for (i, item) in tail.iter().enumerate() {
+        let off = tail_base + i;
+        p0[off] = item[0];
+        p1[off] = item[1];
+        p2[off] = item[2];
+        p3[off] = item[3];
+    }
+}
+
+/// 8×8 register-blocked byte transpose for `INT64`/`DOUBLE`/`FLBA(8)`.
+fn encode_byte_stream_split_8(values: &[u8], out: &mut Vec<u8>) {
+    const M8: u64 = 0x00FF_00FF_00FF_00FF;
+    const M8H: u64 = 0xFF00_FF00_FF00_FF00;
+    const M16: u64 = 0x0000_FFFF_0000_FFFF;
+    const M16H: u64 = 0xFFFF_0000_FFFF_0000;
+    const M32: u64 = 0x0000_0000_FFFF_FFFF;
+    const M32H: u64 = 0xFFFF_FFFF_0000_0000;
+
+    let count = values.len() / 8;
+    let start = out.len();
+    out.resize(start + values.len(), 0);
+    let dst = &mut out[start..];
+    let (p0, rest) = dst.split_at_mut(count);
+    let (p1, rest) = rest.split_at_mut(count);
+    let (p2, rest) = rest.split_at_mut(count);
+    let (p3, rest) = rest.split_at_mut(count);
+    let (p4, rest) = rest.split_at_mut(count);
+    let (p5, rest) = rest.split_at_mut(count);
+    let (p6, p7) = rest.split_at_mut(count);
+
+    let (items, _) = values.as_chunks::<8>();
+    let (octets, tail) = items.as_chunks::<8>();
+    for (idx, oct) in octets.iter().enumerate() {
+        let r0 = u64::from_le_bytes(oct[0]);
+        let r1 = u64::from_le_bytes(oct[1]);
+        let r2 = u64::from_le_bytes(oct[2]);
+        let r3 = u64::from_le_bytes(oct[3]);
+        let r4 = u64::from_le_bytes(oct[4]);
+        let r5 = u64::from_le_bytes(oct[5]);
+        let r6 = u64::from_le_bytes(oct[6]);
+        let r7 = u64::from_le_bytes(oct[7]);
+
+        let s0 = (r0 & M8) | ((r1 & M8) << 8);
+        let s1 = ((r0 >> 8) & M8) | (r1 & M8H);
+        let s2 = (r2 & M8) | ((r3 & M8) << 8);
+        let s3 = ((r2 >> 8) & M8) | (r3 & M8H);
+        let s4 = (r4 & M8) | ((r5 & M8) << 8);
+        let s5 = ((r4 >> 8) & M8) | (r5 & M8H);
+        let s6 = (r6 & M8) | ((r7 & M8) << 8);
+        let s7 = ((r6 >> 8) & M8) | (r7 & M8H);
+
+        let t0 = (s0 & M16) | ((s2 & M16) << 16);
+        let t2 = ((s0 >> 16) & M16) | (s2 & M16H);
+        let t1 = (s1 & M16) | ((s3 & M16) << 16);
+        let t3 = ((s1 >> 16) & M16) | (s3 & M16H);
+        let t4 = (s4 & M16) | ((s6 & M16) << 16);
+        let t6 = ((s4 >> 16) & M16) | (s6 & M16H);
+        let t5 = (s5 & M16) | ((s7 & M16) << 16);
+        let t7 = ((s5 >> 16) & M16) | (s7 & M16H);
+
+        let o0 = (t0 & M32) | (t4 << 32);
+        let o4 = (t0 >> 32) | (t4 & M32H);
+        let o1 = (t1 & M32) | (t5 << 32);
+        let o5 = (t1 >> 32) | (t5 & M32H);
+        let o2 = (t2 & M32) | (t6 << 32);
+        let o6 = (t2 >> 32) | (t6 & M32H);
+        let o3 = (t3 & M32) | (t7 << 32);
+        let o7 = (t3 >> 32) | (t7 & M32H);
+
+        let off = idx * 8;
+        p0[off..off + 8].copy_from_slice(&o0.to_le_bytes());
+        p1[off..off + 8].copy_from_slice(&o1.to_le_bytes());
+        p2[off..off + 8].copy_from_slice(&o2.to_le_bytes());
+        p3[off..off + 8].copy_from_slice(&o3.to_le_bytes());
+        p4[off..off + 8].copy_from_slice(&o4.to_le_bytes());
+        p5[off..off + 8].copy_from_slice(&o5.to_le_bytes());
+        p6[off..off + 8].copy_from_slice(&o6.to_le_bytes());
+        p7[off..off + 8].copy_from_slice(&o7.to_le_bytes());
+    }
+    let tail_base = octets.len() * 8;
+    for (i, item) in tail.iter().enumerate() {
+        let off = tail_base + i;
+        p0[off] = item[0];
+        p1[off] = item[1];
+        p2[off] = item[2];
+        p3[off] = item[3];
+        p4[off] = item[4];
+        p5[off] = item[5];
+        p6[off] = item[6];
+        p7[off] = item[7];
+    }
+}
+
+/// Const-generic blocked stack transpose for `BYTE_STREAM_SPLIT` widths `2, 16`.
+fn encode_byte_stream_split_const<const W: usize>(values: &[u8], out: &mut Vec<u8>) {
+    const BLOCK: usize = 64;
+    let count = values.len() / W;
+    let start = out.len();
+    out.resize(start + values.len(), 0);
+    let dst = &mut out[start..];
+
+    let (items, _) = values.as_chunks::<W>();
+    let mut offset = 0_usize;
+    let mut tile = [[0_u8; BLOCK]; W];
+    while offset < count {
+        let take = (count - offset).min(BLOCK);
+        let chunk = &items[offset..offset + take];
+        for (i, item) in chunk.iter().enumerate() {
+            for plane in 0..W {
+                tile[plane][i] = item[plane];
+            }
+        }
+        for (plane, lane) in tile.iter().enumerate() {
+            let dst_off = plane * count + offset;
+            dst[dst_off..dst_off + take].copy_from_slice(&lane[..take]);
+        }
+        offset += take;
+    }
+}
+
+/// Runtime-width `BYTE_STREAM_SPLIT` encoder for arbitrary `FIXED_LEN_BYTE_ARRAY` widths.
+fn encode_byte_stream_split_width(values: &[u8], width: usize, out: &mut Vec<u8>) {
+    let count = values.len() / width;
+    let start = out.len();
+    out.resize(start + values.len(), 0);
+    let dst = &mut out[start..];
+    for (i, item) in values.chunks_exact(width).enumerate() {
+        for (plane, &byte) in item.iter().enumerate() {
+            dst[plane * count + i] = byte;
+        }
+    }
+}
+
 /// Decodes the `dst.len() / width` values from value `start` of `streams`, `width`
 /// streams of `streams.len() / width` bytes, into `dst`: the counterpart of
 /// [`decode_byte_stream_split`] for a width known only at run time.

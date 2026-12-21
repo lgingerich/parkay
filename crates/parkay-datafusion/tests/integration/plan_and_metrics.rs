@@ -22,7 +22,7 @@ use datafusion::physical_plan::{ExecutionPlan, SortOrderPushdownResult, collect,
 use datafusion::prelude::{SessionConfig, SessionContext};
 use object_store::ObjectStore;
 use object_store::local::LocalFileSystem;
-use parkay::metadata::Schema as ParquetSchema;
+use parkay::schema::Schema as ParquetSchema;
 use parkay_arrow::AsyncFileReader;
 use parkay_datafusion::{
     ObjectStoreReader, ParkayAccessPlan, ParkayFileReaderFactory, ParkayFileSchemaProvider,

@@ -66,15 +66,15 @@ use bench_support::{CONTROL_WORKLOAD, run_control};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use parkay::Limits;
-use parkay::column::{
+use parkay::read::column::{
     AncestorOutput, AncestorState, Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader,
     OutputBuffer, OutputState, ReadError, ReadOptions, RowSelectionMut, Stopped, ValuesLayout,
 };
-use parkay::metadata::{
-    ChunkFacts, ChunkSlot, Columns, LogicalType, Node, Opened, PhysicalType, Repetition, Request,
-    Schema, open,
+use parkay::read::metadata::{
+    ChunkFacts, ChunkSlot, Columns, LogicalType, Opened, PhysicalType, Repetition, Request, open,
 };
-use parkay::pruning::{Predicate, Value};
+use parkay::read::pruning::{Predicate, Value};
+use parkay::schema::{Node, Schema};
 use parquet::column::page::Page;
 use parquet::column::reader::{ColumnReader as ArrowColumnReader, get_typed_column_reader};
 use parquet::data_type::{

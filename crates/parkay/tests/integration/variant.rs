@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use parkay::Limits;
-use parkay::metadata::{LogicalType, Opened, open};
+use parkay::read::metadata::{LogicalType, Opened, open};
 use parkay::variant::{
     EMPTY_VARIANT_METADATA, OwnedVariant, Variant, VariantBuilder, VariantError, VariantMetadata,
     VariantValue,

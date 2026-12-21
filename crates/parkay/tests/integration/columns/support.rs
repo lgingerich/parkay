@@ -6,14 +6,13 @@ use std::sync::Arc;
 use arrow_buffer::i256;
 use bytes::Bytes;
 use parkay::Limits;
-use parkay::column::{
+use parkay::index::OffsetIndex;
+use parkay::read::column::{
     Chunk, ChunkBytes, ChunkError, Codecs, ColumnOutput, ColumnReader, ReadError, ReadOptions,
     Stopped, ValuesLayout,
 };
-use parkay::metadata::{
-    ChunkFacts, ChunkSlot, Columns, Metadata, Node, Opened, Request, Schema, open,
-};
-use parkay::pruning::OffsetIndex;
+use parkay::read::metadata::{ChunkFacts, ChunkSlot, Columns, Metadata, Opened, Request, open};
+use parkay::schema::{Node, Schema};
 use parquet::basic::{BrotliLevel, Compression, Encoding, GzipLevel, ZstdLevel};
 use parquet::column::reader::get_typed_column_reader;
 use parquet::column::writer::ColumnWriterImpl;
@@ -365,7 +364,7 @@ fn csv_columns(name: &str, column_count: usize) -> Vec<Vec<Option<String>>> {
 pub(super) fn assert_parquet_testing_file_matches(
     name: &str,
     csv: &str,
-) -> Vec<parkay::metadata::Encodings> {
+) -> Vec<parkay::read::metadata::Encodings> {
     let file = parquet_testing_file(name);
     let opened = open_file(&file);
     let column_count = opened.schema.column_count();
@@ -394,13 +393,13 @@ pub(super) fn assert_parquet_testing_file_matches(
                 .iter()
                 .map(|field| {
                     field.as_ref().map(|text| match physical_type {
-                        parkay::metadata::PhysicalType::Int32 => {
+                        parkay::types::PhysicalType::Int32 => {
                             text.parse::<i32>().unwrap().to_le_bytes().to_vec()
                         }
-                        parkay::metadata::PhysicalType::Int64 => {
+                        parkay::types::PhysicalType::Int64 => {
                             text.parse::<i64>().unwrap().to_le_bytes().to_vec()
                         }
-                        parkay::metadata::PhysicalType::ByteArray => text.as_bytes().to_vec(),
+                        parkay::types::PhysicalType::ByteArray => text.as_bytes().to_vec(),
                         other => panic!("{label}: unexpected physical type {other:?}"),
                     })
                 })
@@ -646,7 +645,7 @@ pub(super) fn written_chunk<R: WriteRows>(
 }
 
 /// The data page encodings the footer gives for column `column` of row group 0.
-pub(super) fn data_page_encodings(file: &[u8], column: u32) -> parkay::metadata::Encodings {
+pub(super) fn data_page_encodings(file: &[u8], column: u32) -> parkay::read::metadata::Encodings {
     let opened = open_file(file);
     let mut facts = ChunkFacts::new();
     let request = Request::new(Columns::All, 0..1)

@@ -17,7 +17,7 @@ use libfuzzer_sys::arbitrary::Unstructured;
 use libfuzzer_sys::fuzz_target;
 use parkay::Limits;
 use parkay::errors::IndexError;
-use parkay::pruning::{BloomFilter, BloomFilterHeader, ColumnIndex, OffsetIndex};
+use parkay::index::{BloomFilter, BloomFilterHeader, ColumnIndex, OffsetIndex};
 
 /// Maximum input size fuzzed.
 const MAX_INPUT_BYTES: usize = 256 * 1024;

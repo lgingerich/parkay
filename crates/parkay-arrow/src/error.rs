@@ -139,11 +139,33 @@ pub enum ArrowError {
         batch_size: usize,
     },
 
+    /// Failed while building a Parquet schema from an Arrow schema.
+    #[error(transparent)]
+    SchemaBuild(#[from] parkay::errors::SchemaBuildError),
+
+    /// Failed while writing a Parquet column chunk or file.
+    #[error(transparent)]
+    Write(#[from] parkay::errors::WriteError),
+
     /// A sans-I/O push decoder method was called in an invalid state or with mismatched
     /// byte buffers.
     #[error("invalid push decoder state: {reason}")]
     InvalidPushState {
         /// Description of the state-machine or buffer mismatch.
+        reason: String,
+    },
+
+    /// A writer method was called in an invalid state (for example, writing after `finish`).
+    #[error("invalid writer state: {reason}")]
+    InvalidWriteState {
+        /// Description of the state-machine violation.
+        reason: String,
+    },
+
+    /// An input `RecordBatch` schema did not match the writer's declared Arrow schema.
+    #[error("input batch schema mismatch: {reason}")]
+    SchemaMismatch {
+        /// Description of the schema mismatch.
         reason: String,
     },
 }

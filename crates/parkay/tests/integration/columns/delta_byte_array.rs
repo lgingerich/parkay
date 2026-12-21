@@ -6,11 +6,11 @@
 //! allow the encoding.
 
 use parkay::Limits;
-use parkay::column::{
+use parkay::read::column::{
     ChunkBytes, Codecs, ColumnOutput, ColumnReader, OutputBuffer, ReadError, ReadOptions, Stopped,
     ValuesLayout,
 };
-use parkay::metadata::{Encoding, PhysicalType};
+use parkay::types::{Encoding, PhysicalType};
 use parquet::basic::{Compression, Encoding as ArrowEncoding};
 use parquet::data_type::{ByteArray, FixedLenByteArray, Int96};
 use parquet::file::properties::{WriterPropertiesBuilder, WriterVersion};
@@ -252,7 +252,7 @@ fn a_page_in_a_column_whose_type_does_not_allow_it_is_an_error() {
         let file = with_first_page_claimed(&written, &chunk, 4, DELTA_BYTE_ARRAY);
         let expected = ReadError::Page {
             offset: chunk.byte_range().start,
-            source: parkay::column::PageReadError::EncodingNotAllowed {
+            source: parkay::read::column::PageReadError::EncodingNotAllowed {
                 encoding: Encoding::DeltaByteArray,
             },
         };

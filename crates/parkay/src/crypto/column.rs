@@ -33,13 +33,10 @@ struct ColumnCiphers {
     ctr: Option<Box<AesCtrCipher>>,
 }
 
-/// Decryption context for one encrypted column chunk in a Parquet file.
-///
-/// Obtained from [`Metadata::column_decryptor`](crate::metadata::Metadata::column_decryptor)
-/// and passed to [`ColumnReader::begin_encrypted`](crate::column::ColumnReader::begin_encrypted)
-/// and the encrypted decoders in [`crate::pruning`].
+/// Shared per-column-chunk cipher schedule and AAD coordinates backing both
+/// [`ColumnDecryptor`] and [`ColumnEncryptor`].
 #[derive(Debug, Clone)]
-pub struct ColumnDecryptor {
+struct ColumnCryptoCore {
     ciphers: Arc<ColumnCiphers>,
     cipher_mode: CipherMode,
     file_aad: FileAad,
@@ -47,11 +44,8 @@ pub struct ColumnDecryptor {
     column_ordinal: i16,
 }
 
-impl ColumnDecryptor {
-    /// Creates a decryption context for one column chunk, expanding the AES key schedule
-    /// and GHASH table once for reuse across all page headers and bodies in the chunk.
-    #[must_use]
-    pub fn new(
+impl ColumnCryptoCore {
+    fn new(
         key: AesKey,
         cipher_mode: CipherMode,
         file_aad: FileAad,
@@ -72,17 +66,85 @@ impl ColumnDecryptor {
         }
     }
 
+    fn write_module_aad(&self, module_type: ModuleType, aad_buf: &mut Vec<u8>) {
+        self.file_aad.write_column_module_aad(
+            module_type,
+            self.row_group_ordinal,
+            self.column_ordinal,
+            aad_buf,
+        );
+    }
+
+    fn write_page_header_aad(&self, page: PageAad, aad_buf: &mut Vec<u8>) {
+        match page {
+            PageAad::Dictionary => self.write_module_aad(ModuleType::DictionaryPageHeader, aad_buf),
+            PageAad::Data { ordinal } => self.file_aad.write_data_page_aad(
+                ModuleType::DataPageHeader,
+                self.row_group_ordinal,
+                self.column_ordinal,
+                ordinal,
+                aad_buf,
+            ),
+        }
+    }
+
+    fn write_page_body_aad(&self, page: PageAad, aad_buf: &mut Vec<u8>) {
+        match page {
+            PageAad::Dictionary => self.write_module_aad(ModuleType::DictionaryPage, aad_buf),
+            PageAad::Data { ordinal } => self.file_aad.write_data_page_aad(
+                ModuleType::DataPage,
+                self.row_group_ordinal,
+                self.column_ordinal,
+                ordinal,
+                aad_buf,
+            ),
+        }
+    }
+}
+
+/// Decryption context for one encrypted column chunk in a Parquet file.
+///
+/// Obtained from [`Metadata::column_decryptor`](crate::read::metadata::Metadata::column_decryptor)
+/// and passed to [`ColumnReader::begin_encrypted`](crate::read::column::ColumnReader::begin_encrypted)
+/// and the encrypted decoders in [`crate::index`].
+#[derive(Debug, Clone)]
+pub struct ColumnDecryptor {
+    core: ColumnCryptoCore,
+}
+
+impl ColumnDecryptor {
+    /// Creates a decryption context for one column chunk, expanding the AES key schedule
+    /// and GHASH table once for reuse across all page headers and bodies in the chunk.
+    #[must_use]
+    pub fn new(
+        key: AesKey,
+        cipher_mode: CipherMode,
+        file_aad: FileAad,
+        row_group_ordinal: i16,
+        column_ordinal: i16,
+    ) -> Self {
+        Self {
+            core: ColumnCryptoCore::new(
+                key,
+                cipher_mode,
+                file_aad,
+                row_group_ordinal,
+                column_ordinal,
+            ),
+        }
+    }
+
     /// Returns the cipher mode (`AesGcmV1` or `AesGcmCtrV1`).
     #[must_use]
     pub const fn cipher_mode(&self) -> CipherMode {
-        self.cipher_mode
+        self.core.cipher_mode
     }
 
     /// Returns the per-page encryption framing overhead in bytes (`32` for `AES_GCM_V1`,
     /// `16` for `AES_GCM_CTR_V1`).
     #[must_use]
     pub const fn body_overhead(&self) -> u32 {
-        let overhead = match self.cipher_mode {
+        let overhead = match self.core.cipher_mode {
             CipherMode::AesGcmV1 => SIZE_PREFIX_LEN + NONCE_SIZE + TAG_SIZE,
             CipherMode::AesGcmCtrV1 => SIZE_PREFIX_LEN + NONCE_SIZE,
         };
@@ -102,26 +164,8 @@ impl ColumnDecryptor {
         aad_buf: &mut Vec<u8>,
         out: &mut Vec<u8>,
     ) -> Result<usize, CryptoError> {
-        match page {
-            PageAad::Dictionary => {
-                self.file_aad.write_column_module_aad(
-                    ModuleType::DictionaryPageHeader,
-                    self.row_group_ordinal,
-                    self.column_ordinal,
-                    aad_buf,
-                );
-            }
-            PageAad::Data { ordinal } => {
-                self.file_aad.write_data_page_aad(
-                    ModuleType::DataPageHeader,
-                    self.row_group_ordinal,
-                    self.column_ordinal,
-                    ordinal,
-                    aad_buf,
-                );
-            }
-        }
-        self.ciphers.gcm.decrypt_framed(aad_buf, input, out)
+        self.core.write_page_header_aad(page, aad_buf);
+        self.core.ciphers.gcm.decrypt_framed(aad_buf, input, out)
     }
 
     /// Decrypts a length-prefixed page payload (GCM under `AesGcmV1`, CTR under
@@ -138,29 +182,11 @@ impl ColumnDecryptor {
         aad_buf: &mut Vec<u8>,
         out: &mut Vec<u8>,
     ) -> Result<(), CryptoError> {
-        let consumed = if let Some(ctr) = self.ciphers.ctr.as_deref() {
+        let consumed = if let Some(ctr) = self.core.ciphers.ctr.as_deref() {
             ctr.decrypt_framed(input, out)?
         } else {
-            match page {
-                PageAad::Dictionary => {
-                    self.file_aad.write_column_module_aad(
-                        ModuleType::DictionaryPage,
-                        self.row_group_ordinal,
-                        self.column_ordinal,
-                        aad_buf,
-                    );
-                }
-                PageAad::Data { ordinal } => {
-                    self.file_aad.write_data_page_aad(
-                        ModuleType::DataPage,
-                        self.row_group_ordinal,
-                        self.column_ordinal,
-                        ordinal,
-                        aad_buf,
-                    );
-                }
-            }
-            self.ciphers.gcm.decrypt_framed(aad_buf, input, out)?
+            self.core.write_page_body_aad(page, aad_buf);
+            self.core.ciphers.gcm.decrypt_framed(aad_buf, input, out)?
         };
         if consumed != input.len() {
             return Err(CryptoError::FrameLengthMismatch);
@@ -252,13 +278,174 @@ impl ColumnDecryptor {
         aad_buf: &mut Vec<u8>,
         out: &mut Vec<u8>,
     ) -> Result<usize, CryptoError> {
-        self.file_aad.write_column_module_aad(
-            module_type,
-            self.row_group_ordinal,
-            self.column_ordinal,
-            aad_buf,
-        );
-        self.ciphers.gcm.decrypt_framed(aad_buf, input, out)
+        self.core.write_module_aad(module_type, aad_buf);
+        self.core.ciphers.gcm.decrypt_framed(aad_buf, input, out)
+    }
+}
+
+/// Encryption context for one encrypted column chunk in a Parquet file.
+///
+/// Mirrors [`ColumnDecryptor`]: pre-expands the AES key schedule once per column chunk so
+/// page headers, page bodies, column metadata, page indexes, and Bloom filters encrypt with
+/// zero per-page key-schedule work.
+#[derive(Debug, Clone)]
+pub struct ColumnEncryptor {
+    core: ColumnCryptoCore,
+}
+
+impl ColumnEncryptor {
+    /// Creates an encryption context for `(row_group_ordinal, column_ordinal)`.
+    #[must_use]
+    pub fn new(
+        key: AesKey,
+        cipher_mode: CipherMode,
+        file_aad: FileAad,
+        row_group_ordinal: i16,
+        column_ordinal: i16,
+    ) -> Self {
+        Self {
+            core: ColumnCryptoCore::new(
+                key,
+                cipher_mode,
+                file_aad,
+                row_group_ordinal,
+                column_ordinal,
+            ),
+        }
+    }
+
+    /// Returns the cipher mode (`AesGcmV1` or `AesGcmCtrV1`).
+    #[must_use]
+    pub const fn cipher_mode(&self) -> CipherMode {
+        self.core.cipher_mode
+    }
+
+    /// Appends an AES-GCM length-prefixed encrypted `PageHeader` frame to `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CryptoError`] if the framed header exceeds `u32::MAX` or encryption fails.
+    pub fn encrypt_page_header_append(
+        &self,
+        page: PageAad,
+        plaintext_header: &[u8],
+        aad_buf: &mut Vec<u8>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), CryptoError> {
+        self.core.write_page_header_aad(page, aad_buf);
+        self.core
+            .ciphers
+            .gcm
+            .encrypt_framed_append(aad_buf, plaintext_header, out)
+    }
+
+    /// Encrypts `plaintext_body` into `out` (clearing `out` first) as a length-prefixed
+    /// AES-GCM (`AesGcmV1`) or AES-CTR (`AesGcmCtrV1`) frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CryptoError`] if the framed payload exceeds `u32::MAX` or encryption fails.
+    pub fn encrypt_page_body(
+        &self,
+        page: PageAad,
+        plaintext_body: &[u8],
+        aad_buf: &mut Vec<u8>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), CryptoError> {
+        out.clear();
+        if let Some(ctr) = self.core.ciphers.ctr.as_deref() {
+            return ctr.encrypt_framed_append(plaintext_body, out);
+        }
+        self.core.write_page_body_aad(page, aad_buf);
+        self.core
+            .ciphers
+            .gcm
+            .encrypt_framed_append(aad_buf, plaintext_body, out)
+    }
+
+    /// Encrypts a Thrift-encoded `ColumnMetaData` module into `out` (clearing `out`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CryptoError`] if encryption fails.
+    pub fn encrypt_column_metadata(
+        &self,
+        plaintext: &[u8],
+        aad_buf: &mut Vec<u8>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), CryptoError> {
+        out.clear();
+        self.encrypt_column_module_append(ModuleType::ColumnMetaData, plaintext, aad_buf, out)
+    }
+
+    /// Encrypts a Thrift-encoded `ColumnIndex` module and appends it to `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CryptoError`] if encryption fails.
+    pub fn encrypt_column_index_append(
+        &self,
+        plaintext: &[u8],
+        aad_buf: &mut Vec<u8>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), CryptoError> {
+        self.encrypt_column_module_append(ModuleType::ColumnIndex, plaintext, aad_buf, out)
+    }
+
+    /// Encrypts a Thrift-encoded `OffsetIndex` module and appends it to `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CryptoError`] if encryption fails.
+    pub fn encrypt_offset_index_append(
+        &self,
+        plaintext: &[u8],
+        aad_buf: &mut Vec<u8>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), CryptoError> {
+        self.encrypt_column_module_append(ModuleType::OffsetIndex, plaintext, aad_buf, out)
+    }
+
+    /// Encrypts a Thrift-encoded `BloomFilterHeader` module and appends it to `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CryptoError`] if encryption fails.
+    pub fn encrypt_bloom_filter_header_append(
+        &self,
+        plaintext: &[u8],
+        aad_buf: &mut Vec<u8>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), CryptoError> {
+        self.encrypt_column_module_append(ModuleType::BloomFilterHeader, plaintext, aad_buf, out)
+    }
+
+    /// Encrypts a Bloom filter bitset payload and appends it to `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CryptoError`] if encryption fails.
+    pub fn encrypt_bloom_filter_bitset_append(
+        &self,
+        plaintext: &[u8],
+        aad_buf: &mut Vec<u8>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), CryptoError> {
+        self.encrypt_column_module_append(ModuleType::BloomFilterBitset, plaintext, aad_buf, out)
+    }
+
+    fn encrypt_column_module_append(
+        &self,
+        module_type: ModuleType,
+        plaintext: &[u8],
+        aad_buf: &mut Vec<u8>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), CryptoError> {
+        self.core.write_module_aad(module_type, aad_buf);
+        self.core
+            .ciphers
+            .gcm
+            .encrypt_framed_append(aad_buf, plaintext, out)
     }
 }
 

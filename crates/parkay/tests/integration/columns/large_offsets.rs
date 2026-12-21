@@ -5,11 +5,11 @@
 use std::sync::Arc;
 
 use parkay::Limits;
-use parkay::column::{
+use parkay::read::column::{
     AncestorOutput, BinaryLayout, Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader,
     OutputBuffer, ReadOptions, RowSelection, RowSelectionMut, Stopped,
 };
-use parkay::pruning::{Predicate, Value};
+use parkay::read::pruning::{Predicate, Value};
 use parquet::basic::{Compression, Encoding};
 use parquet::column::writer::ColumnWriter;
 use parquet::data_type::ByteArray;

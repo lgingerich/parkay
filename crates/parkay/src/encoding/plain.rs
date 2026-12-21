@@ -172,6 +172,141 @@ pub(crate) fn eval_plain_byte_arrays(
     Ok(())
 }
 
+/// Appends one PLAIN `BYTE_ARRAY` value (`[len: u32 LE][bytes]`) into `out`.
+#[inline]
+pub(crate) fn encode_plain_byte_array(out: &mut Vec<u8>, bytes: &[u8]) {
+    debug_assert!(i32::try_from(bytes.len()).is_ok());
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+/// Streaming LSB-first PLAIN `BOOLEAN` bit-packer supporting arbitrary multi-batch appends
+/// and arbitrary input `bit_offset` slices with zero per-bit work on aligned inputs.
+#[derive(Debug, Default)]
+pub(crate) struct PlainBoolEncoder {
+    bytes: Vec<u8>,
+    bit_len: usize,
+}
+
+impl PlainBoolEncoder {
+    /// Creates an empty encoder.
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            bit_len: 0,
+        }
+    }
+
+    /// Clears encoded bits while retaining buffer capacity.
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.bytes.clear();
+        self.bit_len = 0;
+    }
+
+    /// Current byte size of the encoded bitmap.
+    #[must_use]
+    #[inline]
+    pub(crate) fn byte_len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Encoded PLAIN boolean bytes (trailing unused bits in the final byte are zeroed).
+    #[must_use]
+    #[inline]
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Appends one boolean bit.
+    #[inline]
+    pub(crate) fn push_bit(&mut self, value: bool) {
+        let bit_in_byte = self.bit_len & 7;
+        if bit_in_byte == 0 {
+            self.bytes.push(u8::from(value));
+        } else if value {
+            let last = self.bytes.len() - 1;
+            self.bytes[last] |= 1_u8 << bit_in_byte;
+        }
+        self.bit_len += 1;
+    }
+
+    /// Appends `len` bits starting at `bit_offset` in `src`.
+    pub(crate) fn push_bits(&mut self, src: &[u8], bit_offset: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        debug_assert!(bit_offset.saturating_add(len).div_ceil(8) <= src.len());
+
+        let mut remaining = len;
+        let mut src_bit = bit_offset;
+
+        // Finish any partially filled tail byte in `self.bytes`.
+        let dst_rem = self.bit_len & 7;
+        if dst_rem != 0 {
+            let take = remaining.min(8 - dst_rem);
+            let word = bits_at(src, src_bit);
+            let mask = (1_u8 << take) - 1;
+            let last = self.bytes.len() - 1;
+            self.bytes[last] |= ((word as u8) & mask) << dst_rem;
+            self.bit_len += take;
+            src_bit += take;
+            remaining -= take;
+        }
+
+        if remaining == 0 {
+            return;
+        }
+        debug_assert_eq!(self.bit_len & 7, 0);
+
+        // Fast path: source is also byte-aligned.
+        if src_bit.trailing_zeros() >= 3 {
+            let byte_start = src_bit >> 3;
+            let full_bytes = remaining >> 3;
+            self.bytes
+                .extend_from_slice(&src[byte_start..byte_start + full_bytes]);
+            self.bit_len += full_bytes << 3;
+            let tail_bits = remaining & 7;
+            if tail_bits != 0 {
+                let mask = (1_u8 << tail_bits) - 1;
+                self.bytes.push(src[byte_start + full_bytes] & mask);
+                self.bit_len += tail_bits;
+            }
+            return;
+        }
+
+        // Unaligned source, byte-aligned destination: `bits_at` yields 56 guaranteed-valid
+        // bits (7 bytes) regardless of `src_bit & 7`, so advance by 56 bits per step.
+        while remaining >= 56 {
+            let word = bits_at(src, src_bit);
+            self.bytes.extend_from_slice(&word.to_le_bytes()[..7]);
+            self.bit_len += 56;
+            src_bit += 56;
+            remaining -= 56;
+        }
+        while remaining >= 8 {
+            let byte_idx = src_bit >> 3;
+            let shift = src_bit & 7;
+            let lo = src[byte_idx] >> shift;
+            let hi = src[byte_idx + 1] << (8 - shift);
+            self.bytes.push(lo | hi);
+            self.bit_len += 8;
+            src_bit += 8;
+            remaining -= 8;
+        }
+        if remaining != 0 {
+            let mut last = 0_u8;
+            for i in 0..remaining {
+                let bit = (src[(src_bit + i) >> 3] >> ((src_bit + i) & 7)) & 1;
+                last |= bit << i;
+            }
+            self.bytes.push(last);
+            self.bit_len += remaining;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,5 +449,55 @@ mod tests {
             ),
             Err(ByteArrayTruncated)
         );
+    }
+
+    #[test]
+    fn plain_bool_encoder_push_bits_unaligned_preserves_all_bits() {
+        // Dense pattern with `1`s in high bit positions of every byte/word so any
+        // `bits_at` top-bit truncation bug is immediately caught.
+        let mut src = vec![0_u8; 40];
+        for (idx, b) in src.iter_mut().enumerate() {
+            *b = if idx % 3 == 0 {
+                0xFF
+            } else {
+                0xA5 ^ (idx as u8)
+            };
+        }
+        let bit_at = |buf: &[u8], i: usize| (buf[i >> 3] >> (i & 7)) & 1;
+
+        for offset in 0..16 {
+            for len in [0_usize, 1, 7, 8, 9, 55, 56, 57, 63, 64, 65, 127, 128, 193] {
+                let mut enc = PlainBoolEncoder::new();
+                enc.push_bits(&src, offset, len);
+                assert_eq!(enc.bit_len, len);
+                let out = enc.as_bytes();
+                for i in 0..len {
+                    assert_eq!(
+                        bit_at(out, i),
+                        bit_at(&src, offset + i),
+                        "single push mismatch offset={offset} len={len} i={i}"
+                    );
+                }
+
+                // Also verify appending onto an already unaligned destination (`bit_len % 8 != 0`).
+                let mut multi = PlainBoolEncoder::new();
+                multi.push_bit(true);
+                multi.push_bit(false);
+                multi.push_bit(true);
+                multi.push_bits(&src, offset, len);
+                assert_eq!(multi.bit_len, 3 + len);
+                let mout = multi.as_bytes();
+                assert_eq!(bit_at(mout, 0), 1);
+                assert_eq!(bit_at(mout, 1), 0);
+                assert_eq!(bit_at(mout, 2), 1);
+                for i in 0..len {
+                    assert_eq!(
+                        bit_at(mout, 3 + i),
+                        bit_at(&src, offset + i),
+                        "multi push mismatch offset={offset} len={len} i={i}"
+                    );
+                }
+            }
+        }
     }
 }

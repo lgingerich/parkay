@@ -8,12 +8,17 @@
 //! optional fused register-level `max` bounds validation); any remaining tail groups
 //! finish via scalar extraction with zero input over-read slack required.
 
+mod pack;
 mod scalar;
 mod tables;
 #[cfg(test)]
 mod tests;
 mod unpack;
 
+pub(crate) use pack::{
+    pack_group_u8, pack_group_u32, pack_groups_u32, pack_groups_u64, pack_miniblock_u32,
+    pack_miniblock_u64,
+};
 pub(crate) use scalar::unpack_group_padded;
 pub(crate) use unpack::{
     PackedU32Sink, PackedU32SinkFactory, PackedU64Sink, PackedU64SinkFactory, drive_packed_u32,

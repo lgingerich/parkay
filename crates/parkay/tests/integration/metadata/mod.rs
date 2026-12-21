@@ -7,11 +7,11 @@ mod encryption;
 
 use bytes::Bytes;
 use parkay::Limits;
-use parkay::metadata::{
+use parkay::read::metadata::{
     BloomFilterLocation, BoundingBox, ByteRange, ChunkFacts, ChunkSlot, ColumnOrder, Columns,
     EdgeInterpolationAlgorithm, LogicalType, Metadata, Opened, PageIndexLocations, Request, open,
 };
-use parkay::pruning::{ColumnPruner, Predicate, PruneResult, Value};
+use parkay::read::pruning::{ColumnPruner, Predicate, PruneResult, Value};
 use parquet::basic::{
     EdgeInterpolationAlgorithm as ArrowEdgeAlgo, LogicalType as ArrowLogicalType,
 };
@@ -345,7 +345,7 @@ fn assert_bbox_matches(
 
 fn assert_geospatial_schema_matches(
     name: &str,
-    schema: &parkay::metadata::Schema,
+    schema: &parkay::schema::Schema,
     arrow: &ParquetMetaData,
 ) {
     let arrow_cols = arrow.file_metadata().schema_descr().columns();
@@ -589,7 +589,7 @@ fn geospatial_bbox_pruning_sound_on_geography_points_and_nan() {
     }
 }
 
-fn open_geospatial_fixture(name: &str) -> (Metadata, parkay::metadata::Schema, u32, ChunkFacts) {
+fn open_geospatial_fixture(name: &str) -> (Metadata, parkay::schema::Schema, u32, ChunkFacts) {
     let bytes = crate::parquet_testing_file(name);
     let Opened::File {
         metadata, schema, ..
@@ -683,7 +683,7 @@ fn geospatial_bbox_pruning_handles_nan_and_z_m_bounds() {
     let rg2_rows = geo_meta.row_group_row_count(2).unwrap();
     let rg2_stats = geo_facts.statistics(rg2_slot);
     let expected_rg2 =
-        if rg2_stats.and_then(parkay::metadata::Statistics::null_count) == Some(rg2_rows) {
+        if rg2_stats.and_then(parkay::read::metadata::Statistics::null_count) == Some(rg2_rows) {
             PruneResult::Exclude
         } else {
             PruneResult::MayMatch

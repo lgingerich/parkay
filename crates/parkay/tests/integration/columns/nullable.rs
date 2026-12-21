@@ -4,7 +4,7 @@
 use arrow_array::{Array, Int32Array};
 use arrow_buffer::{BooleanBuffer, MutableBuffer, NullBuffer, ScalarBuffer};
 use parkay::Limits;
-use parkay::column::{ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadOptions, Stopped};
+use parkay::read::column::{ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadOptions, Stopped};
 use parquet::basic::Compression;
 use parquet::data_type::Int32Type;
 use parquet::file::properties::WriterVersion;

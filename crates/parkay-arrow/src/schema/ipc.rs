@@ -8,17 +8,17 @@
 //! `Schema`) are supported.
 
 use arrow_ipc::convert::try_fb_to_schema;
+use arrow_ipc::writer::{DictionaryTracker, IpcDataGenerator, IpcWriteOptions};
 use arrow_schema::Schema;
 use base64::Engine as _;
 use base64::alphabet::STANDARD;
 use base64::engine::DecodePaddingMode;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
-use parkay::metadata::Metadata;
 
 use crate::ArrowError;
 
 /// Parquet `FileMetaData.key_value_metadata` key carrying the embedded Arrow IPC schema.
-const ARROW_SCHEMA_KEY: &str = "ARROW:schema";
+pub(crate) const ARROW_SCHEMA_KEY: &str = "ARROW:schema";
 
 /// Upper bound on decoded `"ARROW:schema"` bytes (64 MiB) to bound allocations on
 /// untrusted footers.
@@ -33,23 +33,32 @@ const BASE64_ENGINE: GeneralPurpose = GeneralPurpose::new(
     GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
 );
 
-/// Extracts and decodes the embedded `"ARROW:schema"` from `metadata`, if present.
-///
-/// Returns `Ok(None)` when the footer carries no `"ARROW:schema"` entry (or an empty
-/// value). Returns `Err(ArrowError::InvalidArrowSchema)` if the entry is present and
-/// malformed.
-pub(crate) fn decode_arrow_schema(metadata: &Metadata) -> Result<Option<Schema>, ArrowError> {
-    let mut encoded: Option<&str> = None;
-    for kv in metadata.key_value_metadata() {
-        let kv = kv?;
-        if kv.key() == ARROW_SCHEMA_KEY {
-            encoded = kv.value();
-            break;
-        }
-    }
-    let Some(encoded) = encoded else {
-        return Ok(None);
+/// Encodes an Arrow [`Schema`] as a Base64-encoded modern Arrow IPC encapsulated message
+/// suitable for embedding under `"ARROW:schema"` in Parquet `key_value_metadata`.
+pub(crate) fn encode_arrow_schema_base64(schema: &Schema) -> Result<String, ArrowError> {
+    let generator = IpcDataGenerator::default();
+    let encoded = generator.schema_to_bytes_with_dictionary_tracker(
+        schema,
+        &mut DictionaryTracker::new(false),
+        &IpcWriteOptions::default(),
+    );
+    let Ok(meta_len) = u32::try_from(encoded.ipc_message.len()) else {
+        return Err(ArrowError::InvalidArrowSchema {
+            reason: "encoded ARROW:schema IPC message exceeds u32::MAX bytes".to_owned(),
+        });
     };
+    let mut raw = Vec::with_capacity(8 + encoded.ipc_message.len());
+    raw.extend_from_slice(&IPC_CONTINUATION);
+    raw.extend_from_slice(&meta_len.to_le_bytes());
+    raw.extend_from_slice(&encoded.ipc_message);
+    Ok(BASE64_ENGINE.encode(raw))
+}
+
+/// Decodes a Base64-encoded `"ARROW:schema"` value string into an Arrow [`Schema`].
+///
+/// Returns `Ok(None)` when `encoded` is empty. Returns `Err(ArrowError::InvalidArrowSchema)`
+/// if the entry is malformed.
+pub(crate) fn decode_arrow_schema_base64(encoded: &str) -> Result<Option<Schema>, ArrowError> {
     if encoded.is_empty() {
         return Ok(None);
     }
@@ -152,7 +161,6 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    use arrow_ipc::writer::IpcDataGenerator;
     use arrow_schema::{DataType, Field, TimeUnit};
 
     use super::*;
@@ -161,8 +169,8 @@ mod tests {
         let generator = IpcDataGenerator::default();
         let encoded = generator.schema_to_bytes_with_dictionary_tracker(
             schema,
-            &mut arrow_ipc::writer::DictionaryTracker::new(false),
-            &arrow_ipc::writer::IpcWriteOptions::default(),
+            &mut DictionaryTracker::new(false),
+            &IpcWriteOptions::default(),
         );
         let mut out = Vec::new();
         out.extend_from_slice(&IPC_CONTINUATION);

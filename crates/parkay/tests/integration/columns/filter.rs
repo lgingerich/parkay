@@ -14,12 +14,13 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use parkay::Limits;
-use parkay::column::{
+use parkay::index::OffsetIndex;
+use parkay::read::column::{
     Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadError, ReadOptions, RowSelectionMut,
     Stopped, Unsupported, ValuesLayout,
 };
-use parkay::metadata::PhysicalType;
-use parkay::pruning::{FloatOrder, OffsetIndex, Predicate, Value};
+use parkay::read::pruning::{FloatOrder, Predicate, Value};
+use parkay::types::PhysicalType;
 use parquet::basic::{Compression, Encoding};
 use parquet::data_type::{ByteArray, FixedLenByteArray, Int96};
 use parquet::file::properties::{WriterProperties, WriterPropertiesBuilder, WriterVersion};

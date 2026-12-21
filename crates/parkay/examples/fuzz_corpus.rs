@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use bench_support::{corpus, fixtures};
 use parkay::Limits;
-use parkay::metadata::{ChunkFacts, ChunkSlot, Columns, Opened, Request, open};
+use parkay::read::metadata::{ChunkFacts, ChunkSlot, Columns, Opened, Request, open};
 use parquet::basic::{Compression, Encoding, GzipLevel, ZstdLevel};
 use parquet::data_type::{
     BoolType, ByteArray, ByteArrayType, DataType, DoubleType, FixedLenByteArray,

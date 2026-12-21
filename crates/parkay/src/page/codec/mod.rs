@@ -3,6 +3,7 @@
 
 #[cfg(feature = "brotli")]
 mod brotli;
+mod compress;
 #[cfg(feature = "gzip")]
 mod gzip;
 #[cfg(any(feature = "lz4", feature = "lzo"))]
@@ -11,6 +12,8 @@ mod hadoop;
 mod lz4;
 #[cfg(feature = "lzo")]
 mod lzo;
+
+pub use compress::{BrotliLevel, Compression, Compressors, GzipLevel, ZstdLevel};
 
 use std::fmt;
 

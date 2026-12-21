@@ -1,8 +1,8 @@
 //! Page framing, compression, CRC, and dictionary framing tests on hand-built raw pages
 //! through Parkay's public API.
 
-use parkay::column::{Codecs, ColumnOutput, ReadError, ReadOptions, Stopped};
 use parkay::errors::{PageError, RleError};
+use parkay::read::column::{Codecs, ColumnOutput, ReadError, ReadOptions, Stopped};
 
 use super::support::{
     CHUNK_OFFSET, CODEC_SNAPPY, CODEC_ZSTD, ColumnSpec, V2HeaderSpec, dict_page_header,
@@ -25,7 +25,7 @@ fn v2_uncompressed_page_with_mismatched_sizes_in_snappy_chunk_is_rejected() {
         reader.read(raw.bytes(), &mut codecs, &mut output, 4),
         Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            source: parkay::column::PageReadError::Framing(PageError::SizesDiffer {
+            source: parkay::read::column::PageReadError::Framing(PageError::SizesDiffer {
                 compressed: 12,
                 uncompressed: 16,
             }),
@@ -114,7 +114,7 @@ fn malformed_rle_definition_levels_return_read_error_rle() {
         read_v2(&out_of_range),
         Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            source: parkay::column::PageReadError::Rle(RleError::ValueOutOfRange {
+            source: parkay::read::column::PageReadError::Rle(RleError::ValueOutOfRange {
                 value: 2,
                 max: 1,
             }),
@@ -126,7 +126,7 @@ fn malformed_rle_definition_levels_return_read_error_rle() {
         read_v2(&truncated),
         Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            source: parkay::column::PageReadError::Rle(RleError::UnexpectedEof),
+            source: parkay::read::column::PageReadError::Rle(RleError::UnexpectedEof),
         })
     );
 
@@ -135,7 +135,7 @@ fn malformed_rle_definition_levels_return_read_error_rle() {
         read_v2(&mixed_truncated),
         Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            source: parkay::column::PageReadError::Rle(RleError::UnexpectedEof),
+            source: parkay::read::column::PageReadError::Rle(RleError::UnexpectedEof),
         })
     );
 
@@ -155,7 +155,7 @@ fn malformed_rle_definition_levels_return_read_error_rle() {
         skip_reader.read(raw.bytes(), &mut codecs, &mut output, 1),
         Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            source: parkay::column::PageReadError::Rle(RleError::UnexpectedEof),
+            source: parkay::read::column::PageReadError::Rle(RleError::UnexpectedEof),
         })
     );
 }
@@ -184,7 +184,7 @@ fn compressed_page_verifies_crc_before_decompressing_or_writing() {
         reader.read(raw.bytes(), &mut codecs, &mut output, 4),
         Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            source: parkay::column::PageReadError::Framing(PageError::Checksum {
+            source: parkay::read::column::PageReadError::Framing(PageError::Checksum {
                 expected: bad_crc,
                 found: corrupt_found,
             }),
@@ -209,7 +209,7 @@ fn byte_array_trailing_bytes_in_page_are_rejected() {
         reader.read(raw.bytes(), &mut codecs, &mut output, 2),
         Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            source: parkay::column::PageReadError::ValuesSize {
+            source: parkay::read::column::PageReadError::ValuesSize {
                 values: 2,
                 expected: 8,
                 found: 12,
@@ -242,7 +242,7 @@ fn dictionary_framing_errors_are_reported_cleanly() {
         reader.read(raw.bytes(), &mut codecs, &mut output, 2),
         Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            source: parkay::column::PageReadError::DictionaryMissing,
+            source: parkay::read::column::PageReadError::DictionaryMissing,
         })
     );
 
@@ -262,7 +262,7 @@ fn dictionary_framing_errors_are_reported_cleanly() {
         dup_reader.read(dup_raw.bytes(), &mut codecs, &mut dup_output, 2),
         Err(ReadError::Page {
             offset: second_offset,
-            source: parkay::column::PageReadError::UnexpectedDictionary,
+            source: parkay::read::column::PageReadError::UnexpectedDictionary,
         })
     );
 
@@ -286,7 +286,7 @@ fn dictionary_framing_errors_are_reported_cleanly() {
         fallback_reader.read(fallback_raw.bytes(), &mut codecs, &mut codes_out, 2),
         Err(ReadError::Page {
             offset: plain_offset,
-            source: parkay::column::PageReadError::DictionaryFallback,
+            source: parkay::read::column::PageReadError::DictionaryFallback,
         })
     );
 }
@@ -353,8 +353,8 @@ fn lzo_compressed_parquet_pages_round_trip_hadoop_framed_and_raw() {
         bad_reader.read(bad_raw.bytes(), &mut codecs, &mut output, 128),
         Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            source: parkay::column::PageReadError::Framing(PageError::Decompression {
-                codec: parkay::metadata::CompressionCodec::Lzo,
+            source: parkay::read::column::PageReadError::Framing(PageError::Decompression {
+                codec: parkay::types::CompressionCodec::Lzo,
             }),
         })
     );

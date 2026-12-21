@@ -9,7 +9,7 @@
 //! Arrow-layout materialization (`BYTE_ARRAY` 32-bit offsets and decimal conversions)
 //! lives in `column::layout`, and the per-page state in `column::page::values`.
 
-use super::delta_binary_packed::{DeltaDecoder, DeltaValueType};
+use super::delta_binary_packed::{DeltaDecoder, DeltaValueType, encode_delta_binary_packed_i32};
 use super::{DeltaValuesError, LENGTH_BLOCK_COUNT, sum_delta_lengths};
 use crate::errors::{DeltaByteArrayError, DeltaError};
 use crate::primitives::{BitsMut, FIXED_COPY_LEN, any_bit_set, copy_bytes_slack};
@@ -539,6 +539,136 @@ pub(crate) fn check_fixed_size(size: usize, expected: u32) -> Result<(), DeltaBy
         });
     }
     Ok(())
+}
+
+/// Computes the longest common prefix byte length of `a` and `b` using 8-byte little-endian
+/// word XOR + `trailing_zeros() / 8` (endian-independent).
+#[must_use]
+#[inline]
+pub(crate) fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
+    let limit = a.len().min(b.len());
+    let mut matched = 0_usize;
+    while matched + 8 <= limit {
+        let wa = u64::from_le_bytes([
+            a[matched],
+            a[matched + 1],
+            a[matched + 2],
+            a[matched + 3],
+            a[matched + 4],
+            a[matched + 5],
+            a[matched + 6],
+            a[matched + 7],
+        ]);
+        let wb = u64::from_le_bytes([
+            b[matched],
+            b[matched + 1],
+            b[matched + 2],
+            b[matched + 3],
+            b[matched + 4],
+            b[matched + 5],
+            b[matched + 6],
+            b[matched + 7],
+        ]);
+        let diff = wa ^ wb;
+        if diff != 0 {
+            return matched + (diff.trailing_zeros() as usize >> 3);
+        }
+        matched += 8;
+    }
+    while matched < limit && a[matched] == b[matched] {
+        matched += 1;
+    }
+    matched
+}
+
+/// Encodes `PLAIN`-encoded `BYTE_ARRAY` values (`[len: u32 LE][bytes]...`) into
+/// `DELTA_BYTE_ARRAY` appended to `out`, reusing `prefix_scratch` and `suffix_scratch`.
+pub(crate) fn encode_delta_byte_array_plain(
+    plain_values: &[u8],
+    out: &mut Vec<u8>,
+    prefix_scratch: &mut Vec<i32>,
+    suffix_scratch: &mut Vec<i32>,
+) {
+    prefix_scratch.clear();
+    suffix_scratch.clear();
+    let mut prev: &[u8] = &[];
+    let mut pos = 0_usize;
+    let mut suffix_bytes = 0_usize;
+    while pos < plain_values.len() {
+        let len = u32::from_le_bytes([
+            plain_values[pos],
+            plain_values[pos + 1],
+            plain_values[pos + 2],
+            plain_values[pos + 3],
+        ]) as usize;
+        pos += 4;
+        let cur = &plain_values[pos..pos + len];
+        pos += len;
+        let prefix = if prefix_scratch.is_empty() {
+            0
+        } else {
+            common_prefix_len(prev, cur)
+        };
+        let suffix = len - prefix;
+        prefix_scratch.push((prefix as u32).cast_signed());
+        suffix_scratch.push((suffix as u32).cast_signed());
+        suffix_bytes += suffix;
+        prev = cur;
+    }
+    encode_delta_binary_packed_i32(prefix_scratch, out);
+    encode_delta_binary_packed_i32(suffix_scratch, out);
+    out.reserve(suffix_bytes);
+
+    pos = 0;
+    let mut idx = 0_usize;
+    while pos < plain_values.len() {
+        let len = u32::from_le_bytes([
+            plain_values[pos],
+            plain_values[pos + 1],
+            plain_values[pos + 2],
+            plain_values[pos + 3],
+        ]) as usize;
+        pos += 4;
+        let prefix = prefix_scratch[idx].cast_unsigned() as usize;
+        out.extend_from_slice(&plain_values[pos + prefix..pos + len]);
+        pos += len;
+        idx += 1;
+    }
+}
+
+/// Encodes contiguous `FIXED_LEN_BYTE_ARRAY` values (each `width` bytes) into
+/// `DELTA_BYTE_ARRAY` appended to `out`, reusing `prefix_scratch` and `suffix_scratch`.
+pub(crate) fn encode_delta_byte_array_fixed(
+    fixed_values: &[u8],
+    width: usize,
+    out: &mut Vec<u8>,
+    prefix_scratch: &mut Vec<i32>,
+    suffix_scratch: &mut Vec<i32>,
+) {
+    debug_assert!(width > 0);
+    debug_assert!(fixed_values.len().is_multiple_of(width));
+    prefix_scratch.clear();
+    suffix_scratch.clear();
+    let mut prev: &[u8] = &[];
+    let mut suffix_bytes = 0_usize;
+    for cur in fixed_values.chunks_exact(width) {
+        let prefix = if prefix_scratch.is_empty() {
+            0
+        } else {
+            common_prefix_len(prev, cur)
+        };
+        let suffix = width - prefix;
+        prefix_scratch.push((prefix as u32).cast_signed());
+        suffix_scratch.push((suffix as u32).cast_signed());
+        suffix_bytes += suffix;
+        prev = cur;
+    }
+    encode_delta_binary_packed_i32(prefix_scratch, out);
+    encode_delta_binary_packed_i32(suffix_scratch, out);
+    out.reserve(suffix_bytes);
+    for (cur, &pfx) in fixed_values.chunks_exact(width).zip(prefix_scratch.iter()) {
+        out.extend_from_slice(&cur[pfx.cast_unsigned() as usize..]);
+    }
 }
 
 #[cfg(test)]

@@ -1,8 +1,10 @@
-//! Zero-copy Apache Arrow adapter for [`parkay`].
+//! Zero-copy Apache Arrow reader and writer adapter for [`parkay`].
 //!
 //! `parkay-arrow` builds Apache Arrow [`RecordBatch`](arrow_array::RecordBatch) values
 //! directly on top of [`parkay`]'s sans-I/O column reader without copying decoded value,
-//! offset, view, or validity buffers.
+//! offset, view, or validity buffers, and encodes Arrow batches into Parquet via
+//! [`ArrowWriter`], [`AsyncArrowWriter`] (`async` feature), and sans-I/O
+//! [`ArrowPushEncoder`] (zero `unsafe` on the write path).
 //!
 //! # Quick Start
 //!
@@ -41,41 +43,36 @@
     clippy::print_stdout
 )]
 
-mod array;
-#[cfg(feature = "async")]
-mod async_reader;
-mod decoder;
 mod error;
-mod filter;
-mod metrics;
-mod reader;
+pub mod read;
 mod schema;
-mod selection;
-pub(crate) mod unchecked;
 mod variant;
+pub mod write;
 
+pub use error::ArrowError;
+#[cfg(feature = "encryption")]
+pub use parkay::crypto::{
+    AesKey, CipherMode, CryptoError, FileDecryptionProperties, FileEncryptionProperties,
+    KeyRetriever,
+};
+pub use read::{
+    ArrowReaderMetrics, ArrowReaderOptions, ArrowSchemaOptions, ArrowSchemaPlan, BatchPredicate,
+    ChunkDataSource, ChunkReader, ColumnFilter, DictionaryPolicy, DynamicRowFilter,
+    FileChunkReader, FilterPredicate, FilterValue, FloatOrder, ParquetFile, ParquetPushDecoder,
+    ParquetPushDecoderBuilder, ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder,
+    Projection, ReadStep, RowFilter, RowGroupDecoder, RowGroupMorsel, plan_row_group_morsels,
+};
 #[cfg(feature = "async")]
-pub use async_reader::{
+pub use read::{
     AsyncFileReader, BoxFuture, CoalesceConfig, ParquetRecordBatchStream,
     ParquetRecordBatchStreamBuilder,
 };
-pub use decoder::{ChunkDataSource, RowGroupDecoder};
-pub use error::ArrowError;
-pub use filter::{
-    BatchPredicate, ColumnFilter, DynamicRowFilter, FilterPredicate, FilterValue, FloatOrder,
-    RowFilter,
-};
-pub use metrics::ArrowReaderMetrics;
-#[cfg(feature = "encryption")]
-pub use parkay::crypto::{AesKey, CryptoError, FileDecryptionProperties, KeyRetriever};
-pub use reader::{
-    ArrowReaderOptions, ChunkReader, FileChunkReader, ParquetFile, ParquetPushDecoder,
-    ParquetPushDecoderBuilder, ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder, ReadStep,
-    plan_row_group_morsels,
-};
-pub use schema::{ArrowSchemaOptions, ArrowSchemaPlan, DictionaryPolicy, Projection};
-pub use selection::RowGroupMorsel;
 pub use variant::unshred_variant_array;
+pub use write::{
+    ArrowPushEncoder, ArrowWriter, ArrowWriterMetrics, ArrowWriterOptions, FinishedFileMeta,
+};
+#[cfg(feature = "async")]
+pub use write::{AsyncArrowWriter, AsyncFileWriter, WriteBoxFuture};
 
 // Keep public types Send + Sync so callers can move readers/errors freely across threads.
 const _: () = {
@@ -101,6 +98,15 @@ const _: () = {
     movable_and_shareable::<ReadStep>();
     movable_and_shareable::<ParquetRecordBatchReaderBuilder<bytes::Bytes>>();
     movable_and_shareable::<ParquetRecordBatchReader<bytes::Bytes>>();
+    movable_and_shareable::<ArrowWriterMetrics>();
+    movable_and_shareable::<ArrowWriterOptions>();
+    movable_and_shareable::<ArrowPushEncoder>();
+    movable_and_shareable::<ArrowWriter<Vec<u8>>>();
+    #[cfg(feature = "encryption")]
+    {
+        movable_and_shareable::<CipherMode>();
+        movable_and_shareable::<FileEncryptionProperties>();
+    }
 };
 
 #[cfg(feature = "async")]
@@ -110,4 +116,5 @@ const _: () = {
     movable::<CoalesceConfig>();
     movable::<ParquetRecordBatchStreamBuilder<bytes::Bytes>>();
     unpin_stream::<ParquetRecordBatchStream<bytes::Bytes>>();
+    movable::<AsyncArrowWriter<Vec<u8>>>();
 };

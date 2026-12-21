@@ -3,7 +3,8 @@
 use crate::errors::{PageError, PageStructure};
 use crate::page::header::{DataPage, DataPageV2, DictionaryPage, PageHeader, PageKind};
 use crate::thrift::{
-    CompactReader, FieldType, Seen, ThriftError, decode_struct, read_enum, read_non_negative_i32,
+    CompactReader, CompactWriter, FieldType, Seen, ThriftError, decode_struct, read_enum,
+    read_non_negative_i32,
 };
 use crate::types::{Encoding, PageType};
 
@@ -122,6 +123,55 @@ pub fn page_header_decode(input: &[u8]) -> Result<(PageHeader, u32), PageError> 
         kind,
     };
     Ok((header, header_size))
+}
+
+/// Encodes `header` in Thrift compact protocol into `out`.
+pub(crate) fn page_header_encode(header: &PageHeader, out: &mut Vec<u8>) {
+    let page_type = match header.kind {
+        PageKind::Data(_) => PageType::Data,
+        PageKind::DataV2(_) => PageType::DataV2,
+        PageKind::Dictionary(_) => PageType::Dictionary,
+        PageKind::Index => PageType::Index,
+    };
+    CompactWriter::new(out).write_struct(|s| {
+        s.field_i32(1, page_type.to_code());
+        s.field_i32(2, header.uncompressed_size.cast_signed());
+        s.field_i32(3, header.compressed_size.cast_signed());
+        if let Some(crc) = header.crc {
+            s.field_i32(4, crc.cast_signed());
+        }
+        match header.kind {
+            PageKind::Data(data) => {
+                s.field_struct(5, |d| {
+                    d.field_i32(1, data.value_count.cast_signed());
+                    d.field_i32(2, data.encoding.to_code());
+                    d.field_i32(3, data.definition_level_encoding.to_code());
+                    d.field_i32(4, data.repetition_level_encoding.to_code());
+                });
+            }
+            PageKind::Dictionary(dict) => {
+                s.field_struct(7, |d| {
+                    d.field_i32(1, dict.value_count.cast_signed());
+                    d.field_i32(2, dict.encoding.to_code());
+                });
+            }
+            PageKind::DataV2(v2) => {
+                s.field_struct(8, |d| {
+                    d.field_i32(1, v2.value_count.cast_signed());
+                    d.field_i32(2, v2.null_count.cast_signed());
+                    d.field_i32(3, v2.row_count.cast_signed());
+                    d.field_i32(4, v2.encoding.to_code());
+                    d.field_i32(5, v2.definition_levels_size.cast_signed());
+                    d.field_i32(6, v2.repetition_levels_size.cast_signed());
+                    // Always emit field 7 explicitly when `false` (omitting defaults to `true`).
+                    if !v2.is_compressed {
+                        d.field_bool(7, false);
+                    }
+                });
+            }
+            PageKind::Index => {}
+        }
+    });
 }
 
 /// Decodes one `DataPageHeader`. Its statistics are passed over.
