@@ -196,11 +196,11 @@ mod tests {
             1024 * 1024,
         );
         acc.update_bytes("a\x7f1".as_bytes());
-        acc.finish_page(0, None);
+        acc.finish_page(0);
         acc.update_bytes("a\u{0080}".as_bytes());
-        acc.finish_page(0, None);
+        acc.finish_page(0);
         acc.update_bytes(b"cc");
-        acc.finish_page(0, None);
+        acc.finish_page(0);
         let (_, col_idx, _) = acc.finish_chunk(false, 0);
         let ci = col_idx.expect("column index emitted");
         assert_eq!(ci.min_values[0], b"a\x7f");

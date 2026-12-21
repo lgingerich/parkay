@@ -24,7 +24,7 @@ use crate::primitives::varint::{
 use crate::primitives::{
     BitsMut, PackedU32Sink, PackedU32SinkFactory, PackedU64Sink, PackedU64SinkFactory,
     and_bits_word, any_bit_set, drive_packed_u32, drive_packed_u64, fill_bits_preserving,
-    pack_groups_u32, pack_groups_u64, unpack_group_padded, unpack_groups_u32, unpack_groups_u64,
+    unpack_group_padded, unpack_groups_u32, unpack_groups_u64,
 };
 
 /// Values in a bit-packed group: 8, so a group of any bit width ends on a byte.
@@ -1911,6 +1911,42 @@ const ENCODE_MINIBLOCK_SIZE: usize = 32;
 
 const _: () = assert!(ENCODE_MINIBLOCKS * ENCODE_MINIBLOCK_SIZE == ENCODE_BLOCK_SIZE);
 
+/// Encodes one 1..=128-delta `INT32` block (computing unsigned relative deltas once per
+/// block and bit-packing into stack scratch with zero `Vec::resize` zero-fills).
+#[inline]
+fn encode_delta_block_i32(
+    deltas: &[i32; ENCODE_BLOCK_SIZE],
+    block_len: usize,
+    min_delta: i32,
+    out: &mut Vec<u8>,
+) {
+    write_zigzag_i32(out, min_delta);
+
+    let active_mbs = block_len.div_ceil(ENCODE_MINIBLOCK_SIZE);
+    let mut bit_widths = [0_u8; ENCODE_MINIBLOCKS];
+    let mut rel_block = [[0_u32; ENCODE_MINIBLOCK_SIZE]; ENCODE_MINIBLOCKS];
+    for mb_idx in 0..active_mbs {
+        let mb_start = mb_idx * ENCODE_MINIBLOCK_SIZE;
+        let mb_end = (mb_start + ENCODE_MINIBLOCK_SIZE).min(block_len);
+        let mb_len = mb_end - mb_start;
+        let rel = &mut rel_block[mb_idx];
+        let mut or_all = 0_u32;
+        for (dst, &d) in rel[..mb_len].iter_mut().zip(&deltas[mb_start..mb_end]) {
+            let r = d.wrapping_sub(min_delta).cast_unsigned();
+            *dst = r;
+            or_all |= r;
+        }
+        bit_widths[mb_idx] = or_all.bit_width() as u8;
+    }
+    out.extend_from_slice(&bit_widths);
+
+    for (mb_idx, &bw) in bit_widths[..active_mbs].iter().enumerate() {
+        if bw != 0 {
+            crate::primitives::bitpack::pack_miniblock_u32(&rel_block[mb_idx], bw, out);
+        }
+    }
+}
+
 /// Encodes `values` into a Parquet `DELTA_BINARY_PACKED` `INT32` stream appended to `out`.
 pub(crate) fn encode_delta_binary_packed_i32(values: &[i32], out: &mut Vec<u8>) {
     write_uleb128_u32(out, ENCODE_BLOCK_SIZE as u32);
@@ -1928,7 +1964,6 @@ pub(crate) fn encode_delta_binary_packed_i32(values: &[i32], out: &mut Vec<u8>) 
 
     let mut prev = first;
     let mut deltas = [0_i32; ENCODE_BLOCK_SIZE];
-    let mut rel = [0_u32; ENCODE_MINIBLOCK_SIZE];
     for block in rest.chunks(ENCODE_BLOCK_SIZE) {
         let mut min_delta = i32::MAX;
         for (dst, &val) in deltas.iter_mut().zip(block.iter()) {
@@ -1937,37 +1972,7 @@ pub(crate) fn encode_delta_binary_packed_i32(values: &[i32], out: &mut Vec<u8>) 
             min_delta = min_delta.min(d);
             prev = val;
         }
-        write_zigzag_i32(out, min_delta);
-
-        let active_mbs = block.len().div_ceil(ENCODE_MINIBLOCK_SIZE);
-        let mut bit_widths = [0_u8; ENCODE_MINIBLOCKS];
-        for (mb_idx, bw_slot) in bit_widths[..active_mbs].iter_mut().enumerate() {
-            let mb_start = mb_idx * ENCODE_MINIBLOCK_SIZE;
-            let mb_end = (mb_start + ENCODE_MINIBLOCK_SIZE).min(block.len());
-            let mut or_all = 0_u32;
-            for &d in &deltas[mb_start..mb_end] {
-                or_all |= d.wrapping_sub(min_delta).cast_unsigned();
-            }
-            *bw_slot = or_all.bit_width() as u8;
-        }
-        out.extend_from_slice(&bit_widths);
-
-        for (mb_idx, &bw) in bit_widths[..active_mbs].iter().enumerate() {
-            if bw == 0 {
-                continue;
-            }
-            let mb_start = mb_idx * ENCODE_MINIBLOCK_SIZE;
-            let mb_end = (mb_start + ENCODE_MINIBLOCK_SIZE).min(block.len());
-            let mb_len = mb_end - mb_start;
-            for (dst, &d) in rel[..mb_len].iter_mut().zip(&deltas[mb_start..mb_end]) {
-                *dst = d.wrapping_sub(min_delta).cast_unsigned();
-            }
-            rel[mb_len..].fill(0);
-            let byte_len = (ENCODE_MINIBLOCK_SIZE / 8) * usize::from(bw);
-            let start = out.len();
-            out.resize(start + byte_len, 0);
-            pack_groups_u32(&rel, &mut out[start..], bw);
-        }
+        encode_delta_block_i32(&deltas, block.len(), min_delta, out);
     }
 }
 
@@ -1992,7 +1997,6 @@ pub(crate) fn encode_delta_binary_packed_i32_bytes(values_le: &[u8], out: &mut V
 
     let mut prev = first;
     let mut deltas = [0_i32; ENCODE_BLOCK_SIZE];
-    let mut rel = [0_u32; ENCODE_MINIBLOCK_SIZE];
     for block in rest.chunks(ENCODE_BLOCK_SIZE) {
         let mut min_delta = i32::MAX;
         for (dst, &raw) in deltas.iter_mut().zip(block.iter()) {
@@ -2002,37 +2006,7 @@ pub(crate) fn encode_delta_binary_packed_i32_bytes(values_le: &[u8], out: &mut V
             min_delta = min_delta.min(d);
             prev = val;
         }
-        write_zigzag_i32(out, min_delta);
-
-        let active_mbs = block.len().div_ceil(ENCODE_MINIBLOCK_SIZE);
-        let mut bit_widths = [0_u8; ENCODE_MINIBLOCKS];
-        for (mb_idx, bw_slot) in bit_widths[..active_mbs].iter_mut().enumerate() {
-            let mb_start = mb_idx * ENCODE_MINIBLOCK_SIZE;
-            let mb_end = (mb_start + ENCODE_MINIBLOCK_SIZE).min(block.len());
-            let mut or_all = 0_u32;
-            for &d in &deltas[mb_start..mb_end] {
-                or_all |= d.wrapping_sub(min_delta).cast_unsigned();
-            }
-            *bw_slot = or_all.bit_width() as u8;
-        }
-        out.extend_from_slice(&bit_widths);
-
-        for (mb_idx, &bw) in bit_widths[..active_mbs].iter().enumerate() {
-            if bw == 0 {
-                continue;
-            }
-            let mb_start = mb_idx * ENCODE_MINIBLOCK_SIZE;
-            let mb_end = (mb_start + ENCODE_MINIBLOCK_SIZE).min(block.len());
-            let mb_len = mb_end - mb_start;
-            for (dst, &d) in rel[..mb_len].iter_mut().zip(&deltas[mb_start..mb_end]) {
-                *dst = d.wrapping_sub(min_delta).cast_unsigned();
-            }
-            rel[mb_len..].fill(0);
-            let byte_len = (ENCODE_MINIBLOCK_SIZE / 8) * usize::from(bw);
-            let start = out.len();
-            out.resize(start + byte_len, 0);
-            pack_groups_u32(&rel, &mut out[start..], bw);
-        }
+        encode_delta_block_i32(&deltas, block.len(), min_delta, out);
     }
 }
 
@@ -2057,7 +2031,6 @@ pub(crate) fn encode_delta_binary_packed_i64_bytes(values_le: &[u8], out: &mut V
 
     let mut prev = first;
     let mut deltas = [0_i64; ENCODE_BLOCK_SIZE];
-    let mut rel = [0_u64; ENCODE_MINIBLOCK_SIZE];
     for block in rest.chunks(ENCODE_BLOCK_SIZE) {
         let mut min_delta = i64::MAX;
         for (dst, &raw) in deltas.iter_mut().zip(block.iter()) {
@@ -2071,32 +2044,26 @@ pub(crate) fn encode_delta_binary_packed_i64_bytes(values_le: &[u8], out: &mut V
 
         let active_mbs = block.len().div_ceil(ENCODE_MINIBLOCK_SIZE);
         let mut bit_widths = [0_u8; ENCODE_MINIBLOCKS];
-        for (mb_idx, bw_slot) in bit_widths[..active_mbs].iter_mut().enumerate() {
+        let mut rel_block = [[0_u64; ENCODE_MINIBLOCK_SIZE]; ENCODE_MINIBLOCKS];
+        for mb_idx in 0..active_mbs {
             let mb_start = mb_idx * ENCODE_MINIBLOCK_SIZE;
             let mb_end = (mb_start + ENCODE_MINIBLOCK_SIZE).min(block.len());
+            let mb_len = mb_end - mb_start;
+            let rel = &mut rel_block[mb_idx];
             let mut or_all = 0_u64;
-            for &d in &deltas[mb_start..mb_end] {
-                or_all |= d.wrapping_sub(min_delta).cast_unsigned();
+            for (dst, &d) in rel[..mb_len].iter_mut().zip(&deltas[mb_start..mb_end]) {
+                let r = d.wrapping_sub(min_delta).cast_unsigned();
+                *dst = r;
+                or_all |= r;
             }
-            *bw_slot = or_all.bit_width() as u8;
+            bit_widths[mb_idx] = or_all.bit_width() as u8;
         }
         out.extend_from_slice(&bit_widths);
 
         for (mb_idx, &bw) in bit_widths[..active_mbs].iter().enumerate() {
-            if bw == 0 {
-                continue;
+            if bw != 0 {
+                crate::primitives::bitpack::pack_miniblock_u64(&rel_block[mb_idx], bw, out);
             }
-            let mb_start = mb_idx * ENCODE_MINIBLOCK_SIZE;
-            let mb_end = (mb_start + ENCODE_MINIBLOCK_SIZE).min(block.len());
-            let mb_len = mb_end - mb_start;
-            for (dst, &d) in rel[..mb_len].iter_mut().zip(&deltas[mb_start..mb_end]) {
-                *dst = d.wrapping_sub(min_delta).cast_unsigned();
-            }
-            rel[mb_len..].fill(0);
-            let byte_len = (ENCODE_MINIBLOCK_SIZE / 8) * usize::from(bw);
-            let start = out.len();
-            out.resize(start + byte_len, 0);
-            pack_groups_u64(&rel, &mut out[start..], bw);
         }
     }
 }

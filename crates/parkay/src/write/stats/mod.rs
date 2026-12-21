@@ -87,11 +87,8 @@ pub(crate) struct StatsAccumulator {
     page_min_bytes: Vec<u8>,
     page_max_bytes: Vec<u8>,
 
-    // Dictionary `page_seen` bitset fast path (stores dict IDs without copying bytes per row).
+    // Dictionary `page_seen` bitset fast path (populated once at page flush / abandonment).
     page_seen: Vec<u64>,
-    page_seen_max_word: Option<usize>,
-    page_min_dict_id: Option<u32>,
-    page_max_dict_id: Option<u32>,
 
     // Chunk-level accumulators.
     chunk_null_count: u64,
@@ -200,9 +197,6 @@ impl StatsAccumulator {
             page_min_bytes: Vec::new(),
             page_max_bytes: Vec::new(),
             page_seen: Vec::new(),
-            page_seen_max_word: None,
-            page_min_dict_id: None,
-            page_max_dict_id: None,
             chunk_null_count: 0,
             chunk_non_null_count: 0,
             chunk_nan_count: 0,
@@ -280,12 +274,6 @@ impl StatsAccumulator {
         self.page_has_bounds = false;
         self.page_min_bytes.clear();
         self.page_max_bytes.clear();
-        if let Some(max_word) = self.page_seen_max_word.take() {
-            let end = (max_word + 1).min(self.page_seen.len());
-            self.page_seen[..end].fill(0);
-        }
-        self.page_min_dict_id = None;
-        self.page_max_dict_id = None;
     }
 
     /// Updates active-page statistics with one non-null `BOOLEAN` value.
@@ -350,94 +338,108 @@ impl StatsAccumulator {
         self.page_has_bounds = true;
     }
 
-    /// Updates active-page statistics with a non-null dictionary ID using the `page_seen`
-    /// bitset fast path so repeated dictionary values incur zero comparisons and zero copies.
-    #[inline]
-    pub(crate) fn update_dict_id(&mut self, id: u32, dict: &DictionaryTable) {
-        if !self.is_enabled() {
+    /// Bulk-records active-page statistics from all non-null dictionary `ids` buffered for
+    /// the current page, touching `dict` once per distinct seen ID (zero per-row stats work
+    /// on the ingest hot path).
+    pub(crate) fn record_page_dict_ids(&mut self, ids: &[u32], dict: &DictionaryTable) {
+        if !self.is_enabled() || ids.is_empty() {
             return;
         }
-        self.page_non_null_count += 1;
-
-        // Float NaNs must be counted per occurrence (even if deduplicated in the dictionary).
-        if self.is_float() {
-            let mut scratch = [0_u8; 8];
-            let raw = dict.entry_bytes(id, &mut scratch);
-            if self.is_nan_bytes(raw) {
-                self.page_nan_count += 1;
-                if !self.is_float_ieee_total() {
-                    return;
-                }
-            }
-        }
-
-        let word = (id as usize) >> 6;
-        let bit = 1_u64 << (id & 63);
-        if word >= self.page_seen.len() {
-            self.page_seen.resize(word + 1, 0);
-        }
-        if (self.page_seen[word] & bit) != 0 {
+        let dict_len = dict.len() as usize;
+        if dict_len == 0 {
             return;
         }
-        self.page_seen[word] |= bit;
-        self.page_seen_max_word = Some(self.page_seen_max_word.map_or(word, |m| m.max(word)));
+        self.page_non_null_count += ids.len() as u64;
 
+        let words_needed = dict_len.div_ceil(64);
+        if self.page_seen.len() < words_needed {
+            self.page_seen.resize(words_needed, 0);
+        }
+        let seen = &mut self.page_seen[..words_needed];
+        for &id in ids {
+            let idx = id as usize;
+            debug_assert!(idx < dict_len);
+            seen[idx >> 6] |= 1_u64 << (idx & 63);
+        }
+
+        let physical_type = self.physical_type;
+        let logical_type = self.logical_type;
+        let is_float = self.is_float();
+        let is_float_ieee_total = self.is_float_ieee_total();
+        let is_geo = self.is_geometry() || self.is_geography();
+        let is_geometry = self.is_geometry();
+        let order = self.order;
+
+        let mut saw_nan = false;
+        let mut min_id: Option<u32> = None;
+        let mut max_id: Option<u32> = None;
         let mut scratch_val = [0_u8; 8];
-        let raw = dict.entry_bytes(id, &mut scratch_val);
-
-        if self.is_geometry() || self.is_geography() {
-            self.geo.update_wkb(raw, self.is_geometry());
-            return;
-        }
-        let Some(order) = self.order else {
-            return;
-        };
-
         let mut scratch_cur = [0_u8; 8];
-        match self.page_min_dict_id {
-            None => {
-                self.page_min_dict_id = Some(id);
-                self.page_max_dict_id = Some(id);
-            }
-            Some(min_id) => {
-                let cur_min = dict.entry_bytes(min_id, &mut scratch_cur);
-                if cmp_encoded_bounds(order, raw, cur_min) == Some(Ordering::Less) {
-                    self.page_min_dict_id = Some(id);
+
+        for (word_idx, slot) in self.page_seen[..words_needed].iter_mut().enumerate() {
+            let mut word = std::mem::replace(slot, 0);
+            let base_id = (word_idx << 6) as u32;
+            while word != 0 {
+                let tz = word.trailing_zeros();
+                word &= word - 1;
+                let id = base_id + tz;
+                let raw = dict.entry_bytes(id, &mut scratch_val);
+                if is_float && is_nan_bytes(physical_type, logical_type, raw) {
+                    saw_nan = true;
+                    if !is_float_ieee_total {
+                        continue;
+                    }
                 }
-                if let Some(max_id) = self.page_max_dict_id {
-                    let cur_max = dict.entry_bytes(max_id, &mut scratch_cur);
-                    if cmp_encoded_bounds(order, raw, cur_max) == Some(Ordering::Greater) {
-                        self.page_max_dict_id = Some(id);
+                if is_geo {
+                    self.geo.update_wkb(raw, is_geometry);
+                    continue;
+                }
+                let Some(ord) = order else {
+                    continue;
+                };
+                match min_id {
+                    None => {
+                        min_id = Some(id);
+                        max_id = Some(id);
+                    }
+                    Some(cur_min_id) => {
+                        let cur_min = dict.entry_bytes(cur_min_id, &mut scratch_cur);
+                        if cmp_encoded_bounds(ord, raw, cur_min) == Some(Ordering::Less) {
+                            min_id = Some(id);
+                        }
+                        if let Some(cur_max_id) = max_id {
+                            let cur_max = dict.entry_bytes(cur_max_id, &mut scratch_cur);
+                            if cmp_encoded_bounds(ord, raw, cur_max) == Some(Ordering::Greater) {
+                                max_id = Some(id);
+                            }
+                        }
                     }
                 }
             }
         }
-    }
 
-    /// Materializes any deferred `page_min_dict_id` / `page_max_dict_id` into
-    /// `page_min_bytes` / `page_max_bytes` before a dictionary is released on page-0
-    /// abandonment.
-    pub(crate) fn materialize_page_dict_bounds(&mut self, dict: &DictionaryTable) {
-        if !self.is_enabled() {
-            return;
+        if let Some(ord) = order {
+            if let Some(lo_id) = min_id {
+                let bytes = dict.entry_bytes(lo_id, &mut scratch_val);
+                self.merge_page_bound_min(ord, bytes);
+            }
+            if let Some(hi_id) = max_id {
+                let bytes = dict.entry_bytes(hi_id, &mut scratch_val);
+                self.merge_page_bound_max(ord, bytes);
+            }
         }
-        let Some(order) = self.order else {
-            self.page_min_dict_id = None;
-            self.page_max_dict_id = None;
-            return;
-        };
-        let mut scratch = [0_u8; 8];
-        if let Some(min_id) = self.page_min_dict_id.take() {
-            let bytes = dict.entry_bytes(min_id, &mut scratch);
-            self.merge_page_bound_min(order, bytes);
-        }
-        if let Some(max_id) = self.page_max_dict_id.take() {
-            let bytes = dict.entry_bytes(max_id, &mut scratch);
-            self.merge_page_bound_max(order, bytes);
-        }
-        if let Some(max_word) = self.page_seen_max_word.take() {
-            let end = (max_word + 1).min(self.page_seen.len());
-            self.page_seen[..end].fill(0);
+
+        // Float NaNs must be counted per occurrence (not per distinct dictionary entry).
+        // Only pay this scan on pages where at least one seen dictionary entry was NaN.
+        if saw_nan {
+            let mut nans = 0_u64;
+            for &id in ids {
+                let raw = dict.entry_bytes(id, &mut scratch_val);
+                if self.is_nan_bytes(raw) {
+                    nans += 1;
+                }
+            }
+            self.page_nan_count += nans;
         }
     }
 
@@ -578,25 +580,16 @@ impl StatsAccumulator {
         let (chunks, _) = values.as_chunks::<4>();
         let mut lo = f32::INFINITY;
         let mut hi = f32::NEG_INFINITY;
-        let mut has_non_nan = false;
         let mut nans = 0_u64;
         for &c in chunks {
             let v = f32::from_le_bytes(c);
-            if v.is_nan() {
-                nans += 1;
-            } else {
-                if !has_non_nan || v < lo {
-                    lo = v;
-                }
-                if !has_non_nan || v > hi {
-                    hi = v;
-                }
-                has_non_nan = true;
-            }
+            nans += u64::from(v.is_nan());
+            lo = lo.min(v);
+            hi = hi.max(v);
         }
         self.page_non_null_count += chunks.len() as u64;
         self.page_nan_count += nans;
-        if has_non_nan {
+        if nans < chunks.len() as u64 {
             let order = ValueOrder::Float { ieee_total: false };
             self.merge_page_bound_min(order, &lo.to_le_bytes());
             self.merge_page_bound_max(order, &hi.to_le_bytes());
@@ -607,25 +600,16 @@ impl StatsAccumulator {
         let (chunks, _) = values.as_chunks::<8>();
         let mut lo = f64::INFINITY;
         let mut hi = f64::NEG_INFINITY;
-        let mut has_non_nan = false;
         let mut nans = 0_u64;
         for &c in chunks {
             let v = f64::from_le_bytes(c);
-            if v.is_nan() {
-                nans += 1;
-            } else {
-                if !has_non_nan || v < lo {
-                    lo = v;
-                }
-                if !has_non_nan || v > hi {
-                    hi = v;
-                }
-                has_non_nan = true;
-            }
+            nans += u64::from(v.is_nan());
+            lo = lo.min(v);
+            hi = hi.max(v);
         }
         self.page_non_null_count += chunks.len() as u64;
         self.page_nan_count += nans;
-        if has_non_nan {
+        if nans < chunks.len() as u64 {
             let order = ValueOrder::Double { ieee_total: false };
             self.merge_page_bound_min(order, &lo.to_le_bytes());
             self.merge_page_bound_max(order, &hi.to_le_bytes());
@@ -639,12 +623,9 @@ impl StatsAccumulator {
 
     /// Commits the open page's statistics into chunk accumulators and records the per-page
     /// `ColumnIndex` entry (when `StatisticsLevel::Page` is active).
-    pub(crate) fn finish_page(&mut self, page_null_count: u64, dict: Option<&DictionaryTable>) {
+    pub(crate) fn finish_page(&mut self, page_null_count: u64) {
         if !self.is_enabled() {
             return;
-        }
-        if let Some(d) = dict {
-            self.materialize_page_dict_bounds(d);
         }
 
         self.chunk_null_count += page_null_count;
@@ -878,19 +859,7 @@ impl StatsAccumulator {
 
     #[inline]
     fn is_nan_bytes(&self, raw: &[u8]) -> bool {
-        match self.physical_type {
-            PhysicalType::Float => raw
-                .try_into()
-                .is_ok_and(|b: [u8; 4]| f32::from_le_bytes(b).is_nan()),
-            PhysicalType::Double => raw
-                .try_into()
-                .is_ok_and(|b: [u8; 8]| f64::from_le_bytes(b).is_nan()),
-            PhysicalType::FixedLenByteArray if self.logical_type == Some(LogicalType::Float16) => {
-                raw.try_into()
-                    .is_ok_and(|b: [u8; 2]| Float16::from_le_bytes(b).is_nan())
-            }
-            _ => false,
-        }
+        is_nan_bytes(self.physical_type, self.logical_type, raw)
     }
 
     #[inline]
@@ -946,6 +915,27 @@ impl StatsAccumulator {
             self.chunk_max_bytes.extend_from_slice(&self.page_max_bytes);
             self.chunk_has_bounds = true;
         }
+    }
+}
+
+/// Returns `true` if `raw` encodes an IEEE-754 NaN for the column's physical/logical type.
+#[inline]
+fn is_nan_bytes(
+    physical_type: PhysicalType,
+    logical_type: Option<LogicalType>,
+    raw: &[u8],
+) -> bool {
+    match physical_type {
+        PhysicalType::Float => raw
+            .try_into()
+            .is_ok_and(|b: [u8; 4]| f32::from_le_bytes(b).is_nan()),
+        PhysicalType::Double => raw
+            .try_into()
+            .is_ok_and(|b: [u8; 8]| f64::from_le_bytes(b).is_nan()),
+        PhysicalType::FixedLenByteArray if logical_type == Some(LogicalType::Float16) => raw
+            .try_into()
+            .is_ok_and(|b: [u8; 2]| Float16::from_le_bytes(b).is_nan()),
+        _ => false,
     }
 }
 

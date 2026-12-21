@@ -156,9 +156,171 @@ fn build_column_input<'a>(
     }
 }
 
+/// Maps an Arrow leaf `array` (either direct values or `DictionaryArray::values()`) into a
+/// borrowed [`ValuesInput`] and passes it to `emit`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single unified dispatch across all Arrow leaf array types for flat and dictionary leaves"
+)]
+fn with_arrow_values_input<'m>(
+    array: &dyn Array,
+    plan: &LeafWritePlan,
+    conversion_mask: impl FnOnce() -> SlotMaskStorage<'m>,
+    converted: &mut Vec<u8>,
+    emit: impl FnOnce(ValuesInput<'_>) -> Result<(), ArrowError>,
+) -> Result<(), ArrowError> {
+    match plan.value_kind {
+        LeafValueKind::Null => emit(ValuesInput::AllNull),
+        LeafValueKind::Boolean => {
+            let arr = array.as_boolean();
+            let bits = arr.values();
+            let bit_slice = BitSlice::new(bits.inner().as_slice(), bits.offset(), bits.len())?;
+            emit(ValuesInput::Bitmap(bit_slice))
+        }
+        LeafValueKind::NarrowInt8 => emit(ValuesInput::NarrowInt {
+            values: array.as_primitive::<Int8Type>().values().inner().as_slice(),
+            width: NarrowIntInput::I8,
+        }),
+        LeafValueKind::NarrowUInt8 => emit(ValuesInput::NarrowInt {
+            values: array
+                .as_primitive::<UInt8Type>()
+                .values()
+                .inner()
+                .as_slice(),
+            width: NarrowIntInput::U8,
+        }),
+        LeafValueKind::NarrowInt16 => emit(ValuesInput::NarrowInt {
+            values: array
+                .as_primitive::<Int16Type>()
+                .values()
+                .inner()
+                .as_slice(),
+            width: NarrowIntInput::I16,
+        }),
+        LeafValueKind::NarrowUInt16 => emit(ValuesInput::NarrowInt {
+            values: array
+                .as_primitive::<UInt16Type>()
+                .values()
+                .inner()
+                .as_slice(),
+            width: NarrowIntInput::U16,
+        }),
+        LeafValueKind::Fixed(value_size) => {
+            let bytes = fixed_bytes_slice(array, value_size, &plan.path)?;
+            emit(ValuesInput::Fixed {
+                values: bytes,
+                value_size,
+            })
+        }
+        LeafValueKind::Decimal128 => emit(ValuesInput::Decimal {
+            values: array
+                .as_primitive::<Decimal128Type>()
+                .values()
+                .inner()
+                .as_slice(),
+            input_width: DecimalInputWidth::Decimal128,
+        }),
+        LeafValueKind::Decimal256 => emit(ValuesInput::Decimal {
+            values: array
+                .as_primitive::<Decimal256Type>()
+                .values()
+                .inner()
+                .as_slice(),
+            input_width: DecimalInputWidth::Decimal256,
+        }),
+        LeafValueKind::ByteArray32 { is_utf8 } => {
+            let (values_bytes, offsets_bytes) = if is_utf8 {
+                let arr = array.as_string::<i32>();
+                (arr.value_data(), arr.offsets().inner().inner().as_slice())
+            } else {
+                let arr = array.as_binary::<i32>();
+                (arr.value_data(), arr.offsets().inner().inner().as_slice())
+            };
+            emit(ValuesInput::ByteArray32 {
+                values: values_bytes,
+                offsets: offsets_bytes,
+            })
+        }
+        LeafValueKind::ByteArray64 { is_utf8 } => {
+            let (values_bytes, offsets_bytes) = if is_utf8 {
+                let arr = array.as_string::<i64>();
+                (arr.value_data(), arr.offsets().inner().inner().as_slice())
+            } else {
+                let arr = array.as_binary::<i64>();
+                (arr.value_data(), arr.offsets().inner().inner().as_slice())
+            };
+            emit(ValuesInput::ByteArray64 {
+                values: values_bytes,
+                offsets: offsets_bytes,
+            })
+        }
+        LeafValueKind::ByteView { is_utf8 } => {
+            let (views_bytes, data_buffers): (&[u8], &[arrow_buffer::Buffer]) = if is_utf8 {
+                let arr = array.as_string_view();
+                (arr.views().inner().as_slice(), arr.data_buffers())
+            } else {
+                let arr = array.as_binary_view();
+                (arr.views().inner().as_slice(), arr.data_buffers())
+            };
+            with_byte_view_buffers(data_buffers, |buffers| {
+                emit(ValuesInput::ByteView {
+                    views: views_bytes,
+                    buffers,
+                })
+            })
+        }
+        LeafValueKind::Date64ToDate32 => {
+            let mask_storage = conversion_mask();
+            convert_date64(array, mask_storage.as_mask(), &plan.path, converted)?;
+            emit(ValuesInput::Fixed {
+                values: converted,
+                value_size: 4,
+            })
+        }
+        LeafValueKind::Time32SecondToMillis => {
+            let mask_storage = conversion_mask();
+            convert_time32_seconds(array, mask_storage.as_mask(), &plan.path, converted)?;
+            emit(ValuesInput::Fixed {
+                values: converted,
+                value_size: 4,
+            })
+        }
+        LeafValueKind::TimestampSecondToMillis => {
+            let mask_storage = conversion_mask();
+            convert_timestamp_seconds(array, mask_storage.as_mask(), &plan.path, converted)?;
+            emit(ValuesInput::Fixed {
+                values: converted,
+                value_size: 8,
+            })
+        }
+        LeafValueKind::Interval(unit) => {
+            let mask_storage = conversion_mask();
+            convert_interval(array, unit, mask_storage.as_mask(), &plan.path, converted)?;
+            emit(ValuesInput::Fixed {
+                values: converted,
+                value_size: 12,
+            })
+        }
+    }
+}
+
+/// Owned or borrowed slot mask storage allowing unified conversion helpers.
+enum SlotMaskStorage<'a> {
+    Borrowed(SlotMask<'a>),
+    OwnedBitmap(Vec<u64>),
+}
+
+impl SlotMaskStorage<'_> {
+    fn as_mask(&self) -> SlotMask<'_> {
+        match self {
+            Self::Borrowed(mask) => *mask,
+            Self::OwnedBitmap(bits) => SlotMask::ReferencedBitmap(bits),
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
-    clippy::too_many_lines,
     reason = "internal helper dispatching all Arrow non-dictionary leaf types into ColumnInput"
 )]
 fn write_flat_non_dict(
@@ -172,189 +334,24 @@ fn write_flat_non_dict(
     compressors: &mut Compressors,
     converted: &mut Vec<u8>,
 ) -> Result<(), ArrowError> {
-    macro_rules! make_input {
-        ($values:expr) => {
-            build_column_input(
-                $values,
+    with_arrow_values_input(
+        array,
+        plan,
+        || SlotMaskStorage::Borrowed(slot_mask_for_leaf(nested_defs, plan)),
+        converted,
+        |values| {
+            let input = build_column_input(
+                values,
                 validity,
                 plan.def_max,
                 row_count_u32,
                 nested_defs,
                 nested_reps,
-            )
-        };
-    }
-
-    match plan.value_kind {
-        LeafValueKind::Null => {
-            let input = make_input!(ValuesInput::AllNull);
+            );
             column_writer.write_batch(input, compressors)?;
-        }
-        LeafValueKind::Boolean => {
-            let arr = array.as_boolean();
-            let bits = arr.values();
-            let bit_slice = BitSlice::new(bits.inner().as_slice(), bits.offset(), bits.len())?;
-            column_writer.write_batch(make_input!(ValuesInput::Bitmap(bit_slice)), compressors)?;
-        }
-        LeafValueKind::NarrowInt8 => {
-            let bytes = array.as_primitive::<Int8Type>().values().inner().as_slice();
-            let values = ValuesInput::NarrowInt {
-                values: bytes,
-                width: NarrowIntInput::I8,
-            };
-            column_writer.write_batch(make_input!(values), compressors)?;
-        }
-        LeafValueKind::NarrowUInt8 => {
-            let bytes = array
-                .as_primitive::<UInt8Type>()
-                .values()
-                .inner()
-                .as_slice();
-            let values = ValuesInput::NarrowInt {
-                values: bytes,
-                width: NarrowIntInput::U8,
-            };
-            column_writer.write_batch(make_input!(values), compressors)?;
-        }
-        LeafValueKind::NarrowInt16 => {
-            let bytes = array
-                .as_primitive::<Int16Type>()
-                .values()
-                .inner()
-                .as_slice();
-            let values = ValuesInput::NarrowInt {
-                values: bytes,
-                width: NarrowIntInput::I16,
-            };
-            column_writer.write_batch(make_input!(values), compressors)?;
-        }
-        LeafValueKind::NarrowUInt16 => {
-            let bytes = array
-                .as_primitive::<UInt16Type>()
-                .values()
-                .inner()
-                .as_slice();
-            let values = ValuesInput::NarrowInt {
-                values: bytes,
-                width: NarrowIntInput::U16,
-            };
-            column_writer.write_batch(make_input!(values), compressors)?;
-        }
-        LeafValueKind::Fixed(value_size) => {
-            let bytes = fixed_bytes_slice(array, value_size, &plan.path)?;
-            let values = ValuesInput::Fixed {
-                values: bytes,
-                value_size,
-            };
-            column_writer.write_batch(make_input!(values), compressors)?;
-        }
-        LeafValueKind::Decimal128 => {
-            let bytes = array
-                .as_primitive::<Decimal128Type>()
-                .values()
-                .inner()
-                .as_slice();
-            let values = ValuesInput::Decimal {
-                values: bytes,
-                input_width: DecimalInputWidth::Decimal128,
-            };
-            column_writer.write_batch(make_input!(values), compressors)?;
-        }
-        LeafValueKind::Decimal256 => {
-            let bytes = array
-                .as_primitive::<Decimal256Type>()
-                .values()
-                .inner()
-                .as_slice();
-            let values = ValuesInput::Decimal {
-                values: bytes,
-                input_width: DecimalInputWidth::Decimal256,
-            };
-            column_writer.write_batch(make_input!(values), compressors)?;
-        }
-        LeafValueKind::ByteArray32 { is_utf8 } => {
-            let (values_bytes, offsets_bytes) = if is_utf8 {
-                let arr = array.as_string::<i32>();
-                (arr.value_data(), arr.offsets().inner().inner().as_slice())
-            } else {
-                let arr = array.as_binary::<i32>();
-                (arr.value_data(), arr.offsets().inner().inner().as_slice())
-            };
-            let values = ValuesInput::ByteArray32 {
-                values: values_bytes,
-                offsets: offsets_bytes,
-            };
-            column_writer.write_batch(make_input!(values), compressors)?;
-        }
-        LeafValueKind::ByteArray64 { is_utf8 } => {
-            let (values_bytes, offsets_bytes) = if is_utf8 {
-                let arr = array.as_string::<i64>();
-                (arr.value_data(), arr.offsets().inner().inner().as_slice())
-            } else {
-                let arr = array.as_binary::<i64>();
-                (arr.value_data(), arr.offsets().inner().inner().as_slice())
-            };
-            let values = ValuesInput::ByteArray64 {
-                values: values_bytes,
-                offsets: offsets_bytes,
-            };
-            column_writer.write_batch(make_input!(values), compressors)?;
-        }
-        LeafValueKind::ByteView { is_utf8 } => {
-            let (views_bytes, data_buffers): (&[u8], &[arrow_buffer::Buffer]) = if is_utf8 {
-                let arr = array.as_string_view();
-                (arr.views().inner().as_slice(), arr.data_buffers())
-            } else {
-                let arr = array.as_binary_view();
-                (arr.views().inner().as_slice(), arr.data_buffers())
-            };
-            with_byte_view_buffers(data_buffers, |buffers| {
-                let values = ValuesInput::ByteView {
-                    views: views_bytes,
-                    buffers,
-                };
-                column_writer.write_batch(make_input!(values), compressors)?;
-                Ok(())
-            })?;
-        }
-        LeafValueKind::Date64ToDate32 => {
-            let mask = slot_mask_for_leaf(nested_defs, plan);
-            convert_date64(array, mask, &plan.path, converted)?;
-            let values = ValuesInput::Fixed {
-                values: converted,
-                value_size: 4,
-            };
-            column_writer.write_batch(make_input!(values), compressors)?;
-        }
-        LeafValueKind::Time32SecondToMillis => {
-            let mask = slot_mask_for_leaf(nested_defs, plan);
-            convert_time32_seconds(array, mask, &plan.path, converted)?;
-            let values = ValuesInput::Fixed {
-                values: converted,
-                value_size: 4,
-            };
-            column_writer.write_batch(make_input!(values), compressors)?;
-        }
-        LeafValueKind::TimestampSecondToMillis => {
-            let mask = slot_mask_for_leaf(nested_defs, plan);
-            convert_timestamp_seconds(array, mask, &plan.path, converted)?;
-            let values = ValuesInput::Fixed {
-                values: converted,
-                value_size: 8,
-            };
-            column_writer.write_batch(make_input!(values), compressors)?;
-        }
-        LeafValueKind::Interval(unit) => {
-            let mask = slot_mask_for_leaf(nested_defs, plan);
-            convert_interval(array, unit, mask, &plan.path, converted)?;
-            let values = ValuesInput::Fixed {
-                values: converted,
-                value_size: 12,
-            };
-            column_writer.write_batch(make_input!(values), compressors)?;
-        }
-    }
-    Ok(())
+            Ok(())
+        },
+    )
 }
 
 fn write_flat_dictionary(
@@ -449,7 +446,6 @@ fn write_dictionary_dispatch(
 
 #[expect(
     clippy::too_many_arguments,
-    clippy::too_many_lines,
     reason = "internal helper writing dictionary-encoded Arrow leaf with zero-copy or converted values"
 )]
 fn write_typed_dictionary(
@@ -483,7 +479,6 @@ fn write_typed_dictionary(
             slot_count == 0 || slot_nulls.is_some_and(|n| n.null_count() == slot_count);
         if all_slots_null {
             if let Some(defs) = nested_defs {
-                // Every entry has def < def_max (no live non-null values); pass zero-len Fixed/AllNull.
                 let input =
                     ColumnInput::nested(ValuesInput::AllNull, defs, nested_reps, row_count_u32);
                 column_writer.write_batch(input, compressors)?;
@@ -501,174 +496,22 @@ fn write_typed_dictionary(
         }
     }
 
-    let dict_validity = validity_from_nulls(dict_values.nulls(), dict_values.len())?;
-
-    let emit_dict = |dict_val_input: ValuesInput<'_>,
-                     writer: &mut ColumnWriter,
-                     comps: &mut Compressors|
-     -> Result<(), ArrowError> {
-        let dictionary = DictionaryValuesInput::new(&dict_val_input, dict_validity, dict_len);
-        let values = ValuesInput::Dictionary {
-            keys: keys_bytes,
-            key_width,
-            dictionary,
-        };
+    if matches!(plan.value_kind, LeafValueKind::Null) {
         let input = if let Some(defs) = nested_defs {
-            ColumnInput::nested(values, defs, nested_reps, row_count_u32)
-        } else if plan.def_max == 0 {
-            ColumnInput::required(values, row_count_u32)
+            ColumnInput::nested(ValuesInput::AllNull, defs, nested_reps, row_count_u32)
         } else {
-            ColumnInput::nullable(values, validity, row_count_u32)
+            ColumnInput::nullable(ValuesInput::AllNull, ValidityInput::AllNull, row_count_u32)
         };
-        writer.write_batch(input, comps)?;
-        Ok(())
-    };
+        column_writer.write_batch(input, compressors)?;
+        return Ok(());
+    }
 
-    match plan.value_kind {
-        LeafValueKind::Boolean => {
-            let arr = dict_values.as_boolean();
-            let bits = arr.values();
-            let bit_slice = BitSlice::new(bits.inner().as_slice(), bits.offset(), bits.len())?;
-            emit_dict(ValuesInput::Bitmap(bit_slice), column_writer, compressors)
-        }
-        LeafValueKind::NarrowInt8 => emit_dict(
-            ValuesInput::NarrowInt {
-                values: dict_values
-                    .as_primitive::<Int8Type>()
-                    .values()
-                    .inner()
-                    .as_slice(),
-                width: NarrowIntInput::I8,
-            },
-            column_writer,
-            compressors,
-        ),
-        LeafValueKind::NarrowUInt8 => emit_dict(
-            ValuesInput::NarrowInt {
-                values: dict_values
-                    .as_primitive::<UInt8Type>()
-                    .values()
-                    .inner()
-                    .as_slice(),
-                width: NarrowIntInput::U8,
-            },
-            column_writer,
-            compressors,
-        ),
-        LeafValueKind::NarrowInt16 => emit_dict(
-            ValuesInput::NarrowInt {
-                values: dict_values
-                    .as_primitive::<Int16Type>()
-                    .values()
-                    .inner()
-                    .as_slice(),
-                width: NarrowIntInput::I16,
-            },
-            column_writer,
-            compressors,
-        ),
-        LeafValueKind::NarrowUInt16 => emit_dict(
-            ValuesInput::NarrowInt {
-                values: dict_values
-                    .as_primitive::<UInt16Type>()
-                    .values()
-                    .inner()
-                    .as_slice(),
-                width: NarrowIntInput::U16,
-            },
-            column_writer,
-            compressors,
-        ),
-        LeafValueKind::Fixed(value_size) => {
-            let bytes = fixed_bytes_slice(dict_values, value_size, &plan.path)?;
-            emit_dict(
-                ValuesInput::Fixed {
-                    values: bytes,
-                    value_size,
-                },
-                column_writer,
-                compressors,
-            )
-        }
-        LeafValueKind::Decimal128 => emit_dict(
-            ValuesInput::Decimal {
-                values: dict_values
-                    .as_primitive::<Decimal128Type>()
-                    .values()
-                    .inner()
-                    .as_slice(),
-                input_width: DecimalInputWidth::Decimal128,
-            },
-            column_writer,
-            compressors,
-        ),
-        LeafValueKind::Decimal256 => emit_dict(
-            ValuesInput::Decimal {
-                values: dict_values
-                    .as_primitive::<Decimal256Type>()
-                    .values()
-                    .inner()
-                    .as_slice(),
-                input_width: DecimalInputWidth::Decimal256,
-            },
-            column_writer,
-            compressors,
-        ),
-        LeafValueKind::ByteArray32 { is_utf8 } => {
-            let (values_bytes, offsets_bytes) = if is_utf8 {
-                let arr = dict_values.as_string::<i32>();
-                (arr.value_data(), arr.offsets().inner().inner().as_slice())
-            } else {
-                let arr = dict_values.as_binary::<i32>();
-                (arr.value_data(), arr.offsets().inner().inner().as_slice())
-            };
-            emit_dict(
-                ValuesInput::ByteArray32 {
-                    values: values_bytes,
-                    offsets: offsets_bytes,
-                },
-                column_writer,
-                compressors,
-            )
-        }
-        LeafValueKind::ByteArray64 { is_utf8 } => {
-            let (values_bytes, offsets_bytes) = if is_utf8 {
-                let arr = dict_values.as_string::<i64>();
-                (arr.value_data(), arr.offsets().inner().inner().as_slice())
-            } else {
-                let arr = dict_values.as_binary::<i64>();
-                (arr.value_data(), arr.offsets().inner().inner().as_slice())
-            };
-            emit_dict(
-                ValuesInput::ByteArray64 {
-                    values: values_bytes,
-                    offsets: offsets_bytes,
-                },
-                column_writer,
-                compressors,
-            )
-        }
-        LeafValueKind::ByteView { is_utf8 } => {
-            let (views_bytes, data_buffers): (&[u8], &[arrow_buffer::Buffer]) = if is_utf8 {
-                let arr = dict_values.as_string_view();
-                (arr.views().inner().as_slice(), arr.data_buffers())
-            } else {
-                let arr = dict_values.as_binary_view();
-                (arr.views().inner().as_slice(), arr.data_buffers())
-            };
-            with_byte_view_buffers(data_buffers, |buffers| {
-                emit_dict(
-                    ValuesInput::ByteView {
-                        views: views_bytes,
-                        buffers,
-                    },
-                    column_writer,
-                    compressors,
-                )
-            })
-        }
-        LeafValueKind::Date64ToDate32 => {
-            let ref_bits = referenced_dict_slots(
+    let dict_validity = validity_from_nulls(dict_values.nulls(), dict_values.len())?;
+    with_arrow_values_input(
+        dict_values,
+        plan,
+        || {
+            SlotMaskStorage::OwnedBitmap(referenced_dict_slots(
                 keys_bytes,
                 key_width,
                 slot_count,
@@ -676,108 +519,28 @@ fn write_typed_dictionary(
                 slot_nulls,
                 nested_defs,
                 plan,
-            );
-            convert_date64(
-                dict_values,
-                SlotMask::ReferencedBitmap(&ref_bits),
-                &plan.path,
-                converted,
-            )?;
-            emit_dict(
-                ValuesInput::Fixed {
-                    values: converted,
-                    value_size: 4,
-                },
-                column_writer,
-                compressors,
-            )
-        }
-        LeafValueKind::Time32SecondToMillis => {
-            let ref_bits = referenced_dict_slots(
-                keys_bytes,
+            ))
+        },
+        converted,
+        |dict_val_input| {
+            let dictionary = DictionaryValuesInput::new(&dict_val_input, dict_validity, dict_len);
+            let values = ValuesInput::Dictionary {
+                keys: keys_bytes,
                 key_width,
-                slot_count,
-                dict_len,
-                slot_nulls,
-                nested_defs,
-                plan,
-            );
-            convert_time32_seconds(
-                dict_values,
-                SlotMask::ReferencedBitmap(&ref_bits),
-                &plan.path,
-                converted,
-            )?;
-            emit_dict(
-                ValuesInput::Fixed {
-                    values: converted,
-                    value_size: 4,
-                },
-                column_writer,
-                compressors,
-            )
-        }
-        LeafValueKind::TimestampSecondToMillis => {
-            let ref_bits = referenced_dict_slots(
-                keys_bytes,
-                key_width,
-                slot_count,
-                dict_len,
-                slot_nulls,
-                nested_defs,
-                plan,
-            );
-            convert_timestamp_seconds(
-                dict_values,
-                SlotMask::ReferencedBitmap(&ref_bits),
-                &plan.path,
-                converted,
-            )?;
-            emit_dict(
-                ValuesInput::Fixed {
-                    values: converted,
-                    value_size: 8,
-                },
-                column_writer,
-                compressors,
-            )
-        }
-        LeafValueKind::Interval(unit) => {
-            let ref_bits = referenced_dict_slots(
-                keys_bytes,
-                key_width,
-                slot_count,
-                dict_len,
-                slot_nulls,
-                nested_defs,
-                plan,
-            );
-            convert_interval(
-                dict_values,
-                unit,
-                SlotMask::ReferencedBitmap(&ref_bits),
-                &plan.path,
-                converted,
-            )?;
-            emit_dict(
-                ValuesInput::Fixed {
-                    values: converted,
-                    value_size: 12,
-                },
-                column_writer,
-                compressors,
-            )
-        }
-        LeafValueKind::Null => {
-            let input = if let Some(defs) = nested_defs {
-                ColumnInput::nested(ValuesInput::AllNull, defs, nested_reps, row_count_u32)
-            } else {
-                ColumnInput::nullable(ValuesInput::AllNull, ValidityInput::AllNull, row_count_u32)
+                dictionary,
             };
+            let input = build_column_input(
+                values,
+                validity,
+                plan.def_max,
+                row_count_u32,
+                nested_defs,
+                nested_reps,
+            );
             column_writer.write_batch(input, compressors)?;
             Ok(())
-        }
-    }
+        },
+    )
 }
 
 /// Pre-downcast container step avoiding `&dyn Array` virtual calls and `Any::downcast_ref`

@@ -79,8 +79,8 @@ pub use read::{
 };
 pub use table::ParkayTable;
 pub use write::{
-    OBJECT_STORE_WRITER_CHUNK_SIZE_DEFAULT, ObjectStoreWriter, ParkaySink,
-    lex_requirement_to_sorting_columns,
+    OBJECT_STORE_WRITER_CHUNK_SIZE_DEFAULT, OBJECT_STORE_WRITER_MAX_CONCURRENCY_DEFAULT,
+    ObjectStoreWriter, ParkaySink, lex_requirement_to_sorting_columns,
 };
 
 // Keep public types Send + Sync so DataFusion can share them across execution partitions.

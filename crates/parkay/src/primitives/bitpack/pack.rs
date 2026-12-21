@@ -51,7 +51,10 @@ pub(crate) fn pack_group_u8(group: [u8; 8], out: &mut [u8], bit_width: u8) {
                 debug_assert!(u64::from(val) <= mask);
                 word |= (u64::from(val) & mask) << (i * width);
             }
-            out.copy_from_slice(&word.to_le_bytes()[..width]);
+            for dst_byte in out.iter_mut() {
+                *dst_byte = word as u8;
+                word >>= 8;
+            }
         }
     }
 }
@@ -133,7 +136,10 @@ fn pack_group_u32_general(group: &[u32; 8], out: &mut [u8], bit_width: u8) {
             debug_assert!(u64::from(val) <= mask);
             word |= (u64::from(val) & mask) << (i * width);
         }
-        out.copy_from_slice(&word.to_le_bytes()[..width]);
+        for dst_byte in out.iter_mut() {
+            *dst_byte = word as u8;
+            word >>= 8;
+        }
         return;
     }
     if width <= 15 {
@@ -143,7 +149,10 @@ fn pack_group_u32_general(group: &[u32; 8], out: &mut [u8], bit_width: u8) {
             debug_assert!(u128::from(val) <= mask);
             word |= (u128::from(val) & mask) << (i * width);
         }
-        out.copy_from_slice(&word.to_le_bytes()[..width]);
+        for dst_byte in out.iter_mut() {
+            *dst_byte = word as u8;
+            word >>= 8;
+        }
         return;
     }
     let mask = (1_u64 << width) - 1;
@@ -308,7 +317,10 @@ fn pack_group_u64_general(group: &[u64; 8], out: &mut [u8], bit_width: u8) {
             debug_assert!(val <= mask);
             word |= (val & mask) << (i * width);
         }
-        out.copy_from_slice(&word.to_le_bytes()[..width]);
+        for dst_byte in out.iter_mut() {
+            *dst_byte = word as u8;
+            word >>= 8;
+        }
         return;
     }
     if width <= 15 {
@@ -318,7 +330,10 @@ fn pack_group_u64_general(group: &[u64; 8], out: &mut [u8], bit_width: u8) {
             debug_assert!(u128::from(val) <= mask);
             word |= (u128::from(val) & mask) << (i * width);
         }
-        out.copy_from_slice(&word.to_le_bytes()[..width]);
+        for dst_byte in out.iter_mut() {
+            *dst_byte = word as u8;
+            word >>= 8;
+        }
         return;
     }
     let mask = u64::MAX >> (64 - width);
@@ -351,6 +366,43 @@ pub(crate) fn pack_groups_u64(src: &[u64], dst: &mut [u8], bit_width: u8) {
 
     match bit_width {
         0 => {}
+        1 => {
+            let (groups, _) = src.as_chunks::<8>();
+            for (group, out) in groups.iter().zip(dst.iter_mut()) {
+                *out = ((group[0] & 1)
+                    | ((group[1] & 1) << 1)
+                    | ((group[2] & 1) << 2)
+                    | ((group[3] & 1) << 3)
+                    | ((group[4] & 1) << 4)
+                    | ((group[5] & 1) << 5)
+                    | ((group[6] & 1) << 6)
+                    | ((group[7] & 1) << 7)) as u8;
+            }
+        }
+        2 => {
+            let (groups, _) = src.as_chunks::<8>();
+            let (out_chunks, _) = dst.as_chunks_mut::<2>();
+            for (group, out) in groups.iter().zip(out_chunks.iter_mut()) {
+                out[0] = ((group[0] & 3)
+                    | ((group[1] & 3) << 2)
+                    | ((group[2] & 3) << 4)
+                    | ((group[3] & 3) << 6)) as u8;
+                out[1] = ((group[4] & 3)
+                    | ((group[5] & 3) << 2)
+                    | ((group[6] & 3) << 4)
+                    | ((group[7] & 3) << 6)) as u8;
+            }
+        }
+        4 => {
+            let (groups, _) = src.as_chunks::<8>();
+            let (out_chunks, _) = dst.as_chunks_mut::<4>();
+            for (group, out) in groups.iter().zip(out_chunks.iter_mut()) {
+                out[0] = ((group[0] & 15) | ((group[1] & 15) << 4)) as u8;
+                out[1] = ((group[2] & 15) | ((group[3] & 15) << 4)) as u8;
+                out[2] = ((group[4] & 15) | ((group[5] & 15) << 4)) as u8;
+                out[3] = ((group[6] & 15) | ((group[7] & 15) << 4)) as u8;
+            }
+        }
         64 => {
             let (out_chunks, _) = dst.as_chunks_mut::<8>();
             for (out, &val) in out_chunks.iter_mut().zip(src.iter()) {
@@ -384,6 +436,100 @@ pub(crate) fn pack_groups_u64(src: &[u64], dst: &mut [u8], bit_width: u8) {
             }
         }
     }
+}
+
+/// Packs one 32-value `u32` miniblock (4 groups of 8) into a stack buffer and appends to
+/// `out`, avoiding per-miniblock `Vec::resize` zero-fills and variable-length `memcpy`.
+pub(crate) fn pack_miniblock_u32(src: &[u32; 32], bit_width: u8, out: &mut Vec<u8>) {
+    let width = usize::from(bit_width);
+    debug_assert!(bit_width <= 32);
+    if width == 0 {
+        return;
+    }
+    let byte_len = 4 * width;
+    let mut buf = [0_u8; 4 * 32 + 16];
+    let (groups, _) = src.as_chunks::<8>();
+    if width <= 7 {
+        let mask = (1_u64 << width) - 1;
+        let mut pos = 0_usize;
+        for group in groups {
+            let word = (u64::from(group[0]) & mask)
+                | ((u64::from(group[1]) & mask) << width)
+                | ((u64::from(group[2]) & mask) << (2 * width))
+                | ((u64::from(group[3]) & mask) << (3 * width))
+                | ((u64::from(group[4]) & mask) << (4 * width))
+                | ((u64::from(group[5]) & mask) << (5 * width))
+                | ((u64::from(group[6]) & mask) << (6 * width))
+                | ((u64::from(group[7]) & mask) << (7 * width));
+            buf[pos..pos + 8].copy_from_slice(&word.to_le_bytes());
+            pos += width;
+        }
+    } else if width <= 15 {
+        let mask = (1_u128 << width) - 1;
+        let mut pos = 0_usize;
+        for group in groups {
+            let word = (u128::from(group[0]) & mask)
+                | ((u128::from(group[1]) & mask) << width)
+                | ((u128::from(group[2]) & mask) << (2 * width))
+                | ((u128::from(group[3]) & mask) << (3 * width))
+                | ((u128::from(group[4]) & mask) << (4 * width))
+                | ((u128::from(group[5]) & mask) << (5 * width))
+                | ((u128::from(group[6]) & mask) << (6 * width))
+                | ((u128::from(group[7]) & mask) << (7 * width));
+            buf[pos..pos + 16].copy_from_slice(&word.to_le_bytes());
+            pos += width;
+        }
+    } else {
+        pack_groups_u32(src, &mut buf[..byte_len], bit_width);
+    }
+    out.extend_from_slice(&buf[..byte_len]);
+}
+
+/// Packs one 32-value `u64` miniblock (4 groups of 8) into a stack buffer and appends to
+/// `out`, avoiding per-miniblock `Vec::resize` zero-fills and variable-length `memcpy`.
+pub(crate) fn pack_miniblock_u64(src: &[u64; 32], bit_width: u8, out: &mut Vec<u8>) {
+    let width = usize::from(bit_width);
+    debug_assert!(bit_width <= 64);
+    if width == 0 {
+        return;
+    }
+    let byte_len = 4 * width;
+    let mut buf = [0_u8; 4 * 64 + 16];
+    let (groups, _) = src.as_chunks::<8>();
+    if width <= 7 {
+        let mask = (1_u64 << width) - 1;
+        let mut pos = 0_usize;
+        for group in groups {
+            let word = (group[0] & mask)
+                | ((group[1] & mask) << width)
+                | ((group[2] & mask) << (2 * width))
+                | ((group[3] & mask) << (3 * width))
+                | ((group[4] & mask) << (4 * width))
+                | ((group[5] & mask) << (5 * width))
+                | ((group[6] & mask) << (6 * width))
+                | ((group[7] & mask) << (7 * width));
+            buf[pos..pos + 8].copy_from_slice(&word.to_le_bytes());
+            pos += width;
+        }
+    } else if width <= 15 {
+        let mask = (1_u128 << width) - 1;
+        let mut pos = 0_usize;
+        for group in groups {
+            let word = (u128::from(group[0]) & mask)
+                | ((u128::from(group[1]) & mask) << width)
+                | ((u128::from(group[2]) & mask) << (2 * width))
+                | ((u128::from(group[3]) & mask) << (3 * width))
+                | ((u128::from(group[4]) & mask) << (4 * width))
+                | ((u128::from(group[5]) & mask) << (5 * width))
+                | ((u128::from(group[6]) & mask) << (6 * width))
+                | ((u128::from(group[7]) & mask) << (7 * width));
+            buf[pos..pos + 16].copy_from_slice(&word.to_le_bytes());
+            pos += width;
+        }
+    } else {
+        pack_groups_u64(src, &mut buf[..byte_len], bit_width);
+    }
+    out.extend_from_slice(&buf[..byte_len]);
 }
 
 #[cfg(test)]
