@@ -21,6 +21,8 @@ mod stats;
 pub use crate::errors::WriteError;
 pub use crate::page::{BrotliLevel, Compression, Compressors, GzipLevel, ZstdLevel};
 pub use column::{ChunkBuffer, ColumnWriter, FinishedChunk, FinishedChunkMeta};
+#[cfg(feature = "encryption")]
+pub use file::PARQUET_ENCRYPTED_MAGIC;
 pub use file::{FileWriter, PARQUET_MAGIC, RowGroupWriter};
 pub use input::{
     BitSlice, ColumnInput, DecimalInputWidth, DictionaryKeyWidth, DictionaryValuesInput,

@@ -49,7 +49,10 @@ pub mod write;
 
 pub use error::ArrowError;
 #[cfg(feature = "encryption")]
-pub use parkay::crypto::{AesKey, CryptoError, FileDecryptionProperties, KeyRetriever};
+pub use parkay::crypto::{
+    AesKey, CipherMode, ColumnEncryptionProperties, CryptoError, FileDecryptionProperties,
+    FileEncryptionProperties, KeyRetriever,
+};
 pub use read::{
     ArrowReaderMetrics, ArrowReaderOptions, ArrowSchemaOptions, ArrowSchemaPlan, BatchPredicate,
     ChunkDataSource, ChunkReader, ColumnFilter, DictionaryPolicy, DynamicRowFilter,
@@ -97,6 +100,12 @@ const _: () = {
     movable_and_shareable::<ArrowWriterOptions>();
     movable_and_shareable::<ArrowPushEncoder>();
     movable_and_shareable::<ArrowWriter<Vec<u8>>>();
+    #[cfg(feature = "encryption")]
+    {
+        movable_and_shareable::<CipherMode>();
+        movable_and_shareable::<ColumnEncryptionProperties>();
+        movable_and_shareable::<FileEncryptionProperties>();
+    }
 };
 
 #[cfg(feature = "async")]

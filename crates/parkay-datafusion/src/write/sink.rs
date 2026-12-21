@@ -141,6 +141,13 @@ impl FileSink for ParkaySink {
             let store = Arc::clone(&object_store);
             let schema = Arc::clone(&writer_schema);
             let opts = base_writer_opts.clone();
+            #[cfg(feature = "encryption")]
+            let opts = if let Some(enc) = opts.encryption_properties() {
+                let fresh = enc.with_fresh_aad_file_unique();
+                opts.with_encryption_properties(fresh)
+            } else {
+                opts
+            };
             let os_writer = ObjectStoreWriter::new(store, file_metadata.path.clone())
                 .with_buffer_size(buffer_size)
                 .with_bytes_written_counter(Arc::clone(&file_metadata.size));

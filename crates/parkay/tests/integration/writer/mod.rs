@@ -2,6 +2,8 @@
 //! verifying every written file with BOTH `parkay::read` AND `arrow-rs` (`parquet`).
 
 mod encodings;
+#[cfg(feature = "encryption")]
+mod encryption;
 mod nested;
 mod stats_and_indexes;
 

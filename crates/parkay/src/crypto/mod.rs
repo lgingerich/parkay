@@ -12,9 +12,12 @@ mod properties;
 pub use aad::{FileAad, ModuleType};
 pub use cipher::{
     AesKey, CipherMode, NONCE_SIZE, PLAINTEXT_FOOTER_SIGNATURE_SIZE, SIZE_PREFIX_LEN, TAG_SIZE,
-    decrypt_ctr_framed, decrypt_gcm_framed, decrypt_gcm_raw, verify_plaintext_footer_signature,
+    decrypt_ctr_framed, decrypt_gcm_framed, decrypt_gcm_raw, encrypt_gcm_framed, random_bytes,
+    sign_plaintext_footer, verify_plaintext_footer_signature,
 };
-pub use column::{ColumnDecryptor, GCM_FRAME_OVERHEAD, PageAad};
-pub use properties::{FileDecryptionProperties, KeyRetriever};
+pub use column::{ColumnDecryptor, ColumnEncryptor, GCM_FRAME_OVERHEAD, PageAad};
+pub use properties::{
+    ColumnEncryptionProperties, FileDecryptionProperties, FileEncryptionProperties, KeyRetriever,
+};
 
 pub use crate::errors::CryptoError;

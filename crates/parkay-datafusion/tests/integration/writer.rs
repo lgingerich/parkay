@@ -252,3 +252,92 @@ async fn object_store_writer_handles_single_put_and_multipart() {
     let got_big = store.get(&big_path).await.unwrap().bytes().await.unwrap();
     assert_eq!(got_big.as_ref(), expected.as_slice());
 }
+
+#[cfg(feature = "encryption")]
+#[tokio::test]
+async fn copy_to_encrypted_parquet_and_read_back_via_parkay_table() {
+    use parkay_datafusion::{AesKey, FileDecryptionProperties, FileEncryptionProperties};
+
+    let dir = TempDir::new().unwrap();
+    let out_dir = dir.path().join("encrypted_out");
+
+    let footer_key = AesKey::try_from(&b"0123456789012345"[..]).unwrap();
+    let enc = FileEncryptionProperties::new(footer_key.clone());
+    let write_opts = ParkayOptions::new().with_encryption_properties(enc);
+
+    let state = SessionStateBuilder::new()
+        .with_default_features()
+        .with_config(SessionConfig::new())
+        .with_file_formats(vec![Arc::new(ParkayFormatFactory::new_with_options(
+            write_opts,
+        ))])
+        .build();
+    let ctx = SessionContext::new_with_state(state);
+
+    ctx.sql(
+        "CREATE TABLE src AS SELECT * FROM (VALUES \
+            (1, 'east', 100), \
+            (2, 'west', 200), \
+            (3, 'east', 300), \
+            (4, 'west', 400)\
+        ) AS t(id, region, amount)",
+    )
+    .await
+    .unwrap()
+    .collect()
+    .await
+    .unwrap();
+
+    let copy_sql = format!(
+        "COPY src TO '{}' STORED AS PARQUET PARTITIONED BY (region)",
+        out_dir.display()
+    );
+    ctx.sql(&copy_sql).await.unwrap().collect().await.unwrap();
+
+    // Verify all written partition files start with `PARE` and have distinct file bytes/AADs.
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(&out_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            for sub in std::fs::read_dir(&path).unwrap() {
+                let sub_path = sub.unwrap().path();
+                if sub_path.extension().and_then(|s| s.to_str()) == Some("parquet") {
+                    let bytes = std::fs::read(&sub_path).unwrap();
+                    assert_eq!(&bytes[..4], b"PARE");
+                    files.push(sub_path);
+                }
+            }
+        }
+    }
+    assert_eq!(files.len(), 2);
+
+    // Read each encrypted partition file back via `ParkayTable` with `FileDecryptionProperties`.
+    let read_opts = ParkayOptions::new()
+        .with_decryption_properties(FileDecryptionProperties::new().with_footer_key(footer_key));
+    let mut total_sum = 0_i64;
+    for (idx, file) in files.iter().enumerate() {
+        let table = ParkayTable::try_from_path_with_options(
+            &ctx.state(),
+            file.to_str().unwrap(),
+            read_opts.clone(),
+        )
+        .await
+        .unwrap();
+        let name = format!("enc_part_{idx}");
+        ctx.register_table(&name, Arc::new(table)).unwrap();
+        let batches = ctx
+            .sql(&format!("SELECT SUM(amount) FROM {name}"))
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let sum_arr = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        total_sum += sum_arr.value(0);
+    }
+    assert_eq!(total_sum, 1000);
+}

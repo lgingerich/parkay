@@ -283,4 +283,8 @@ pub enum WriteError {
     /// Attempted to start a row group or finish a file that has already been finalized.
     #[error("file writer has already been finished")]
     FileAlreadyFinished,
+    /// A Parquet Modular Encryption operation failed.
+    #[cfg(feature = "encryption")]
+    #[error(transparent)]
+    Crypto(#[from] super::CryptoError),
 }

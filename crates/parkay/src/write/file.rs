@@ -1,5 +1,12 @@
 //! Sans-I/O Parquet file and row-group metadata assembler (`FileWriter` / `RowGroupWriter`).
 
+#[cfg(feature = "encryption")]
+use crate::crypto::{
+    CipherMode, ColumnEncryptor, FileEncryptionProperties, encrypt_gcm_framed,
+    sign_plaintext_footer,
+};
+#[cfg(feature = "encryption")]
+use crate::errors::CryptoError;
 use crate::errors::WriteError;
 use crate::index::{ColumnIndexInput, PageLocation, encode_column_index, encode_offset_index};
 use crate::schema::{Schema, schema_encode_elements};
@@ -13,6 +20,11 @@ use super::stats::{ChunkStatistics, GeospatialStatsData};
 /// 4-byte Parquet magic header and footer trailer (`"PAR1"`).
 pub const PARQUET_MAGIC: &[u8; 4] = b"PAR1";
 
+/// 4-byte Parquet magic header and footer trailer for files with an encrypted footer
+/// (`"PARE"`).
+#[cfg(feature = "encryption")]
+pub const PARQUET_ENCRYPTED_MAGIC: &[u8; 4] = b"PARE";
+
 /// One finalized column chunk recorded in a row group.
 #[derive(Debug)]
 struct RecordedColumnChunk {
@@ -25,6 +37,8 @@ struct RecordedColumnChunk {
     offset_index_length: Option<i32>,
     column_index_offset: Option<i64>,
     column_index_length: Option<i32>,
+    #[cfg(feature = "encryption")]
+    encrypted_column_metadata: Option<Vec<u8>>,
 }
 
 /// One finalized row group recorded in [`FileWriter`].
@@ -50,7 +64,10 @@ pub struct FileWriter {
     options: WriterOptions,
     /// Precomputed `path_in_schema` segments for each leaf column (cached once per file).
     column_paths: Vec<Vec<String>>,
-    /// Current byte offset in the output file (starts at `4` after leading `"PAR1"`).
+    /// Precomputed dotted schema paths (e.g. `"user.ssn"`) for per-column encryption lookup.
+    #[cfg(feature = "encryption")]
+    column_dotted_paths: Vec<String>,
+    /// Current byte offset in the output file (starts at `4` after leading `"PAR1"` / `"PARE"`).
     file_offset: i64,
     total_rows: i64,
     row_groups: Vec<RecordedRowGroup>,
@@ -86,10 +103,22 @@ impl FileWriter {
             path.reverse();
             column_paths.push(path);
         }
+        #[cfg(feature = "encryption")]
+        let column_dotted_paths: Vec<String> = column_paths.iter().map(|p| p.join(".")).collect();
+        #[cfg(feature = "encryption")]
+        if let Some(enc) = options.encryption_properties() {
+            for (col_idx, dotted) in column_dotted_paths.iter().enumerate() {
+                if enc.column_key_for(dotted).is_some() && i16::try_from(col_idx).is_err() {
+                    return Err(WriteError::Crypto(CryptoError::OrdinalOutOfRange));
+                }
+            }
+        }
         Ok(Self {
             schema,
             options,
             column_paths,
+            #[cfg(feature = "encryption")]
+            column_dotted_paths,
             file_offset: 4,
             total_rows: 0,
             row_groups: Vec::new(),
@@ -97,9 +126,16 @@ impl FileWriter {
         })
     }
 
-    /// Leading 4-byte Parquet magic header (`b"PAR1"`) to write at byte offset `0`.
+    /// Leading 4-byte Parquet magic header (`b"PAR1"`, or `b"PARE"` when encrypted footer
+    /// mode is enabled) to write at byte offset `0`.
     #[must_use]
     pub const fn magic_bytes(&self) -> &'static [u8; 4] {
+        #[cfg(feature = "encryption")]
+        if let Some(enc) = self.options.encryption_properties()
+            && enc.encrypt_footer()
+        {
+            return PARQUET_ENCRYPTED_MAGIC;
+        }
         PARQUET_MAGIC
     }
 
@@ -144,6 +180,12 @@ impl FileWriter {
         let Ok(row_count_i64) = i64::try_from(row_count) else {
             return Err(WriteError::RowGroupTooLarge);
         };
+        #[cfg(feature = "encryption")]
+        if self.options.encryption_properties().is_some()
+            && i16::try_from(self.row_groups.len()).is_err()
+        {
+            return Err(WriteError::Crypto(CryptoError::OrdinalOutOfRange));
+        }
         let col_count = self.schema.column_count() as usize;
         let start_offset = self.file_offset;
         Ok(RowGroupWriter {
@@ -176,8 +218,56 @@ impl FileWriter {
         let mut tail = Vec::new();
         self.encode_tail_page_indexes(&mut tail)?;
 
+        #[cfg(feature = "encryption")]
+        if self.options.encryption_properties().is_some() {
+            self.prepare_encrypted_column_metadata()?;
+        }
+
         let footer_start = tail.len();
-        self.encode_file_metadata(&mut tail);
+        #[cfg(feature = "encryption")]
+        let trailing_magic = if let Some(enc) = self.options.encryption_properties() {
+            if enc.encrypt_footer() {
+                // `PARE`: [FileCryptoMetaData][GCM(FileMetaData)]
+                CompactWriter::new(&mut tail).write_struct(|f| {
+                    f.field_struct(1, |u| encode_encryption_algorithm(enc, u));
+                    if let Some(meta) = enc.footer_key_metadata() {
+                        f.field_binary(2, meta);
+                    }
+                });
+                let mut plain_fmd = Vec::new();
+                self.encode_file_metadata(&mut plain_fmd);
+                let mut footer_aad = Vec::new();
+                enc.file_aad().write_footer_aad(&mut footer_aad);
+                let mut enc_fmd = Vec::new();
+                encrypt_gcm_framed(enc.footer_key(), &footer_aad, &plain_fmd, &mut enc_fmd)?;
+                tail.extend_from_slice(&enc_fmd);
+                PARQUET_ENCRYPTED_MAGIC
+            } else {
+                // Plaintext-footer `PAR1`: [FileMetaData (fields 8, 9)][28-byte GCM signature]
+                self.encode_file_metadata(&mut tail);
+                let fmd_end = tail.len();
+                let mut footer_aad = Vec::new();
+                enc.file_aad().write_footer_aad(&mut footer_aad);
+                let mut sig_scratch = Vec::new();
+                let sig = sign_plaintext_footer(
+                    enc.footer_key(),
+                    &footer_aad,
+                    &tail[footer_start..fmd_end],
+                    &mut sig_scratch,
+                )?;
+                tail.extend_from_slice(&sig);
+                PARQUET_MAGIC
+            }
+        } else {
+            self.encode_file_metadata(&mut tail);
+            PARQUET_MAGIC
+        };
+        #[cfg(not(feature = "encryption"))]
+        let trailing_magic = {
+            self.encode_file_metadata(&mut tail);
+            PARQUET_MAGIC
+        };
+
         let footer_len = tail.len() - footer_start;
         let footer_limit = u64::from(self.options.limits().footer_size_max());
         if (footer_len as u64) > footer_limit {
@@ -193,20 +283,79 @@ impl FileWriter {
             });
         };
         tail.extend_from_slice(&footer_len_u32.to_le_bytes());
-        tail.extend_from_slice(PARQUET_MAGIC);
+        tail.extend_from_slice(trailing_magic);
         Ok(tail)
+    }
+
+    /// Pre-encrypts `ColumnMetaData` structs for every column chunk that must omit field 3
+    /// (`meta_data`) and emit field 9 (`encrypted_column_metadata`).
+    #[cfg(feature = "encryption")]
+    fn prepare_encrypted_column_metadata(&mut self) -> Result<(), WriteError> {
+        let Some(enc) = self.options.encryption_properties().cloned() else {
+            return Ok(());
+        };
+        let file_aad = enc.file_aad();
+        let mut plain_meta = Vec::new();
+        let mut aad_buf = Vec::new();
+        for (rg_idx, rg) in self.row_groups.iter_mut().enumerate() {
+            let Ok(rg_ord) = i16::try_from(rg_idx) else {
+                return Err(WriteError::Crypto(CryptoError::OrdinalOutOfRange));
+            };
+            for col in &mut rg.columns {
+                let col_idx = col.meta.column_index as usize;
+                let Some((key, _key_meta, uses_footer_key)) =
+                    enc.column_key_for(&self.column_dotted_paths[col_idx])
+                else {
+                    continue;
+                };
+                if uses_footer_key && enc.encrypt_footer() {
+                    continue;
+                }
+                let Ok(col_ord) = i16::try_from(col_idx) else {
+                    return Err(WriteError::Crypto(CryptoError::OrdinalOutOfRange));
+                };
+                plain_meta.clear();
+                CompactWriter::new(&mut plain_meta).write_struct(|m| {
+                    encode_column_metadata_fields(col, &self.column_paths[col_idx], m);
+                });
+                let encryptor = ColumnEncryptor::new(
+                    key.clone(),
+                    enc.cipher_mode(),
+                    file_aad.clone(),
+                    rg_ord,
+                    col_ord,
+                );
+                let mut encrypted = Vec::new();
+                encryptor.encrypt_column_metadata(&plain_meta, &mut aad_buf, &mut encrypted)?;
+                col.encrypted_column_metadata = Some(encrypted);
+            }
+        }
+        Ok(())
     }
 
     /// Emits `[All ColumnIndexes][All OffsetIndexes]` into `tail` and records their
     /// absolute file offsets and lengths on every [`RecordedColumnChunk`].
     fn encode_tail_page_indexes(&mut self, tail: &mut Vec<u8>) -> Result<(), WriteError> {
+        self.encode_tail_column_indexes(tail)?;
+        self.encode_tail_offset_indexes(tail)
+    }
+
+    fn encode_tail_column_indexes(&mut self, tail: &mut Vec<u8>) -> Result<(), WriteError> {
         let tail_base = self.file_offset;
         let max_index_bytes = self.options.limits().page_index_size_max() as usize;
+        #[cfg(feature = "encryption")]
+        let enc = self.options.encryption_properties().cloned();
+        #[cfg(feature = "encryption")]
+        let file_aad = enc.as_ref().map(FileEncryptionProperties::file_aad);
+        #[cfg(feature = "encryption")]
+        let mut plain_buf = Vec::new();
+        #[cfg(feature = "encryption")]
+        let mut aad_buf = Vec::new();
 
-        // Pass 1: all `ColumnIndex` payloads across all row groups and columns.
         let mut min_views: Vec<&[u8]> = Vec::new();
         let mut max_views: Vec<&[u8]> = Vec::new();
-        for rg in &mut self.row_groups {
+        for (rg_idx, rg) in self.row_groups.iter_mut().enumerate() {
+            let _ = rg_idx;
             for col in &mut rg.columns {
                 if col.meta.page_locations.is_empty() {
                     continue;
@@ -219,19 +368,46 @@ impl FileWriter {
                 min_views.extend(ci.min_values.iter().map(Vec::as_slice));
                 max_views.clear();
                 max_views.extend(ci.max_values.iter().map(Vec::as_slice));
-                encode_column_index(
-                    &ColumnIndexInput {
-                        null_pages: &ci.null_pages,
-                        min_values: &min_views,
-                        max_values: &max_views,
-                        boundary_order: ci.boundary_order,
-                        null_counts: Some(&ci.null_counts),
-                        repetition_level_histograms: ci.repetition_level_histograms.as_deref(),
-                        definition_level_histograms: ci.definition_level_histograms.as_deref(),
-                        nan_counts: ci.nan_counts.as_deref(),
-                    },
-                    tail,
-                );
+                let input = ColumnIndexInput {
+                    null_pages: &ci.null_pages,
+                    min_values: &min_views,
+                    max_values: &max_views,
+                    boundary_order: ci.boundary_order,
+                    null_counts: Some(&ci.null_counts),
+                    repetition_level_histograms: ci.repetition_level_histograms.as_deref(),
+                    definition_level_histograms: ci.definition_level_histograms.as_deref(),
+                    nan_counts: ci.nan_counts.as_deref(),
+                };
+                #[cfg(feature = "encryption")]
+                let encrypted_column = if let (Some(enc), Some(aad)) = (&enc, &file_aad)
+                    && let Some((key, _, _)) = enc
+                        .column_key_for(&self.column_dotted_paths[col.meta.column_index as usize])
+                {
+                    let Ok(rg_ord) = i16::try_from(rg_idx) else {
+                        return Err(WriteError::Crypto(CryptoError::OrdinalOutOfRange));
+                    };
+                    let Ok(col_ord) = i16::try_from(col.meta.column_index) else {
+                        return Err(WriteError::Crypto(CryptoError::OrdinalOutOfRange));
+                    };
+                    plain_buf.clear();
+                    encode_column_index(&input, &mut plain_buf);
+                    let encryptor = ColumnEncryptor::new(
+                        key.clone(),
+                        enc.cipher_mode(),
+                        aad.clone(),
+                        rg_ord,
+                        col_ord,
+                    );
+                    encryptor.encrypt_column_index_append(&plain_buf, &mut aad_buf, tail)?;
+                    true
+                } else {
+                    false
+                };
+                #[cfg(not(feature = "encryption"))]
+                let encrypted_column = false;
+                if !encrypted_column {
+                    encode_column_index(&input, tail);
+                }
                 let len = tail.len() - start;
                 if len > 0
                     && len <= max_index_bytes
@@ -250,19 +426,66 @@ impl FileWriter {
                 }
             }
         }
+        Ok(())
+    }
 
-        // Pass 2: all `OffsetIndex` payloads across all row groups and columns.
-        for rg in &mut self.row_groups {
+    fn encode_tail_offset_indexes(&mut self, tail: &mut Vec<u8>) -> Result<(), WriteError> {
+        let tail_base = self.file_offset;
+        let max_index_bytes = self.options.limits().page_index_size_max() as usize;
+        #[cfg(feature = "encryption")]
+        let enc = self.options.encryption_properties().cloned();
+        #[cfg(feature = "encryption")]
+        let file_aad = enc.as_ref().map(FileEncryptionProperties::file_aad);
+        #[cfg(feature = "encryption")]
+        let mut plain_buf = Vec::new();
+        #[cfg(feature = "encryption")]
+        let mut aad_buf = Vec::new();
+
+        for (rg_idx, rg) in self.row_groups.iter_mut().enumerate() {
+            let _ = rg_idx;
             for col in &mut rg.columns {
                 if col.meta.page_locations.is_empty() {
                     continue;
                 }
                 let start = tail.len();
-                encode_offset_index(
-                    &col.meta.page_locations,
-                    col.meta.unencoded_byte_array_data_bytes.as_deref(),
-                    tail,
-                );
+                #[cfg(feature = "encryption")]
+                let encrypted_column = if let (Some(enc), Some(aad)) = (&enc, &file_aad)
+                    && let Some((key, _, _)) = enc
+                        .column_key_for(&self.column_dotted_paths[col.meta.column_index as usize])
+                {
+                    let Ok(rg_ord) = i16::try_from(rg_idx) else {
+                        return Err(WriteError::Crypto(CryptoError::OrdinalOutOfRange));
+                    };
+                    let Ok(col_ord) = i16::try_from(col.meta.column_index) else {
+                        return Err(WriteError::Crypto(CryptoError::OrdinalOutOfRange));
+                    };
+                    plain_buf.clear();
+                    encode_offset_index(
+                        &col.meta.page_locations,
+                        col.meta.unencoded_byte_array_data_bytes.as_deref(),
+                        &mut plain_buf,
+                    );
+                    let encryptor = ColumnEncryptor::new(
+                        key.clone(),
+                        enc.cipher_mode(),
+                        aad.clone(),
+                        rg_ord,
+                        col_ord,
+                    );
+                    encryptor.encrypt_offset_index_append(&plain_buf, &mut aad_buf, tail)?;
+                    true
+                } else {
+                    false
+                };
+                #[cfg(not(feature = "encryption"))]
+                let encrypted_column = false;
+                if !encrypted_column {
+                    encode_offset_index(
+                        &col.meta.page_locations,
+                        col.meta.unencoded_byte_array_data_bytes.as_deref(),
+                        tail,
+                    );
+                }
                 let len = tail.len() - start;
                 if len > 0
                     && len <= max_index_bytes
@@ -306,7 +529,15 @@ impl FileWriter {
             // Field 4: row_groups.
             f.field_list(4, ElementType::Struct, self.row_groups.len(), |w| {
                 for rg in &self.row_groups {
-                    encode_row_group(rg, &self.column_paths, w);
+                    encode_row_group(
+                        rg,
+                        &self.column_paths,
+                        #[cfg(feature = "encryption")]
+                        &self.column_dotted_paths,
+                        #[cfg(feature = "encryption")]
+                        self.options.encryption_properties(),
+                        w,
+                    );
                 }
             });
             // Field 5: key_value_metadata (optional).
@@ -336,21 +567,64 @@ impl FileWriter {
                     });
                 }
             });
+            // Fields 8-9: plaintext-footer encryption algorithm and signing key metadata.
+            #[cfg(feature = "encryption")]
+            if let Some(enc) = self.options.encryption_properties()
+                && !enc.encrypt_footer()
+            {
+                f.field_struct(8, |u| encode_encryption_algorithm(enc, u));
+                if let Some(meta) = enc.footer_key_metadata() {
+                    f.field_binary(9, meta);
+                }
+            }
         });
     }
+}
+
+#[cfg(feature = "encryption")]
+fn encode_encryption_algorithm(
+    enc: &FileEncryptionProperties,
+    u: &mut crate::thrift::StructWriter<'_, '_>,
+) {
+    let union_field = match enc.cipher_mode() {
+        CipherMode::AesGcmV1 => 1,
+        CipherMode::AesGcmCtrV1 => 2,
+    };
+    u.field_struct(union_field, |a| {
+        if enc.store_aad_prefix_in_file()
+            && let Some(prefix) = enc.aad_prefix()
+        {
+            a.field_binary(1, prefix);
+        }
+        a.field_binary(2, enc.aad_file_unique());
+        if enc.aad_prefix().is_some() && !enc.store_aad_prefix_in_file() {
+            a.field_bool(3, true);
+        }
+    });
 }
 
 fn encode_row_group(
     rg: &RecordedRowGroup,
     column_paths: &[Vec<String>],
+    #[cfg(feature = "encryption")] column_dotted_paths: &[String],
+    #[cfg(feature = "encryption")] encryption: Option<&FileEncryptionProperties>,
     w: &mut CompactWriter<'_>,
 ) {
     w.write_struct(|s| {
         // Field 1: columns (`list<ColumnChunk>`).
         s.field_list(1, ElementType::Struct, rg.columns.len(), |cw| {
             for col in &rg.columns {
-                let path = &column_paths[col.meta.column_index as usize];
-                encode_column_chunk(col, path, cw);
+                let col_idx = col.meta.column_index as usize;
+                let path = &column_paths[col_idx];
+                encode_column_chunk(
+                    col,
+                    path,
+                    #[cfg(feature = "encryption")]
+                    &column_dotted_paths[col_idx],
+                    #[cfg(feature = "encryption")]
+                    encryption,
+                    cw,
+                );
             }
         });
         // Field 2: total_byte_size.
@@ -380,75 +654,29 @@ fn encode_row_group(
     });
 }
 
-fn encode_column_chunk(col: &RecordedColumnChunk, path: &[String], w: &mut CompactWriter<'_>) {
+fn encode_column_chunk(
+    col: &RecordedColumnChunk,
+    path: &[String],
+    #[cfg(feature = "encryption")] dotted_path: &str,
+    #[cfg(feature = "encryption")] encryption: Option<&FileEncryptionProperties>,
+    w: &mut CompactWriter<'_>,
+) {
+    #[cfg(feature = "encryption")]
+    let col_enc = encryption.and_then(|enc| enc.column_key_for(dotted_path));
+    #[cfg(feature = "encryption")]
+    let emit_inline_metadata = col.encrypted_column_metadata.is_none();
+    #[cfg(not(feature = "encryption"))]
+    let emit_inline_metadata = true;
+
     w.write_struct(|cc| {
         // Field 2: required i64 file_offset = 0 (parquet.thrift).
         cc.field_i64(2, 0);
-        // Field 3: optional ColumnMetaData meta_data.
-        cc.field_struct(3, |m| {
-            let meta = &col.meta;
-            // Field 1: type.
-            m.field_i32(1, meta.physical_type.to_code());
-            // Field 2: encodings (`list<Encoding>`).
-            m.field_list(2, ElementType::I32, meta.encodings.len(), |ew| {
-                for enc in meta.encodings.iter() {
-                    ew.write_i32(enc.to_code());
-                }
+        // Field 3: optional ColumnMetaData meta_data (omitted when encrypted separately).
+        if emit_inline_metadata {
+            cc.field_struct(3, |m| {
+                encode_column_metadata_fields(col, path, m);
             });
-            // Field 3: path_in_schema (`list<string>`).
-            m.field_list(3, ElementType::Binary, path.len(), |pw| {
-                for segment in path {
-                    pw.write_str(segment);
-                }
-            });
-            // Field 4: codec.
-            m.field_i32(4, meta.codec.to_code());
-            // Field 5: num_values.
-            m.field_i64(5, meta.num_values.cast_signed());
-            // Field 6: total_uncompressed_size.
-            m.field_i64(6, meta.total_uncompressed_size.cast_signed());
-            // Field 7: total_compressed_size.
-            m.field_i64(7, meta.total_compressed_size.cast_signed());
-            // Field 9: data_page_offset.
-            m.field_i64(9, col.data_page_offset);
-            // Field 11: dictionary_page_offset (optional).
-            if let Some(dict_offset) = col.dictionary_page_offset {
-                m.field_i64(11, dict_offset);
-            }
-            // Field 12: statistics (optional).
-            if let Some(stats) = &meta.statistics {
-                encode_statistics(stats, m);
-            }
-            // Field 13: encoding_stats (omitting any `count == 0` entries).
-            let non_zero_stats = meta.encoding_stats.iter().filter(|s| s.count > 0).count();
-            if non_zero_stats > 0 {
-                m.field_list(13, ElementType::Struct, non_zero_stats, |sw| {
-                    for stat in meta.encoding_stats.iter().filter(|s| s.count > 0) {
-                        sw.write_struct(|es| {
-                            es.field_i32(1, stat.page_type.to_code());
-                            es.field_i32(2, stat.encoding.to_code());
-                            es.field_i32(3, stat.count);
-                        });
-                    }
-                });
-            }
-            // Field 14: bloom_filter_offset (optional).
-            if let Some(bloom_offset) = col.bloom_filter_offset {
-                m.field_i64(14, bloom_offset);
-            }
-            // Field 15: bloom_filter_length (optional).
-            if let Some(bloom_len) = col.bloom_filter_length {
-                m.field_i32(15, bloom_len);
-            }
-            // Field 16: size_statistics (optional).
-            if let Some(size_stats) = &meta.size_statistics {
-                encode_size_statistics(size_stats, m);
-            }
-            // Field 17: geospatial_statistics (optional).
-            if let Some(geo) = &meta.geospatial_statistics {
-                encode_geospatial_statistics(geo, m);
-            }
-        });
+        }
         // Fields 4-5: paired offset_index_offset & offset_index_length.
         if let (Some(off), Some(len)) = (col.offset_index_offset, col.offset_index_length) {
             cc.field_i64(4, off);
@@ -459,7 +687,103 @@ fn encode_column_chunk(col: &RecordedColumnChunk, path: &[String], w: &mut Compa
             cc.field_i64(6, off);
             cc.field_i32(7, len);
         }
+        // Field 8: optional ColumnCryptoMetaData crypto_metadata.
+        #[cfg(feature = "encryption")]
+        if let Some((_key, key_meta, uses_footer_key)) = col_enc {
+            cc.field_struct(8, |cm| {
+                if uses_footer_key {
+                    // Union member 1: ENCRYPTION_WITH_FOOTER_KEY (empty struct).
+                    cm.field_struct(1, |_| {});
+                } else {
+                    // Union member 2: ENCRYPTION_WITH_COLUMN_KEY.
+                    cm.field_struct(2, |ck| {
+                        ck.field_list(1, ElementType::Binary, path.len(), |pw| {
+                            for segment in path {
+                                pw.write_str(segment);
+                            }
+                        });
+                        if let Some(meta) = key_meta {
+                            ck.field_binary(2, meta);
+                        }
+                    });
+                }
+            });
+        }
+        // Field 9: optional binary encrypted_column_metadata.
+        #[cfg(feature = "encryption")]
+        if let Some(enc_meta) = col.encrypted_column_metadata.as_deref() {
+            cc.field_binary(9, enc_meta);
+        }
     });
+}
+
+fn encode_column_metadata_fields(
+    col: &RecordedColumnChunk,
+    path: &[String],
+    m: &mut crate::thrift::StructWriter<'_, '_>,
+) {
+    let meta = &col.meta;
+    // Field 1: type.
+    m.field_i32(1, meta.physical_type.to_code());
+    // Field 2: encodings (`list<Encoding>`).
+    m.field_list(2, ElementType::I32, meta.encodings.len(), |ew| {
+        for enc in meta.encodings.iter() {
+            ew.write_i32(enc.to_code());
+        }
+    });
+    // Field 3: path_in_schema (`list<string>`).
+    m.field_list(3, ElementType::Binary, path.len(), |pw| {
+        for segment in path {
+            pw.write_str(segment);
+        }
+    });
+    // Field 4: codec.
+    m.field_i32(4, meta.codec.to_code());
+    // Field 5: num_values.
+    m.field_i64(5, meta.num_values.cast_signed());
+    // Field 6: total_uncompressed_size.
+    m.field_i64(6, meta.total_uncompressed_size.cast_signed());
+    // Field 7: total_compressed_size.
+    m.field_i64(7, meta.total_compressed_size.cast_signed());
+    // Field 9: data_page_offset.
+    m.field_i64(9, col.data_page_offset);
+    // Field 11: dictionary_page_offset (optional).
+    if let Some(dict_offset) = col.dictionary_page_offset {
+        m.field_i64(11, dict_offset);
+    }
+    // Field 12: statistics (optional).
+    if let Some(stats) = &meta.statistics {
+        encode_statistics(stats, m);
+    }
+    // Field 13: encoding_stats (omitting any `count == 0` entries).
+    let non_zero_stats = meta.encoding_stats.iter().filter(|s| s.count > 0).count();
+    if non_zero_stats > 0 {
+        m.field_list(13, ElementType::Struct, non_zero_stats, |sw| {
+            for stat in meta.encoding_stats.iter().filter(|s| s.count > 0) {
+                sw.write_struct(|es| {
+                    es.field_i32(1, stat.page_type.to_code());
+                    es.field_i32(2, stat.encoding.to_code());
+                    es.field_i32(3, stat.count);
+                });
+            }
+        });
+    }
+    // Field 14: bloom_filter_offset (optional).
+    if let Some(bloom_offset) = col.bloom_filter_offset {
+        m.field_i64(14, bloom_offset);
+    }
+    // Field 15: bloom_filter_length (optional).
+    if let Some(bloom_len) = col.bloom_filter_length {
+        m.field_i32(15, bloom_len);
+    }
+    // Field 16: size_statistics (optional).
+    if let Some(size_stats) = &meta.size_statistics {
+        encode_size_statistics(size_stats, m);
+    }
+    // Field 17: geospatial_statistics (optional).
+    if let Some(geo) = &meta.geospatial_statistics {
+        encode_geospatial_statistics(geo, m);
+    }
 }
 
 fn encode_statistics(stats: &ChunkStatistics, m: &mut crate::thrift::StructWriter<'_, '_>) {
@@ -587,6 +911,19 @@ impl RowGroupWriter<'_> {
                 found: meta.num_rows,
             });
         }
+        #[cfg(feature = "encryption")]
+        if let Some(enc) = self.file.options.encryption_properties()
+            && enc
+                .column_key_for(&self.file.column_dotted_paths[expected_col as usize])
+                .is_some()
+        {
+            let expected_rg = self.file.row_groups.len() as u32;
+            if meta.row_group_ordinal != expected_rg {
+                return Err(WriteError::InvalidOption {
+                    detail: "encrypted column chunk was encoded for a different row group ordinal",
+                });
+            }
+        }
         let Ok(uncompressed_i64) = i64::try_from(meta.total_uncompressed_size) else {
             return Err(WriteError::RowGroupTooLarge);
         };
@@ -637,6 +974,8 @@ impl RowGroupWriter<'_> {
             offset_index_length: None,
             column_index_offset: None,
             column_index_length: None,
+            #[cfg(feature = "encryption")]
+            encrypted_column_metadata: None,
         });
         Ok(())
     }

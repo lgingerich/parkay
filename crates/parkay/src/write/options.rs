@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 
+#[cfg(feature = "encryption")]
+use crate::crypto::FileEncryptionProperties;
 use crate::errors::WriteError;
 use crate::limits::Limits;
 use crate::page::{Compression, ZstdLevel};
@@ -435,6 +437,8 @@ pub struct WriterOptions {
     limits: Limits,
     column_overrides_by_index: HashMap<u32, ColumnWriterOptions>,
     column_overrides_by_path: HashMap<Vec<String>, ColumnWriterOptions>,
+    #[cfg(feature = "encryption")]
+    encryption: Option<FileEncryptionProperties>,
 }
 
 impl Default for WriterOptions {
@@ -483,6 +487,8 @@ impl WriterOptions {
             limits: Limits::new(),
             column_overrides_by_index: HashMap::new(),
             column_overrides_by_path: HashMap::new(),
+            #[cfg(feature = "encryption")]
+            encryption: None,
         }
     }
 
@@ -650,6 +656,21 @@ impl WriterOptions {
         self.column_overrides_by_path
             .insert(path.iter().map(|s| (*s).to_owned()).collect(), options);
         self
+    }
+
+    /// Configures Parquet Modular Encryption properties for writing an encrypted file.
+    #[cfg(feature = "encryption")]
+    #[must_use]
+    pub fn with_encryption_properties(mut self, properties: FileEncryptionProperties) -> Self {
+        self.encryption = Some(properties);
+        self
+    }
+
+    /// Configured Parquet Modular Encryption properties, if any.
+    #[cfg(feature = "encryption")]
+    #[must_use]
+    pub const fn encryption_properties(&self) -> Option<&FileEncryptionProperties> {
+        self.encryption.as_ref()
     }
 
     /// Configured target maximum rows per row group.

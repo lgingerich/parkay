@@ -7,7 +7,9 @@
 use xxhash_rust::xxh64::xxh64;
 
 #[cfg(feature = "encryption")]
-use crate::crypto::{ColumnDecryptor, GCM_FRAME_OVERHEAD, SIZE_PREFIX_LEN};
+use crate::crypto::{ColumnDecryptor, ColumnEncryptor, GCM_FRAME_OVERHEAD, SIZE_PREFIX_LEN};
+#[cfg(feature = "encryption")]
+use crate::errors::CryptoError;
 use crate::errors::{IndexError, IndexStructure};
 use crate::limits::Limits;
 use crate::thrift::{CompactReader, CompactWriter, FieldCursor, FieldType, Seen, decode_struct};
@@ -486,13 +488,11 @@ fn estimate_ndv_from_blocks(blocks: &[[u8; BLOCK_SIZE]]) -> u64 {
     (est.ceil() as u64).max(1)
 }
 
-/// Serializes `[BloomFilterHeader][bitset]` into `out`.
-pub(crate) fn encode_bloom_filter(blocks: &[[u8; BLOCK_SIZE]], out: &mut Vec<u8>) {
-    let bitset_bytes = blocks.len() * BLOCK_SIZE;
+/// Serializes the Thrift `BloomFilterHeader` for a bitset of `bitset_bytes` bytes into `out`.
+fn encode_bloom_filter_header(bitset_bytes: usize, out: &mut Vec<u8>) {
     debug_assert!(bitset_bytes >= BLOOM_MIN_BYTES as usize);
     debug_assert!(i32::try_from(bitset_bytes).is_ok());
     let bitset_bytes_i32 = i32::try_from(bitset_bytes).unwrap_or(i32::MAX);
-    out.reserve(bitset_bytes + 32);
     CompactWriter::new(out).write_struct(|s| {
         // Field 1: numBytes (i32).
         s.field_i32(1, bitset_bytes_i32);
@@ -509,9 +509,38 @@ pub(crate) fn encode_bloom_filter(blocks: &[[u8; BLOCK_SIZE]], out: &mut Vec<u8>
             u.field_struct(1, |_| {});
         });
     });
+}
+
+/// Serializes `[BloomFilterHeader][bitset]` into `out`.
+pub(crate) fn encode_bloom_filter(blocks: &[[u8; BLOCK_SIZE]], out: &mut Vec<u8>) {
+    let bitset_bytes = blocks.len() * BLOCK_SIZE;
+    out.reserve(bitset_bytes + 32);
+    encode_bloom_filter_header(bitset_bytes, out);
     for block in blocks {
         out.extend_from_slice(block);
     }
+}
+
+/// Serializes an encrypted Parquet Bloom filter
+/// (`[GCM(BloomFilterHeader)][GCM(bitset)]`) into `out`.
+#[cfg(feature = "encryption")]
+pub(crate) fn encode_bloom_filter_encrypted(
+    blocks: &[[u8; BLOCK_SIZE]],
+    encryptor: &ColumnEncryptor,
+    aad_buf: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+) -> Result<(), CryptoError> {
+    let bitset_bytes = blocks.len() * BLOCK_SIZE;
+    let mut header_plain = Vec::with_capacity(32);
+    encode_bloom_filter_header(bitset_bytes, &mut header_plain);
+    let mut bitset_plain = Vec::with_capacity(bitset_bytes);
+    for block in blocks {
+        bitset_plain.extend_from_slice(block);
+    }
+    out.reserve(header_plain.len() + bitset_bytes + 2 * GCM_FRAME_OVERHEAD);
+    encryptor.encrypt_bloom_filter_header_append(&header_plain, aad_buf, out)?;
+    encryptor.encrypt_bloom_filter_bitset_append(&bitset_plain, aad_buf, out)?;
+    Ok(())
 }
 
 /// Active ingestion strategy for [`BloomFilterBuilder`].
@@ -704,25 +733,71 @@ impl BloomFilterBuilder {
     /// Finalizes a non-deferred Bloom filter, folding down to the target FPP if needed, and
     /// returns the serialized `[BloomFilterHeader][bitset]` bytes (or `None` if all-null).
     pub(crate) fn finish(&mut self) -> Option<Vec<u8>> {
-        if !self.has_any {
+        if !self.finalize_blocks() {
             return None;
         }
+        let mut out = Vec::new();
+        encode_bloom_filter(&self.blocks, &mut out);
+        Some(out)
+    }
+
+    /// Finalizes a deferred dictionary Bloom filter as encrypted
+    /// `[GCM(BloomFilterHeader)][GCM(bitset)]`.
+    #[cfg(feature = "encryption")]
+    pub(crate) fn finish_from_dictionary_encrypted(
+        &mut self,
+        ndv: u64,
+        populate: impl FnOnce(&mut Self),
+        encryptor: &ColumnEncryptor,
+        aad_buf: &mut Vec<u8>,
+    ) -> Result<Option<Vec<u8>>, CryptoError> {
+        if ndv == 0 {
+            return Ok(None);
+        }
+        let target_bytes = optimal_sbbf_bytes(ndv, self.fpp, self.max_bytes);
+        self.blocks.clear();
+        self.blocks
+            .resize((target_bytes as usize) / BLOCK_SIZE, [0; BLOCK_SIZE]);
+        self.mode = BuilderMode::Direct;
+        self.has_any = false;
+        populate(self);
+        if !self.has_any {
+            return Ok(None);
+        }
+        let mut out = Vec::new();
+        encode_bloom_filter_encrypted(&self.blocks, encryptor, aad_buf, &mut out)?;
+        Ok(Some(out))
+    }
+
+    /// Finalizes a non-deferred Bloom filter as encrypted
+    /// `[GCM(BloomFilterHeader)][GCM(bitset)]`.
+    #[cfg(feature = "encryption")]
+    pub(crate) fn finish_encrypted(
+        &mut self,
+        encryptor: &ColumnEncryptor,
+        aad_buf: &mut Vec<u8>,
+    ) -> Result<Option<Vec<u8>>, CryptoError> {
+        if !self.finalize_blocks() {
+            return Ok(None);
+        }
+        let mut out = Vec::new();
+        encode_bloom_filter_encrypted(&self.blocks, encryptor, aad_buf, &mut out)?;
+        Ok(Some(out))
+    }
+
+    fn finalize_blocks(&mut self) -> bool {
+        if !self.has_any {
+            return false;
+        }
         match self.mode {
-            BuilderMode::Deferred => None,
-            BuilderMode::Direct => {
-                if self.blocks.is_empty() {
-                    return None;
-                }
-                let mut out = Vec::new();
-                encode_bloom_filter(&self.blocks, &mut out);
-                Some(out)
-            }
+            BuilderMode::Deferred => false,
+            BuilderMode::Direct => !self.blocks.is_empty(),
             BuilderMode::BufferedHashes => {
                 self.hashes.sort_unstable();
                 self.hashes.dedup();
                 let ndv = self.hashes.len() as u64;
                 if ndv == 0 {
-                    return None;
+                    return false;
                 }
                 let target_bytes = optimal_sbbf_bytes(ndv, self.fpp, self.max_bytes);
                 self.blocks.clear();
@@ -731,21 +806,17 @@ impl BloomFilterBuilder {
                 for &h in &self.hashes {
                     insert_hash_into_blocks(&mut self.blocks, h);
                 }
-                let mut out = Vec::new();
-                encode_bloom_filter(&self.blocks, &mut out);
-                Some(out)
+                true
             }
             BuilderMode::Foldable => {
                 let est_ndv = estimate_ndv_from_blocks(&self.blocks);
                 if est_ndv == 0 {
-                    return None;
+                    return false;
                 }
                 let target_bytes = optimal_sbbf_bytes(est_ndv, self.fpp, self.max_bytes);
                 let target_blocks = ((target_bytes as usize) / BLOCK_SIZE).min(self.blocks.len());
                 fold_blocks_in_place(&mut self.blocks, target_blocks);
-                let mut out = Vec::new();
-                encode_bloom_filter(&self.blocks, &mut out);
-                Some(out)
+                true
             }
         }
     }

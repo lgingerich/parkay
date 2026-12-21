@@ -4,6 +4,8 @@
 use std::sync::Arc;
 
 use parkay::Limits;
+#[cfg(feature = "encryption")]
+use parkay::crypto::FileEncryptionProperties;
 use parkay::write::{
     BloomFilterOptions, ColumnWriterOptions, CompatibilityProfile, Compression, EncodingPolicy,
     PageVersion, SortingColumn, StatisticsLevel, WriterOptions,
@@ -290,5 +292,21 @@ impl ArrowWriterOptions {
     pub fn with_column_path_options(mut self, path: &[&str], options: ColumnWriterOptions) -> Self {
         self.writer_options = self.writer_options.with_column_path_options(path, options);
         self
+    }
+
+    /// Configures Parquet Modular Encryption properties for writing an encrypted Parquet
+    /// file (`PARE` encrypted footer or signed `PAR1` plaintext footer).
+    #[cfg(feature = "encryption")]
+    #[must_use]
+    pub fn with_encryption_properties(mut self, properties: FileEncryptionProperties) -> Self {
+        self.writer_options = self.writer_options.with_encryption_properties(properties);
+        self
+    }
+
+    /// Returns the configured Parquet Modular Encryption properties, if any.
+    #[cfg(feature = "encryption")]
+    #[must_use]
+    pub const fn encryption_properties(&self) -> Option<&FileEncryptionProperties> {
+        self.writer_options.encryption_properties()
     }
 }

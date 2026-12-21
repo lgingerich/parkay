@@ -15,11 +15,11 @@ use parkay::write::{
     BloomFilterOptions, BrotliLevel, ColumnWriterOptions, CompatibilityProfile, Compression,
     EncodingPolicy, GzipLevel, PageVersion, StatisticsLevel, ZstdLevel,
 };
-#[cfg(feature = "encryption")]
-use parkay_arrow::FileDecryptionProperties;
 use parkay_arrow::{
     ArrowReaderOptions, ArrowSchemaOptions, ArrowWriterOptions, CoalesceConfig, DictionaryPolicy,
 };
+#[cfg(feature = "encryption")]
+use parkay_arrow::{FileDecryptionProperties, FileEncryptionProperties};
 
 /// Configuration controlling schema resolution, filter pushdown, pruning, I/O coalescing,
 /// write encoding/compression, and safety bounds for `DataFusion` Parquet scans and sinks
@@ -490,6 +490,21 @@ impl ParkayOptions {
     #[must_use]
     pub fn decryption_properties(&self) -> Option<&FileDecryptionProperties> {
         self.reader_options.decryption_properties()
+    }
+
+    /// Configures Parquet Modular Encryption properties for writing encrypted Parquet files.
+    #[cfg(feature = "encryption")]
+    #[must_use]
+    pub fn with_encryption_properties(mut self, properties: FileEncryptionProperties) -> Self {
+        self.writer_options = self.writer_options.with_encryption_properties(properties);
+        self
+    }
+
+    /// Returns the configured Parquet Modular Encryption write properties, if any.
+    #[cfg(feature = "encryption")]
+    #[must_use]
+    pub const fn encryption_properties(&self) -> Option<&FileEncryptionProperties> {
+        self.writer_options.encryption_properties()
     }
 }
 

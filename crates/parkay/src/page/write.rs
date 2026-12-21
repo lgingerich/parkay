@@ -1,6 +1,8 @@
 //! Page body framing, compression, CRC-32 checksumming, and header emission for
 //! writing V1 data pages, V2 data pages, and dictionary pages.
 
+#[cfg(feature = "encryption")]
+use crate::crypto::{CipherMode, ColumnEncryptor, PageAad};
 use crate::errors::WriteError;
 use crate::limits::Limits;
 use crate::types::Encoding;
@@ -8,6 +10,73 @@ use crate::types::Encoding;
 use super::codec::{Compression, Compressors};
 use super::header::{DataPage, DataPageV2, DictionaryPage, PageHeader, PageKind};
 use super::wire::page_header_encode;
+
+/// Per-page Modular Encryption context and reusable scratch buffers.
+#[cfg(feature = "encryption")]
+pub(crate) struct PageCrypto<'a> {
+    pub(crate) encryptor: &'a ColumnEncryptor,
+    pub(crate) page_aad: PageAad,
+    pub(crate) aad_buf: &'a mut Vec<u8>,
+    pub(crate) header_buf: &'a mut Vec<u8>,
+    pub(crate) body_buf: &'a mut Vec<u8>,
+}
+
+/// Emits one encrypted page (`[GCM(PageHeader)][GCM/CTR(body)]`) into `out`.
+#[cfg(feature = "encryption")]
+fn emit_encrypted_page(
+    crypto: &mut PageCrypto<'_>,
+    uncompressed_body_size: u32,
+    plaintext_body: &[u8],
+    kind: PageKind,
+    write_checksum: bool,
+    out: &mut Vec<u8>,
+) -> Result<WrittenPageMeta, WriteError> {
+    crypto.encryptor.encrypt_page_body(
+        crypto.page_aad,
+        plaintext_body,
+        crypto.aad_buf,
+        crypto.body_buf,
+    )?;
+    let Ok(enc_body_i32) = i32::try_from(crypto.body_buf.len()) else {
+        return Err(WriteError::PageTooLarge {
+            size: crypto.body_buf.len() as u64,
+            limit: i32::MAX as u64,
+        });
+    };
+    let crc = (write_checksum && crypto.encryptor.cipher_mode() == CipherMode::AesGcmCtrV1)
+        .then(|| crc32fast::hash(crypto.body_buf));
+    let header = PageHeader {
+        compressed_size: enc_body_i32.cast_unsigned(),
+        uncompressed_size: uncompressed_body_size,
+        crc,
+        kind,
+    };
+    crypto.header_buf.clear();
+    page_header_encode(&header, crypto.header_buf);
+    let plain_header_len = crypto.header_buf.len() as u64;
+    let start = out.len();
+    crypto.encryptor.encrypt_page_header_append(
+        crypto.page_aad,
+        crypto.header_buf,
+        crypto.aad_buf,
+        out,
+    )?;
+    let enc_header_len = out.len() - start;
+    let (header_size, compressed_body_u32, total_compressed_size) =
+        check_compressed_page_size(enc_header_len, crypto.body_buf.len())?;
+    out.extend_from_slice(crypto.body_buf);
+    let _ = (header_size, compressed_body_u32);
+    Ok(WrittenPageMeta {
+        #[cfg(test)]
+        header_len: header_size,
+        #[cfg(test)]
+        uncompressed_body_len: uncompressed_body_size,
+        #[cfg(test)]
+        compressed_body_len: compressed_body_u32,
+        total_compressed_bytes: total_compressed_size,
+        total_uncompressed_bytes: plain_header_len + u64::from(uncompressed_body_size),
+    })
+}
 
 /// Wire accounting returned after emitting one complete page (`[PageHeader][body]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +140,7 @@ pub(crate) fn write_dictionary_page(
     write_checksum: bool,
     limits: &Limits,
     compressors: &mut Compressors,
+    #[cfg(feature = "encryption")] crypto: Option<PageCrypto<'_>>,
     out: &mut Vec<u8>,
 ) -> Result<WrittenPageMeta, WriteError> {
     let uncompressed_body_size = check_uncompressed_page_size(values.len(), limits)?;
@@ -87,6 +157,21 @@ pub(crate) fn write_dictionary_page(
     } else {
         values
     };
+    let kind = PageKind::Dictionary(DictionaryPage {
+        value_count,
+        encoding,
+    });
+    #[cfg(feature = "encryption")]
+    if let Some(mut page_crypto) = crypto {
+        return emit_encrypted_page(
+            &mut page_crypto,
+            uncompressed_body_size,
+            stored_body,
+            kind,
+            write_checksum,
+            out,
+        );
+    }
     let Ok(compressed_body_size) = i32::try_from(stored_body.len()) else {
         return Err(WriteError::PageTooLarge {
             size: stored_body.len() as u64,
@@ -98,10 +183,7 @@ pub(crate) fn write_dictionary_page(
         compressed_size: compressed_body_size.cast_unsigned(),
         uncompressed_size: uncompressed_body_size,
         crc,
-        kind: PageKind::Dictionary(DictionaryPage {
-            value_count,
-            encoding,
-        }),
+        kind,
     };
     let start = out.len();
     page_header_encode(&header, out);
@@ -161,6 +243,34 @@ fn stage_v1_body(
 /// `rep_levels` and `def_levels` are raw RLE payloads (without their V1 4-byte LE length
 /// prefixes); when `has_rep` / `has_def` is `true`, this function prepends the 4-byte LE
 /// length prefix before compressing the whole V1 body.
+fn emit_plaintext_v1_frame(
+    uncompressed_body_size: u32,
+    stored_body: &[u8],
+    kind: PageKind,
+    write_checksum: bool,
+    out: &mut Vec<u8>,
+) -> Result<(usize, usize), WriteError> {
+    let Ok(compressed_i32) = i32::try_from(stored_body.len()) else {
+        return Err(WriteError::PageTooLarge {
+            size: stored_body.len() as u64,
+            limit: i32::MAX as u64,
+        });
+    };
+    let crc = write_checksum.then(|| crc32fast::hash(stored_body));
+    let header = PageHeader {
+        compressed_size: compressed_i32.cast_unsigned(),
+        uncompressed_size: uncompressed_body_size,
+        crc,
+        kind,
+    };
+    let start = out.len();
+    page_header_encode(&header, out);
+    let hlen = out.len() - start;
+    let _ = check_compressed_page_size(hlen, stored_body.len())?;
+    out.extend_from_slice(stored_body);
+    Ok((hlen, stored_body.len()))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal page framing helper passing explicit wire fields"
@@ -177,35 +287,36 @@ pub(crate) fn write_v1_data_page(
     write_checksum: bool,
     limits: &Limits,
     compressors: &mut Compressors,
+    #[cfg(feature = "encryption")] crypto: Option<PageCrypto<'_>>,
     out: &mut Vec<u8>,
 ) -> Result<WrittenPageMeta, WriteError> {
     let uncompressed_len = (if has_rep { 4 + rep_levels.len() } else { 0 })
         .saturating_add(if has_def { 4 + def_levels.len() } else { 0 })
         .saturating_add(values.len());
     let uncompressed_body_size = check_uncompressed_page_size(uncompressed_len, limits)?;
+    let kind = PageKind::Data(DataPage {
+        value_count,
+        encoding,
+        definition_level_encoding: Encoding::Rle,
+        repetition_level_encoding: Encoding::Rle,
+    });
 
     // Fast path: uncompressed page with no levels writes straight to `out` without copying
     // through `page_scratch`.
     let direct_uncompressed = compression == Compression::Uncompressed && !has_rep && !has_def;
     let (header_len, stored_len) = if direct_uncompressed {
-        let crc = write_checksum.then(|| crc32fast::hash(values));
-        let header = PageHeader {
-            compressed_size: uncompressed_body_size,
-            uncompressed_size: uncompressed_body_size,
-            crc,
-            kind: PageKind::Data(DataPage {
-                value_count,
-                encoding,
-                definition_level_encoding: Encoding::Rle,
-                repetition_level_encoding: Encoding::Rle,
-            }),
-        };
-        let start = out.len();
-        page_header_encode(&header, out);
-        let hlen = out.len() - start;
-        let _ = check_compressed_page_size(hlen, values.len())?;
-        out.extend_from_slice(values);
-        (hlen, values.len())
+        #[cfg(feature = "encryption")]
+        if let Some(mut page_crypto) = crypto {
+            return emit_encrypted_page(
+                &mut page_crypto,
+                uncompressed_body_size,
+                values,
+                kind,
+                write_checksum,
+                out,
+            );
+        }
+        emit_plaintext_v1_frame(uncompressed_body_size, values, kind, write_checksum, out)?
     } else {
         stage_v1_body(
             &mut compressors.page_scratch,
@@ -231,30 +342,24 @@ pub(crate) fn write_v1_data_page(
         } else {
             &compressors.page_scratch[..stored_len]
         };
-        let Ok(compressed_i32) = i32::try_from(stored_body.len()) else {
-            return Err(WriteError::PageTooLarge {
-                size: stored_body.len() as u64,
-                limit: i32::MAX as u64,
-            });
-        };
-        let crc = write_checksum.then(|| crc32fast::hash(stored_body));
-        let header = PageHeader {
-            compressed_size: compressed_i32.cast_unsigned(),
-            uncompressed_size: uncompressed_body_size,
-            crc,
-            kind: PageKind::Data(DataPage {
-                value_count,
-                encoding,
-                definition_level_encoding: Encoding::Rle,
-                repetition_level_encoding: Encoding::Rle,
-            }),
-        };
-        let start = out.len();
-        page_header_encode(&header, out);
-        let hlen = out.len() - start;
-        let _ = check_compressed_page_size(hlen, stored_body.len())?;
-        out.extend_from_slice(stored_body);
-        (hlen, stored_body.len())
+        #[cfg(feature = "encryption")]
+        if let Some(mut page_crypto) = crypto {
+            return emit_encrypted_page(
+                &mut page_crypto,
+                uncompressed_body_size,
+                stored_body,
+                kind,
+                write_checksum,
+                out,
+            );
+        }
+        emit_plaintext_v1_frame(
+            uncompressed_body_size,
+            stored_body,
+            kind,
+            write_checksum,
+            out,
+        )?
     };
 
     let (header_size, compressed_body_size, total_compressed_size) =
@@ -349,6 +454,7 @@ pub(crate) fn write_v2_data_page(
     limits: &Limits,
     compressors: &mut Compressors,
     backoff: Option<&mut V2CompressionBackoff>,
+    #[cfg(feature = "encryption")] crypto: Option<PageCrypto<'_>>,
     out: &mut Vec<u8>,
 ) -> Result<WrittenPageMeta, WriteError> {
     let levels_len = rep_levels.len().saturating_add(def_levels.len());
@@ -386,6 +492,33 @@ pub(crate) fn write_v2_data_page(
     } else {
         values
     };
+    let kind = PageKind::DataV2(DataPageV2 {
+        value_count,
+        null_count,
+        row_count,
+        encoding,
+        definition_levels_size: def_size,
+        repetition_levels_size: rep_size,
+        is_compressed,
+    });
+    #[cfg(feature = "encryption")]
+    if let Some(mut page_crypto) = crypto {
+        compressors.page_scratch.clear();
+        compressors
+            .page_scratch
+            .reserve(levels_len + stored_values.len());
+        compressors.page_scratch.extend_from_slice(rep_levels);
+        compressors.page_scratch.extend_from_slice(def_levels);
+        compressors.page_scratch.extend_from_slice(stored_values);
+        return emit_encrypted_page(
+            &mut page_crypto,
+            uncompressed_body_size,
+            &compressors.page_scratch,
+            kind,
+            write_checksum,
+            out,
+        );
+    }
     let compressed_body_len = levels_len.saturating_add(stored_values.len());
     let Ok(compressed_i32) = i32::try_from(compressed_body_len) else {
         return Err(WriteError::PageTooLarge {
@@ -406,15 +539,7 @@ pub(crate) fn write_v2_data_page(
         compressed_size: compressed_i32.cast_unsigned(),
         uncompressed_size: uncompressed_body_size,
         crc,
-        kind: PageKind::DataV2(DataPageV2 {
-            value_count,
-            null_count,
-            row_count,
-            encoding,
-            definition_levels_size: def_size,
-            repetition_levels_size: rep_size,
-            is_compressed,
-        }),
+        kind,
     };
     let start = out.len();
     page_header_encode(&header, out);
@@ -457,6 +582,8 @@ mod tests {
             true,
             &limits,
             &mut compressors,
+            #[cfg(feature = "encryption")]
+            None,
             &mut out,
         )
         .unwrap();
@@ -481,6 +608,8 @@ mod tests {
             true,
             &limits,
             &mut compressors,
+            #[cfg(feature = "encryption")]
+            None,
             &mut out,
         )
         .unwrap();
@@ -503,6 +632,8 @@ mod tests {
             true,
             &limits,
             &mut compressors,
+            None,
+            #[cfg(feature = "encryption")]
             None,
             &mut out,
         )
@@ -547,5 +678,157 @@ mod tests {
         assert!(backoff.should_try_compress(16 * 1024));
         backoff.record_outcome(16 * 1024, true);
         assert!(backoff.should_try_compress(16 * 1024));
+    }
+
+    #[cfg(feature = "encryption")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises dictionary, V1, and V2 encrypted pages across both cipher modes"
+    )]
+    #[test]
+    fn encrypted_v1_v2_and_dict_pages_roundtrip() {
+        use crate::crypto::{
+            AesKey, CipherMode, ColumnDecryptor, ColumnEncryptor, FileAad, PageAad,
+        };
+        use crate::page::page_header_decode;
+
+        let limits = Limits::new();
+        let mut compressors = Compressors::new();
+        let key = AesKey::try_from(&b"0123456789012345"[..]).unwrap();
+        let aad = FileAad::new(Some(b"pfx"), b"12345678");
+        let values = [10_u8, 20, 30, 40, 50, 60, 70, 80];
+
+        for mode in [CipherMode::AesGcmV1, CipherMode::AesGcmCtrV1] {
+            let enc = ColumnEncryptor::new(key.clone(), mode, aad.clone(), 0, 1);
+            let dec = ColumnDecryptor::new(key.clone(), mode, aad.clone(), 0, 1);
+            let mut aad_buf = Vec::new();
+            let mut header_buf = Vec::new();
+            let mut body_buf = Vec::new();
+            let mut out = Vec::new();
+            let mut plain_hdr = Vec::new();
+            let mut plain_body = Vec::new();
+
+            // Dictionary page
+            let meta = write_dictionary_page(
+                &values,
+                2,
+                Encoding::Plain,
+                Compression::Uncompressed,
+                true,
+                &limits,
+                &mut compressors,
+                Some(PageCrypto {
+                    encryptor: &enc,
+                    page_aad: PageAad::Dictionary,
+                    aad_buf: &mut aad_buf,
+                    header_buf: &mut header_buf,
+                    body_buf: &mut body_buf,
+                }),
+                &mut out,
+            )
+            .unwrap();
+            assert_eq!(out.len() as u32, meta.total_compressed_bytes);
+            let dict_hdr_len = dec
+                .decrypt_page_header(PageAad::Dictionary, &out, &mut aad_buf, &mut plain_hdr)
+                .unwrap();
+            let (dict_hdr, _) = page_header_decode(&plain_hdr).unwrap();
+            assert_eq!(dict_hdr.crc.is_some(), mode == CipherMode::AesGcmCtrV1);
+            let enc_body = &out[dict_hdr_len..];
+            assert_eq!(enc_body.len(), dict_hdr.compressed_size as usize);
+            if let Some(crc) = dict_hdr.crc {
+                assert_eq!(crc, crc32fast::hash(enc_body));
+            }
+            dec.decrypt_page_body(PageAad::Dictionary, enc_body, &mut aad_buf, &mut plain_body)
+                .unwrap();
+            assert_eq!(plain_body, values);
+
+            // V1 data page
+            out.clear();
+            let _ = write_v1_data_page(
+                &[],
+                &[2, 1],
+                &values,
+                2,
+                Encoding::Plain,
+                false,
+                true,
+                Compression::Uncompressed,
+                true,
+                &limits,
+                &mut compressors,
+                Some(PageCrypto {
+                    encryptor: &enc,
+                    page_aad: PageAad::Data { ordinal: 0 },
+                    aad_buf: &mut aad_buf,
+                    header_buf: &mut header_buf,
+                    body_buf: &mut body_buf,
+                }),
+                &mut out,
+            )
+            .unwrap();
+            let v1_hdr_len = dec
+                .decrypt_page_header(
+                    PageAad::Data { ordinal: 0 },
+                    &out,
+                    &mut aad_buf,
+                    &mut plain_hdr,
+                )
+                .unwrap();
+            let (v1_hdr, _) = page_header_decode(&plain_hdr).unwrap();
+            assert_eq!(v1_hdr.crc.is_some(), mode == CipherMode::AesGcmCtrV1);
+            dec.decrypt_page_body(
+                PageAad::Data { ordinal: 0 },
+                &out[v1_hdr_len..],
+                &mut aad_buf,
+                &mut plain_body,
+            )
+            .unwrap();
+            assert_eq!(plain_body.len(), v1_hdr.uncompressed_size as usize);
+
+            // V2 data page
+            out.clear();
+            let _ = write_v2_data_page(
+                &[],
+                &[2, 1],
+                &values,
+                2,
+                0,
+                2,
+                Encoding::Plain,
+                Compression::Uncompressed,
+                true,
+                &limits,
+                &mut compressors,
+                None,
+                Some(PageCrypto {
+                    encryptor: &enc,
+                    page_aad: PageAad::Data { ordinal: 1 },
+                    aad_buf: &mut aad_buf,
+                    header_buf: &mut header_buf,
+                    body_buf: &mut body_buf,
+                }),
+                &mut out,
+            )
+            .unwrap();
+            let v2_hdr_len = dec
+                .decrypt_page_header(
+                    PageAad::Data { ordinal: 1 },
+                    &out,
+                    &mut aad_buf,
+                    &mut plain_hdr,
+                )
+                .unwrap();
+            let (v2_hdr, _) = page_header_decode(&plain_hdr).unwrap();
+            assert_eq!(v2_hdr.crc.is_some(), mode == CipherMode::AesGcmCtrV1);
+            dec.decrypt_page_body(
+                PageAad::Data { ordinal: 1 },
+                &out[v2_hdr_len..],
+                &mut aad_buf,
+                &mut plain_body,
+            )
+            .unwrap();
+            assert_eq!(&plain_body[..2], &[2, 1]);
+            assert_eq!(&plain_body[2..], &values);
+        }
     }
 }

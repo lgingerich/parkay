@@ -1034,3 +1034,100 @@ async fn async_arrow_writer_streams_and_roundtrips() {
     assert_eq!(read_parkay_all(&bytes), batch);
     assert_eq!(read_arrow_rs_all(&bytes), batch);
 }
+
+#[cfg(feature = "encryption")]
+#[test]
+fn encrypted_arrow_writer_pare_and_plaintext_footer_roundtrip() {
+    use parkay::write::BloomFilterOptions;
+    use parkay_arrow::{
+        AesKey, ArrowReaderOptions, CipherMode, FileDecryptionProperties, FileEncryptionProperties,
+        ParquetRecordBatchReaderBuilder,
+    };
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("name", DataType::Utf8, true),
+        Field::new("score", DataType::Float64, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![10, 20, 30, 40, 50, 60])),
+            Arc::new(StringArray::from(vec![
+                Some("alice"),
+                None,
+                Some("charlie"),
+                Some("dave"),
+                Some("alice"),
+                Some("frank"),
+            ])),
+            Arc::new(Float64Array::from(vec![
+                Some(1.5),
+                Some(2.5),
+                None,
+                Some(4.5),
+                Some(5.5),
+                Some(6.5),
+            ])),
+        ],
+    )
+    .unwrap();
+
+    let footer_key = AesKey::try_from(&b"0123456789012345"[..]).unwrap();
+    let col_key = AesKey::try_from(&b"zyxwvutsrqponmlk"[..]).unwrap();
+
+    // 1. Uniform encrypted footer (`PARE`, AES_GCM_CTR_V1, V2, multi-row-group, Bloom).
+    let pare_enc =
+        FileEncryptionProperties::new(footer_key.clone()).with_cipher_mode(CipherMode::AesGcmCtrV1);
+    let pare_opts = ArrowWriterOptions::from_profile(CompatibilityProfile::Modern)
+        .with_row_group_row_count_limit(4)
+        .with_bloom_filter(Some(BloomFilterOptions::new()))
+        .with_encryption_properties(pare_enc);
+    let mut writer = ArrowWriter::try_new(Vec::new(), Arc::clone(&schema), pare_opts).unwrap();
+    writer.write(&batch).unwrap();
+    let (pare_bytes, meta) = writer.into_inner().unwrap();
+    assert_eq!(meta.row_group_count(), 2);
+    assert_eq!(&pare_bytes[..4], b"PARE");
+
+    // Plaintext reader must fail.
+    drop(ParquetRecordBatchReaderBuilder::try_new(Bytes::from(pare_bytes.clone())).unwrap_err());
+
+    let dec = FileDecryptionProperties::new().with_footer_key(footer_key.clone());
+    let pare_reader = ParquetRecordBatchReaderBuilder::try_new_with_options(
+        Bytes::from(pare_bytes),
+        ArrowReaderOptions::new().with_decryption_properties(dec),
+    )
+    .unwrap()
+    .build()
+    .unwrap();
+    let pare_batches: Vec<RecordBatch> = pare_reader.map(Result::unwrap).collect();
+    let pare_got = concat_batches(&schema, &pare_batches).unwrap();
+    assert_eq!(pare_got, batch);
+
+    // 2. Signed plaintext footer (`PAR1`) with per-column key on `name`, footer key on `score`,
+    //    plaintext `id`.
+    let mixed_enc = FileEncryptionProperties::new(footer_key.clone())
+        .with_plaintext_footer()
+        .with_column_key("name", col_key.clone())
+        .with_column_encrypted_with_footer_key("score");
+    let mixed_opts = ArrowWriterOptions::new().with_encryption_properties(mixed_enc);
+    let mut mixed_writer =
+        ArrowWriter::try_new(Vec::new(), Arc::clone(&schema), mixed_opts).unwrap();
+    mixed_writer.write(&batch).unwrap();
+    let (mixed_bytes, _) = mixed_writer.into_inner().unwrap();
+    assert_eq!(&mixed_bytes[..4], b"PAR1");
+
+    let mixed_dec = FileDecryptionProperties::new()
+        .with_footer_key(footer_key)
+        .with_column_key("name", col_key);
+    let mixed_reader = ParquetRecordBatchReaderBuilder::try_new_with_options(
+        Bytes::from(mixed_bytes),
+        ArrowReaderOptions::new().with_decryption_properties(mixed_dec),
+    )
+    .unwrap()
+    .build()
+    .unwrap();
+    let mixed_batches: Vec<RecordBatch> = mixed_reader.map(Result::unwrap).collect();
+    let mixed_got = concat_batches(&schema, &mixed_batches).unwrap();
+    assert_eq!(mixed_got, batch);
+}

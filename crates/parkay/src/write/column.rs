@@ -1,5 +1,7 @@
 //! Sans-I/O single-column Parquet writer with owned [`ChunkBuffer`] handoff.
 
+#[cfg(feature = "encryption")]
+use crate::crypto::{AesKey, CipherMode, ColumnEncryptor, FileAad, PageAad};
 use crate::encoding::alp::{AlpSampleCache, encode_alp_f32_bytes, encode_alp_f64_bytes};
 use crate::encoding::byte_stream_split::encode_byte_stream_split;
 use crate::encoding::delta_binary_packed::{
@@ -11,8 +13,12 @@ use crate::encoding::delta_byte_array::{
 use crate::encoding::delta_length_byte_array::encode_delta_length_byte_array_plain;
 use crate::encoding::plain::{PlainBoolEncoder, encode_plain_byte_array};
 use crate::encoding::rle::{RleEncoder, bit_width_for_max};
+#[cfg(feature = "encryption")]
+use crate::errors::CryptoError;
 use crate::errors::WriteError;
 use crate::index::{BloomFilterBuilder, PageLocation};
+#[cfg(feature = "encryption")]
+use crate::page::write::PageCrypto;
 use crate::page::write::{
     V2CompressionBackoff, WrittenPageMeta, write_dictionary_page, write_v1_data_page,
     write_v2_data_page,
@@ -103,6 +109,10 @@ pub struct FinishedChunkMeta {
     pub(crate) unencoded_byte_array_data_bytes: Option<Vec<u64>>,
     pub(crate) column_index_data: Option<ColumnIndexData>,
     pub(crate) bloom_filter: Option<Vec<u8>>,
+    /// Row-group ordinal bound into encrypted page/Bloom AADs for this chunk (`0` when
+    /// unencrypted).
+    #[cfg(feature = "encryption")]
+    pub(crate) row_group_ordinal: u32,
 }
 
 impl FinishedChunkMeta {
@@ -201,6 +211,76 @@ impl DictState {
     }
 }
 
+/// Per-column encryption configuration and reusable scratch buffers held by [`ColumnWriter`].
+#[cfg(feature = "encryption")]
+#[derive(Debug)]
+struct ColumnCryptoState {
+    key: AesKey,
+    cipher_mode: CipherMode,
+    file_aad: FileAad,
+    column_ordinal: i16,
+    next_row_group_ordinal: u32,
+    active_row_group_ordinal: u32,
+    data_page_ordinal: u32,
+    encryptor: Option<ColumnEncryptor>,
+    aad_buf: Vec<u8>,
+    header_buf: Vec<u8>,
+    body_buf: Vec<u8>,
+}
+
+#[cfg(feature = "encryption")]
+impl ColumnCryptoState {
+    fn from_options(
+        node: crate::schema::Node<'_>,
+        column_index: u32,
+        options: &WriterOptions,
+    ) -> Result<Option<Self>, WriteError> {
+        let Some(enc) = options.encryption_properties() else {
+            return Ok(None);
+        };
+        let mut segments = Vec::new();
+        let mut cur = node;
+        while let Some(parent) = cur.parent() {
+            segments.push(cur.name());
+            cur = parent;
+        }
+        segments.reverse();
+        let dotted_path = segments.join(".");
+        let Some((key, _key_meta, _uses_footer_key)) = enc.column_key_for(&dotted_path) else {
+            return Ok(None);
+        };
+        let Ok(column_ordinal) = i16::try_from(column_index) else {
+            return Err(WriteError::Crypto(CryptoError::OrdinalOutOfRange));
+        };
+        Ok(Some(Self {
+            key: key.clone(),
+            cipher_mode: enc.cipher_mode(),
+            file_aad: enc.file_aad(),
+            column_ordinal,
+            next_row_group_ordinal: 0,
+            active_row_group_ordinal: 0,
+            data_page_ordinal: 0,
+            encryptor: None,
+            aad_buf: Vec::new(),
+            header_buf: Vec::new(),
+            body_buf: Vec::new(),
+        }))
+    }
+
+    fn next_data_page_crypto(&mut self) -> Result<Option<PageCrypto<'_>>, WriteError> {
+        let Ok(ordinal) = i16::try_from(self.data_page_ordinal) else {
+            return Err(WriteError::Crypto(CryptoError::OrdinalOutOfRange));
+        };
+        Ok(self.encryptor.as_ref().map(|encryptor| PageCrypto {
+            encryptor,
+            page_aad: PageAad::Data { ordinal },
+            aad_buf: &mut self.aad_buf,
+            header_buf: &mut self.header_buf,
+            body_buf: &mut self.body_buf,
+        }))
+    }
+}
+
 /// Reusable sans-I/O writer for one leaf column.
 #[derive(Debug)]
 pub struct ColumnWriter {
@@ -264,6 +344,8 @@ pub struct ColumnWriter {
     chunk_page_locations: Vec<PageLocation>,
     chunk_byte_array_page_bytes: Vec<u64>,
     chunk_suppress_page_index: bool,
+    #[cfg(feature = "encryption")]
+    crypto: Option<ColumnCryptoState>,
 }
 
 impl ColumnWriter {
@@ -300,39 +382,15 @@ impl ColumnWriter {
                 logical_type,
                 Some(LogicalType::String | LogicalType::Enum | LogicalType::Json)
             );
-        let dict_enabled = resolved.dictionary_enabled && physical_type != PhysicalType::Boolean;
-        let dict = dict_enabled.then(|| {
-            DictionaryTable::new(
-                physical_type,
-                node.type_length(),
-                resolved.dictionary_page_size_limit,
-                resolved.dictionary_entry_count_limit,
-            )
-        });
-        let stats = StatsAccumulator::new(
-            physical_type,
-            logical_type,
-            node.type_length(),
-            ColumnOrder::TypeDefined,
-            resolved.profile,
-            resolved.statistics_level,
-            resolved.statistics_truncate_length,
-            resolved.column_index_truncate_length,
-            resolved.limits.page_index_size_max(),
-        );
-        // Parquet does not support Bloom filters on `BOOLEAN`.
-        let bloom = if physical_type == PhysicalType::Boolean {
-            None
-        } else {
-            resolved
-                .bloom_filter
-                .map(|opts| BloomFilterBuilder::new(opts.fpp(), opts.max_bytes(), opts.ndv()))
-        };
-
+        let (dict, stats, bloom) =
+            build_column_aux(physical_type, logical_type, node.type_length(), &resolved);
         let level_geom = LevelGeometry::from_leaf(node);
         let histograms = LevelHistograms::new(level_geom.def_max, level_geom.rep_max);
         let def_bw = bit_width_for_max(level_geom.def_max);
         let rep_bw = bit_width_for_max(level_geom.rep_max);
+
+        #[cfg(feature = "encryption")]
+        let crypto = ColumnCryptoState::from_options(node, column_index, options)?;
 
         Ok(Self {
             column_index,
@@ -381,6 +439,8 @@ impl ColumnWriter {
             chunk_page_locations: Vec::new(),
             chunk_byte_array_page_bytes: Vec::new(),
             chunk_suppress_page_index: false,
+            #[cfg(feature = "encryption")]
+            crypto,
         })
     }
 
@@ -410,17 +470,78 @@ impl ColumnWriter {
     /// Starts a new column chunk, taking ownership of `buf` (cleared while preserving
     /// capacities).
     ///
+    /// When Parquet Modular Encryption is enabled for this column, binds the chunk's AADs
+    /// to the next sequential row-group ordinal (`0, 1, 2, ...`). To encode row groups out
+    /// of order or in parallel, use [`Self::begin_chunk_for_row_group`].
+    ///
     /// # Errors
     ///
-    /// Returns [`WriteError::ChunkAlreadyStarted`] if a chunk is already active.
-    pub fn begin_chunk(&mut self, mut buf: ChunkBuffer) -> Result<(), WriteError> {
+    /// Returns [`WriteError::ChunkAlreadyStarted`] if a chunk is already active, or
+    /// [`WriteError::Crypto`] if an encrypted column's row-group ordinal exceeds `i16::MAX`.
+    pub fn begin_chunk(&mut self, buf: ChunkBuffer) -> Result<(), WriteError> {
+        #[cfg(feature = "encryption")]
+        let rg_ordinal = self.crypto.as_ref().map_or(0, |c| c.next_row_group_ordinal);
+        #[cfg(not(feature = "encryption"))]
+        let rg_ordinal = 0;
+        self.begin_chunk_with_ordinal(buf, rg_ordinal)
+    }
+
+    /// Starts a new column chunk for an explicit `row_group_ordinal`, taking ownership of
+    /// `buf` (cleared while preserving capacities).
+    ///
+    /// Required only when writing encrypted row groups out of order or across worker
+    /// threads, so page and Bloom-filter AADs bind to the exact row-group ordinal registered
+    /// with [`super::FileWriter`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WriteError::ChunkAlreadyStarted`] if a chunk is already active, or
+    /// [`WriteError::Crypto`] if `row_group_ordinal > i16::MAX` for an encrypted column.
+    #[cfg(feature = "encryption")]
+    pub fn begin_chunk_for_row_group(
+        &mut self,
+        buf: ChunkBuffer,
+        row_group_ordinal: u32,
+    ) -> Result<(), WriteError> {
+        self.begin_chunk_with_ordinal(buf, row_group_ordinal)
+    }
+
+    fn begin_chunk_with_ordinal(
+        &mut self,
+        mut buf: ChunkBuffer,
+        row_group_ordinal: u32,
+    ) -> Result<(), WriteError> {
         if self.active_buf.is_some() {
             return Err(WriteError::ChunkAlreadyStarted);
         }
+        #[cfg(feature = "encryption")]
+        let new_encryptor = if let Some(crypto) = &self.crypto {
+            let Ok(rg_ord_i16) = i16::try_from(row_group_ordinal) else {
+                return Err(WriteError::Crypto(CryptoError::OrdinalOutOfRange));
+            };
+            Some(ColumnEncryptor::new(
+                crypto.key.clone(),
+                crypto.cipher_mode,
+                crypto.file_aad.clone(),
+                rg_ord_i16,
+                crypto.column_ordinal,
+            ))
+        } else {
+            None
+        };
+        #[cfg(not(feature = "encryption"))]
+        let _ = row_group_ordinal;
+
         self.aborted_buf = None;
         buf.clear();
         self.active_buf = Some(buf);
         self.reset_chunk_state();
+        #[cfg(feature = "encryption")]
+        if let Some(crypto) = &mut self.crypto {
+            crypto.active_row_group_ordinal = row_group_ordinal;
+            crypto.data_page_ordinal = 0;
+            crypto.encryptor = new_encryptor;
+        }
         Ok(())
     }
 
@@ -510,6 +631,11 @@ impl ColumnWriter {
         self.chunk_page_locations.clear();
         self.chunk_byte_array_page_bytes.clear();
         self.chunk_suppress_page_index = false;
+        #[cfg(feature = "encryption")]
+        if let Some(crypto) = &mut self.crypto {
+            crypto.data_page_ordinal = 0;
+            crypto.encryptor = None;
+        }
     }
 
     fn reset_open_page(&mut self) {
@@ -2157,6 +2283,12 @@ impl ColumnWriter {
         let page_rel_offset = out_buf.len() as u64;
         let page_first_row = self.chunk_num_rows;
 
+        #[cfg(feature = "encryption")]
+        let page_crypto = match self.crypto.as_mut() {
+            Some(crypto) => crypto.next_data_page_crypto()?,
+            None => None,
+        };
+
         let page_meta: WrittenPageMeta = match self.options.page_version {
             PageVersion::V1 => write_v1_data_page(
                 rep_bytes_slice,
@@ -2170,6 +2302,8 @@ impl ColumnWriter {
                 self.options.write_checksums,
                 &self.options.limits,
                 compressors,
+                #[cfg(feature = "encryption")]
+                page_crypto,
                 out_buf,
             )?,
             PageVersion::V2 => write_v2_data_page(
@@ -2185,9 +2319,15 @@ impl ColumnWriter {
                 &self.options.limits,
                 compressors,
                 Some(&mut self.v2_backoff),
+                #[cfg(feature = "encryption")]
+                page_crypto,
                 out_buf,
             )?,
         };
+        #[cfg(feature = "encryption")]
+        if let Some(crypto) = &mut self.crypto {
+            crypto.data_page_ordinal = crypto.data_page_ordinal.saturating_add(1);
+        }
 
         let page_type = match self.options.page_version {
             PageVersion::V1 => PageType::Data,
@@ -2204,7 +2344,12 @@ impl ColumnWriter {
             page_first_row,
             use_dict_page,
         );
+        self.add_flushed_page_totals(page_meta)?;
+        self.reset_open_page();
+        Ok(())
+    }
 
+    fn add_flushed_page_totals(&mut self, page_meta: WrittenPageMeta) -> Result<(), WriteError> {
         self.chunk_num_values = self
             .chunk_num_values
             .checked_add(u64::from(self.page_value_count))
@@ -2221,8 +2366,6 @@ impl ColumnWriter {
             .chunk_compressed_bytes
             .checked_add(u64::from(page_meta.total_compressed_bytes))
             .ok_or(WriteError::RowGroupTooLarge)?;
-
-        self.reset_open_page();
         Ok(())
     }
 
@@ -2300,6 +2443,16 @@ impl ColumnWriter {
             return Err(WriteError::ChunkNotStarted);
         };
         let dict_out = &mut active_buf.dictionary_page;
+        #[cfg(feature = "encryption")]
+        let page_crypto = self.crypto.as_mut().and_then(|crypto| {
+            crypto.encryptor.as_ref().map(|encryptor| PageCrypto {
+                encryptor,
+                page_aad: PageAad::Dictionary,
+                aad_buf: &mut crypto.aad_buf,
+                header_buf: &mut crypto.header_buf,
+                body_buf: &mut crypto.body_buf,
+            })
+        });
         let dict_meta = write_dictionary_page(
             &self.dict_page_scratch,
             dict.len(),
@@ -2308,6 +2461,8 @@ impl ColumnWriter {
             self.options.write_checksums,
             &self.options.limits,
             compressors,
+            #[cfg(feature = "encryption")]
+            page_crypto,
             dict_out,
         )?;
         let dictionary_page_size = dict_out.len() as u64;
@@ -2352,7 +2507,15 @@ impl ColumnWriter {
             self.histograms.finish_size_statistics(unencoded_ba)
         };
 
-        let bloom_filter = self.finish_chunk_bloom();
+        let bloom_filter = self.finish_chunk_bloom()?;
+        #[cfg(feature = "encryption")]
+        let row_group_ordinal = if let Some(crypto) = &mut self.crypto {
+            let ord = crypto.active_row_group_ordinal;
+            crypto.next_row_group_ordinal = ord.saturating_add(1);
+            ord
+        } else {
+            0
+        };
 
         let page_locations = if self.chunk_suppress_page_index {
             Vec::new()
@@ -2401,24 +2564,99 @@ impl ColumnWriter {
             unencoded_byte_array_data_bytes,
             column_index_data,
             bloom_filter,
+            #[cfg(feature = "encryption")]
+            row_group_ordinal,
         };
         self.reset_chunk_state();
         Ok(FinishedChunk { meta, buffer })
     }
 
-    fn finish_chunk_bloom(&mut self) -> Option<Vec<u8>> {
-        let bloom = self.bloom.as_mut()?;
+    #[cfg_attr(
+        not(feature = "encryption"),
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "propagates CryptoError when the encryption feature is enabled"
+        )
+    )]
+    fn finish_chunk_bloom(&mut self) -> Result<Option<Vec<u8>>, WriteError> {
+        let Some(bloom) = self.bloom.as_mut() else {
+            return Ok(None);
+        };
+        #[cfg(feature = "encryption")]
+        if let Some(crypto) = &mut self.crypto
+            && let Some(encryptor) = crypto.encryptor.as_ref()
+        {
+            return if bloom.is_deferred() {
+                let Some(dict) = self.dict.as_ref() else {
+                    return Ok(None);
+                };
+                let phys = self.physical_type;
+                let logical = self.logical_type;
+                Ok(bloom.finish_from_dictionary_encrypted(
+                    u64::from(dict.len()),
+                    |b| dict.for_each_entry(|raw| insert_bloom_raw(b, phys, logical, raw)),
+                    encryptor,
+                    &mut crypto.aad_buf,
+                )?)
+            } else {
+                Ok(bloom.finish_encrypted(encryptor, &mut crypto.aad_buf)?)
+            };
+        }
         if bloom.is_deferred() {
-            let dict = self.dict.as_ref()?;
+            let Some(dict) = self.dict.as_ref() else {
+                return Ok(None);
+            };
             let phys = self.physical_type;
             let logical = self.logical_type;
-            bloom.finish_deferred(u64::from(dict.len()), |b| {
+            Ok(bloom.finish_deferred(u64::from(dict.len()), |b| {
                 dict.for_each_entry(|raw| insert_bloom_raw(b, phys, logical, raw));
-            })
+            }))
         } else {
-            bloom.finish()
+            Ok(bloom.finish())
         }
     }
+}
+
+/// Constructs the auxiliary per-column builders (`DictionaryTable`, `StatsAccumulator`,
+/// `BloomFilterBuilder`) from resolved options.
+fn build_column_aux(
+    physical_type: PhysicalType,
+    logical_type: Option<LogicalType>,
+    type_length: Option<u32>,
+    resolved: &ResolvedColumnOptions,
+) -> (
+    Option<DictionaryTable>,
+    StatsAccumulator,
+    Option<BloomFilterBuilder>,
+) {
+    let dict = (resolved.dictionary_enabled && physical_type != PhysicalType::Boolean).then(|| {
+        DictionaryTable::new(
+            physical_type,
+            type_length,
+            resolved.dictionary_page_size_limit,
+            resolved.dictionary_entry_count_limit,
+        )
+    });
+    let stats = StatsAccumulator::new(
+        physical_type,
+        logical_type,
+        type_length,
+        ColumnOrder::TypeDefined,
+        resolved.profile,
+        resolved.statistics_level,
+        resolved.statistics_truncate_length,
+        resolved.column_index_truncate_length,
+        resolved.limits.page_index_size_max(),
+    );
+    // Parquet does not support Bloom filters on `BOOLEAN`.
+    let bloom = (physical_type != PhysicalType::Boolean)
+        .then(|| {
+            resolved
+                .bloom_filter
+                .map(|opts| BloomFilterBuilder::new(opts.fpp(), opts.max_bytes(), opts.ndv()))
+        })
+        .flatten();
+    (dict, stats, bloom)
 }
 
 /// Byte width of one fixed-width value for `BYTE_STREAM_SPLIT`.

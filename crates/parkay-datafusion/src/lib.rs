@@ -66,7 +66,10 @@ pub mod write;
 pub use format::{ParkayFormat, ParkayFormatFactory};
 pub use options::ParkayOptions;
 #[cfg(feature = "encryption")]
-pub use parkay_arrow::{AesKey, CryptoError, FileDecryptionProperties, KeyRetriever};
+pub use parkay_arrow::{
+    AesKey, CipherMode, ColumnEncryptionProperties, CryptoError, FileDecryptionProperties,
+    FileEncryptionProperties, KeyRetriever,
+};
 #[cfg(feature = "encryption")]
 pub use read::ParkayEncryptionFactory;
 pub use read::{
