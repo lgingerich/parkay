@@ -1681,7 +1681,7 @@ fn malformed_encoding_stats_fail_only_the_requests_that_read_them() {
     invalid(page_encoding_stats(4, 0, 1), 1);
     invalid(page_encoding_stats(-1, 0, 1), 1);
     invalid(page_encoding_stats(0, 1, 1), 2);
-    invalid(page_encoding_stats(0, 11, 1), 2);
+    invalid(page_encoding_stats(0, 12, 1), 2);
     invalid(page_encoding_stats(0, -1, 1), 2);
     invalid(page_encoding_stats(0, 0, -1), 3);
     // The same holds for an entry that does not describe data pages.
@@ -1777,7 +1777,7 @@ fn invalid_chunk_values_are_rejected() {
             codes.into_iter().map(Value::I32).collect(),
         )
     };
-    for bad in [vec![1], vec![11], vec![-1], vec![0, 64]] {
+    for bad in [vec![1], vec![12], vec![-1], vec![0, 64]] {
         invalid(with_field(column_metadata(4, 1), 2, encodings(bad)), 2);
     }
     let strings = Value::List(ElementType::Binary, vec![text("PLAIN")]);

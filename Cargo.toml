@@ -50,6 +50,7 @@ datafusion-physical-expr-adapter = "56.0.0"
 datafusion-physical-plan = { version = "56.0.0", default-features = false }
 datafusion-pruning = "56.0.0"
 datafusion-session = { version = "56.0.0", default-features = false }
+frse = { git = "https://github.com/lgingerich/frse.git", branch = "main" }
 futures-core = "0.3.31"
 futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
 object_store = { version = "0.14.2", default-features = false }

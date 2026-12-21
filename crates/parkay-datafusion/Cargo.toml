@@ -22,6 +22,7 @@ lz4 = ["parkay-arrow/lz4"]
 zstd = ["parkay-arrow/zstd"]
 lzo = ["parkay-arrow/lzo"]
 encryption = ["parkay/encryption", "parkay-arrow/encryption"]
+frse = ["parkay/frse", "parkay-arrow/frse"]
 
 [dependencies]
 arrow-array = { workspace = true }
@@ -48,6 +49,7 @@ tokio = { workspace = true }
 
 [dev-dependencies]
 datafusion = { workspace = true }
+frse = { workspace = true }
 parquet = { workspace = true, features = ["arrow"] }
 tempfile = { workspace = true }
 

@@ -28,15 +28,15 @@ const DELTA_LENGTH_OFFSET_BLOCK_COUNT: usize = 1024;
 #[derive(Debug)]
 pub(in crate::column) struct ByteArrayOutput<'a> {
     /// All the room left for value bytes.
-    pub(super) values: &'a mut [u8],
+    pub(in crate::column) values: &'a mut [u8],
     /// Four bytes a value to decode: its ending offset, a 32-bit little-endian integer.
     pub(in crate::column) offsets: &'a mut [u8],
     /// The offset the first byte of `values` has.
-    pub(super) base_offset: u32,
+    pub(in crate::column) base_offset: u32,
 }
 
-/// Outcome of decoding byte arrays (PLAIN, `DELTA_LENGTH_BYTE_ARRAY`, or
-/// `DELTA_BYTE_ARRAY`) into a [`ByteArrayOutput`].
+/// Outcome of decoding byte arrays (PLAIN, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`,
+/// or `FRSE`) into a [`ByteArrayOutput`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::column) struct ByteArrayDecoded {
     /// Values written into the output's offsets.
@@ -49,7 +49,7 @@ pub(in crate::column) struct ByteArrayDecoded {
     /// When decoding stopped early because the next value did not fit in the output's
     /// values, that value's byte length (`> values.len() - dst_written`). `None` when
     /// every requested value was decoded.
-    pub(super) next_value_size: Option<u32>,
+    pub(in crate::column) next_value_size: Option<u32>,
 }
 
 /// Checks the buffers a byte-array decoder is handed, and returns the values it decodes:

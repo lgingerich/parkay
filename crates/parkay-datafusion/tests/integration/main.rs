@@ -3,6 +3,8 @@
 #[cfg(test)]
 mod differential;
 #[cfg(test)]
+mod frse;
+#[cfg(test)]
 mod io_contracts;
 #[cfg(test)]
 mod plan_and_metrics;

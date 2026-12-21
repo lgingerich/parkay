@@ -91,6 +91,8 @@ pub(in crate::column) struct FilterContext<'a> {
     pub(in crate::column) dict_match_bits: &'a [u64],
     pub(in crate::column) predicate: &'a PreparedPredicate<'a>,
     pub(in crate::column) in_scratch: &'a InScratch,
+    #[cfg(feature = "frse")]
+    pub(in crate::column) frse_in_needles: &'a [&'a [u8]],
 }
 
 /// Page-invariant encoded evaluator bundled across nullable blocks.
@@ -268,6 +270,20 @@ impl ActivePage {
             bytes: body.values,
             stored_form: plan.stored_form,
             entry_count: page_entry_count,
+        };
+        #[cfg(feature = "frse")]
+        let mut frse_in_buf: Vec<&[u8]> = Vec::new();
+        #[cfg(feature = "frse")]
+        let context = if matches!(ready.values, ValuesState::Frse(_))
+            && let EncodedFilter::Bytes(bytes_pred) = context.filter
+        {
+            bytes_pred.collect_frse_in_needles(&mut frse_in_buf);
+            FilterContext {
+                frse_in_needles: &frse_in_buf,
+                ..context
+            }
+        } else {
+            context
         };
         match ready.levels {
             PageLevels::AllNull { .. } => {

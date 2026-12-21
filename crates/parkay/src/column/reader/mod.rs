@@ -390,6 +390,9 @@ struct PageScratch {
     /// Reusable scratch buffer for sorting unsorted ALP exception positions (empty unless
     /// an unsorted ALP vector is read in partial batches).
     alp_unsorted_scratch: Vec<u32>,
+    /// Reusable scratch buffers for FRSE decoding and compressed-domain filtering.
+    #[cfg(feature = "frse")]
+    frse_scratch: crate::column::page::FrseScratch,
     #[cfg(feature = "encryption")]
     decryptor: Option<ColumnDecryptor>,
     #[cfg(feature = "encryption")]
@@ -418,6 +421,8 @@ impl PageScratch {
                 dense_staging: &mut self.dense_staging,
                 index_buf: &mut self.index_buf,
                 alp_unsorted_scratch: &mut self.alp_unsorted_scratch,
+                #[cfg(feature = "frse")]
+                frse_scratch: &mut self.frse_scratch,
             },
             #[cfg(feature = "encryption")]
             decryptor: self.decryptor.as_ref(),
@@ -510,6 +515,10 @@ impl ReaderStorage {
         trim_vec_bytes(&mut self.dict_match_bits, STAGING_RETENTION_CAP_BYTES);
         #[cfg(feature = "encryption")]
         trim_vec_bytes(&mut self.page.decrypt_buf, SCRATCH_RETENTION_CAP_BYTES);
+        #[cfg(feature = "frse")]
+        self.page
+            .frse_scratch
+            .trim(SCRATCH_RETENTION_CAP_BYTES, STAGING_RETENTION_CAP_BYTES);
     }
 
     /// Decodes up to `budget.rows` entries of `page` into `self.compact_scratch`.

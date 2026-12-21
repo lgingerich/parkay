@@ -16,6 +16,8 @@ use super::chunk::CompareOrder;
 use super::layout::StoredForm;
 use super::layout::convert::{convert_decimal_at_128, convert_decimal_at_256, int96_nanoseconds};
 use super::layout::dictionary::DictionaryBuffer;
+#[cfg(feature = "frse")]
+use crate::encoding::frse_codec::FrseFilterOp;
 use crate::encoding::{
     NumericCompareOp, ScalarCompareOp, ValueWidth, WIDTH_EIGHT, WIDTH_FOUR, WIDTH_ONE,
     WIDTH_SIXTEEN, WIDTH_THIRTY_TWO, WIDTH_TWO,
@@ -286,6 +288,10 @@ const fn to_scalar_compare_op<T: Copy>(op: CompareOp<T>) -> Option<ScalarCompare
     }
 }
 
+/// Stack capacity for inline FRSE `IN` needle lists before using page-hoisted storage.
+#[cfg(feature = "frse")]
+const FRSE_IN_STACK_CAP: usize = 16;
+
 /// Typed byte-slice predicate extracted from a [`PreparedPredicate`] for zero-copy
 /// `BYTE_ARRAY` pushdown (`PLAIN`, `DELTA_LENGTH_BYTE_ARRAY`, and `DELTA_BYTE_ARRAY`).
 #[derive(Debug, Clone, Copy)]
@@ -307,6 +313,134 @@ impl<'a> BytesPredicate<'a> {
                 ignore_ascii_case: false,
             } => Some(needle),
             _ => None,
+        }
+    }
+
+    /// Returns `true` when `self` has identical semantics under `frse::PageFilter` and
+    /// Parkay's materialized byte-slice evaluator.
+    ///
+    /// Rejects `LIKE` patterns where an unescaped `%` wildcard is followed by a UTF-8
+    /// continuation byte (`0x80..=0xBF`): Parkay advances `%` on UTF-8 character
+    /// boundaries, whereas `frse::PageFilter::like` folds `%<suffix>` to raw-byte suffix
+    /// matching.
+    #[cfg(feature = "frse")]
+    pub(in crate::column) fn supports_frse_pushdown(self) -> bool {
+        match self.0 {
+            BytesCompare::Like { pattern, .. } => {
+                let mut idx = 0_usize;
+                while idx < pattern.len() {
+                    if pattern[idx] == b'\\' {
+                        idx += 2;
+                        continue;
+                    }
+                    if pattern[idx] == b'%' {
+                        let mut next_idx = idx + 1;
+                        while next_idx < pattern.len() && pattern[next_idx] == b'%' {
+                            next_idx += 1;
+                        }
+                        if next_idx < pattern.len() {
+                            let next_byte =
+                                if pattern[next_idx] == b'\\' && next_idx + 1 < pattern.len() {
+                                    pattern[next_idx + 1]
+                                } else {
+                                    pattern[next_idx]
+                                };
+                            if (next_byte & 0xC0) == 0x80 {
+                                return false;
+                            }
+                        }
+                        idx = next_idx;
+                    } else {
+                        idx += 1;
+                    }
+                }
+                true
+            }
+            _ => true,
+        }
+    }
+
+    /// Populates `dst` with borrowed byte slices once per page when `self` is `In(values)`
+    /// with more than [`FRSE_IN_STACK_CAP`] entries, avoiding per-block heap
+    /// allocations during nullable FRSE evaluation.
+    #[cfg(feature = "frse")]
+    pub(in crate::column) fn collect_frse_in_needles(self, dst: &mut Vec<&'a [u8]>) {
+        if let BytesCompare::In(values) = self.0
+            && values.len() > FRSE_IN_STACK_CAP
+        {
+            dst.clear();
+            dst.reserve(values.len());
+            for val in values {
+                if let Value::ByteArray(bytes) | Value::FixedLenByteArray(bytes) = *val {
+                    dst.push(bytes);
+                }
+            }
+        }
+    }
+
+    /// Invokes `run` with the equivalent Layer 2 [`FrseFilterOp`] for compressed-domain
+    /// FRSE page evaluation.
+    #[cfg(feature = "frse")]
+    pub(in crate::column) fn with_frse_filter_op<R>(
+        self,
+        precollected_in: &[&[u8]],
+        run: impl FnOnce(FrseFilterOp<'_>) -> R,
+    ) -> R {
+        match self.0 {
+            BytesCompare::Eq(v) => run(FrseFilterOp::Eq(v)),
+            BytesCompare::NotEq(v) => run(FrseFilterOp::NotEq(v)),
+            BytesCompare::Lt(v) => run(FrseFilterOp::Lt(v)),
+            BytesCompare::LtEq(v) => run(FrseFilterOp::LtEq(v)),
+            BytesCompare::Gt(v) => run(FrseFilterOp::Gt(v)),
+            BytesCompare::GtEq(v) => run(FrseFilterOp::GtEq(v)),
+            BytesCompare::Between { low, high } => run(FrseFilterOp::Between { low, high }),
+            BytesCompare::In(values) => {
+                if values.len() <= FRSE_IN_STACK_CAP {
+                    let mut buf: [&[u8]; FRSE_IN_STACK_CAP] = [&[]; FRSE_IN_STACK_CAP];
+                    let mut count = 0_usize;
+                    for val in values {
+                        if let Value::ByteArray(bytes) | Value::FixedLenByteArray(bytes) = *val {
+                            buf[count] = bytes;
+                            count += 1;
+                        }
+                    }
+                    run(FrseFilterOp::In(&buf[..count]))
+                } else {
+                    debug_assert_ne!(precollected_in.len(), 0);
+                    run(FrseFilterOp::In(precollected_in))
+                }
+            }
+            BytesCompare::StartsWith {
+                prefix,
+                ignore_ascii_case,
+            } => run(FrseFilterOp::StartsWith {
+                prefix,
+                ignore_ascii_case,
+            }),
+            BytesCompare::EndsWith {
+                suffix,
+                ignore_ascii_case,
+            } => run(FrseFilterOp::EndsWith {
+                suffix,
+                ignore_ascii_case,
+            }),
+            BytesCompare::Contains {
+                needle,
+                ignore_ascii_case,
+            } => run(FrseFilterOp::Contains {
+                needle,
+                ignore_ascii_case,
+            }),
+            BytesCompare::Like {
+                pattern,
+                ignore_ascii_case,
+            } => run(FrseFilterOp::Like {
+                pattern,
+                ignore_ascii_case,
+            }),
+            BytesCompare::EqIgnoreAsciiCase(v) => run(FrseFilterOp::EqIgnoreAsciiCase(v)),
+            BytesCompare::NotEqIgnoreAsciiCase(v) => run(FrseFilterOp::NotEqIgnoreAsciiCase(v)),
+            BytesCompare::InIgnoreAsciiCase(values) => run(FrseFilterOp::InIgnoreAsciiCase(values)),
         }
     }
 }
