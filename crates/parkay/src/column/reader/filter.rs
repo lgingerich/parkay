@@ -311,6 +311,8 @@ impl ActiveChunk {
                     dict_match_bits: &ctx.storage.dict_match_bits,
                     predicate: prepared,
                     in_scratch: &ctx.storage.in_scratch,
+                    #[cfg(feature = "frse")]
+                    frse_in_needles: &[],
                 };
                 let mut buffers = ctx.storage.page.buffers(ctx.codecs);
                 let stop = page.eval_encoded(
@@ -687,9 +689,10 @@ fn resolve_non_dictionary_filter<'a>(
             | DeltaByteArrayValues::Fixed(_),
         ) => prepared.as_bytes_predicate().map(EncodedFilter::Bytes),
         #[cfg(feature = "frse")]
-        PageEncoding::Frse { validate_utf8 } if !validate_utf8 => {
-            prepared.as_bytes_predicate().map(EncodedFilter::Bytes)
-        }
+        PageEncoding::Frse { validate_utf8 } if !validate_utf8 => prepared
+            .as_bytes_predicate()
+            .filter(|pred| pred.supports_frse_pushdown())
+            .map(EncodedFilter::Bytes),
         #[cfg(feature = "frse")]
         PageEncoding::Frse { .. } => None,
         PageEncoding::Dictionary(_)

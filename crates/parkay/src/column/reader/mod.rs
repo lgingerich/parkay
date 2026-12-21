@@ -515,6 +515,10 @@ impl ReaderStorage {
         trim_vec_bytes(&mut self.dict_match_bits, STAGING_RETENTION_CAP_BYTES);
         #[cfg(feature = "encryption")]
         trim_vec_bytes(&mut self.page.decrypt_buf, SCRATCH_RETENTION_CAP_BYTES);
+        #[cfg(feature = "frse")]
+        self.page
+            .frse_scratch
+            .trim(SCRATCH_RETENTION_CAP_BYTES, STAGING_RETENTION_CAP_BYTES);
     }
 
     /// Decodes up to `budget.rows` entries of `page` into `self.compact_scratch`.

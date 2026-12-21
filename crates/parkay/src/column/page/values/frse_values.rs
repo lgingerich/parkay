@@ -56,11 +56,12 @@ impl FrseCursor {
         &mut self,
         section: &[u8],
         bytes_pred: BytesPredicate<'_>,
+        precollected_in: &[&[u8]],
         scratch: &mut FrseScratch,
         selection: &mut RowSelectionMut<'_>,
     ) -> Result<(), PageReadError> {
         let count = selection.row_count();
-        bytes_pred.with_frse_filter_op(|op| {
+        bytes_pred.with_frse_filter_op(precollected_in, |op| {
             self.decoder
                 .eval(section, op, selection.bits_mut(), count, scratch)
         })?;

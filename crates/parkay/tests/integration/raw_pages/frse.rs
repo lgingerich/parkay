@@ -509,6 +509,112 @@ fn frse_rejects_corrupt_and_non_byte_array_pages() {
             },
         }
     ));
+
+    // FRSE block with internal FRSE nulls is rejected (Parquet encodes nulls in
+    // definition levels, never inside the FRSE values payload).
+    let nullable_frse = frse::FrseCodec::default()
+        .encode_with(
+            frse::EncodeInput::slices(&[b"a".as_slice(), b"", b"c"]).with_validity(&[0b101]),
+        )
+        .expect("nullable frse encode")
+        .as_bytes()
+        .to_vec();
+    let internal_null_page = frse_v2_page(3, 0, &[], &nullable_frse);
+    let null_err = read_all_offsets32(&internal_null_page, 3, false, false, 3).unwrap_err();
+    assert!(matches!(
+        null_err,
+        ReadError::Page {
+            offset: CHUNK_OFFSET,
+            source: PageReadError::Frse(parkay::errors::FrseError::CorruptBlock),
+        }
+    ));
+}
+
+#[cfg(feature = "frse")]
+#[test]
+fn frse_multi_page_unaligned_selection_pushdown_matches_materialized() {
+    // Page 0 has 100 rows (100 % 8 == 4), so Page 1 starts at an unaligned bit offset
+    // (bit_offset = 100) in the chunk selection bitmap. Page 1 has 100 rows (> 60),
+    // exercising full 64-bit word reads across unaligned byte boundaries.
+    let page0_strings: Vec<String> = (0..100).map(|i| format!("row-{i:04}")).collect();
+    let page1_strings: Vec<String> = (100..200)
+        .map(|i| {
+            if i % 2 == 0 {
+                "target-match".to_owned()
+            } else {
+                format!("row-{i:04}")
+            }
+        })
+        .collect();
+    let p0_slices: Vec<&[u8]> = page0_strings.iter().map(String::as_bytes).collect();
+    let p1_slices: Vec<&[u8]> = page1_strings.iter().map(String::as_bytes).collect();
+    let p0 = frse_v2_page(100, 0, &[], &encode_frse_block(&p0_slices));
+    let p1 = frse_v2_page(100, 0, &[], &encode_frse_block(&p1_slices));
+    let mut chunk_pages = Vec::with_capacity(p0.len() + p1.len());
+    chunk_pages.extend_from_slice(&p0);
+    chunk_pages.extend_from_slice(&p1);
+
+    let all_ones = vec![0xFF_u8; 200_usize.div_ceil(8)];
+    let predicates = [
+        Predicate::Eq(Value::ByteArray(b"target-match")),
+        Predicate::StartsWith {
+            prefix: b"target-",
+            ignore_ascii_case: false,
+        },
+    ];
+    assert_frse_pushdown_matches_materialized(&chunk_pages, 200, false, &all_ones, &predicates);
+}
+
+#[cfg(feature = "frse")]
+#[test]
+fn frse_like_utf8_continuation_after_wildcard_matches_materialized() {
+    // Parkay's LIKE advances `%` on UTF-8 char boundaries (`b"\xC2\x80" LIKE b"%\x80"` is
+    // false), so FRSE pushdown must fall back to materialized evaluation for patterns
+    // where `%` is followed by a UTF-8 continuation byte (`0x80..=0xBF`).
+    let values: Vec<&[u8]> = vec![b"\xC2\x80", b"prefix\xC2\x80", b"\x80", b"ascii"];
+    let payload = encode_frse_block(&values);
+    let page = frse_v2_page(4, 0, &[], &payload);
+    let all_ones = [0x0F_u8];
+    let predicates = [
+        Predicate::Like {
+            pattern: b"%\x80",
+            ignore_ascii_case: false,
+        },
+        Predicate::Like {
+            pattern: b"%\x80",
+            ignore_ascii_case: true,
+        },
+        Predicate::Like {
+            pattern: b"%%\x80%",
+            ignore_ascii_case: false,
+        },
+    ];
+    assert_frse_pushdown_matches_materialized(&page, 4, false, &all_ones, &predicates);
+}
+
+#[cfg(feature = "frse")]
+#[test]
+fn frse_nullable_large_in_list_matches_materialized() {
+    // > 16 IN needles across a multi-block nullable page (> 1,024 rows) exercises the
+    // page-hoisted IN needle buffer across multiple nullable blocks.
+    let strings: Vec<String> = (0..1_200).map(|i| format!("key-{:03}", i % 40)).collect();
+    let slices: Vec<&[u8]> = strings.iter().map(String::as_bytes).collect();
+    let payload = encode_frse_block(&slices);
+
+    let row_count = 1_500_u32;
+    let validity: Vec<bool> = (0..row_count).map(|i| i % 5 != 0).collect();
+    assert_eq!(validity.iter().filter(|&&v| v).count(), 1_200);
+    let def_levels = encode_rle_def_levels_bool(&validity);
+    let null_page = frse_v2_page(1_500, 300, &def_levels, &payload);
+
+    let needle_strings: Vec<String> = (0..24).map(|i| format!("key-{i:03}")).collect();
+    let in_vals: Vec<Value<'_>> = needle_strings
+        .iter()
+        .map(|s| Value::ByteArray(s.as_bytes()))
+        .collect();
+    let all_ones = vec![0xFF_u8; (row_count as usize).div_ceil(8)];
+    let predicates = [Predicate::In(&in_vals)];
+    assert_frse_pushdown_matches_materialized(&null_page, row_count, true, &all_ones, &predicates);
 }
 
 #[cfg(not(feature = "frse"))]

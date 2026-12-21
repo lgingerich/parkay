@@ -347,9 +347,13 @@ impl ValuesState {
                 )
             }
             #[cfg(feature = "frse")]
-            (Self::Frse(cursor), EncodedFilter::Bytes(bytes_pred)) => {
-                cursor.eval_byte_arrays(page.bytes, bytes_pred, buffers.frse_scratch, selection)
-            }
+            (Self::Frse(cursor), EncodedFilter::Bytes(bytes_pred)) => cursor.eval_byte_arrays(
+                page.bytes,
+                bytes_pred,
+                context.frse_in_needles,
+                buffers.frse_scratch,
+                selection,
+            ),
             _ => {
                 debug_assert!(
                     false,

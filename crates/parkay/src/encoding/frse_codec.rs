@@ -21,6 +21,26 @@ pub(crate) struct FrseScratch {
     out_words: Vec<u64>,
 }
 
+impl FrseScratch {
+    /// Shrinks oversized scratch buffers back to their retention caps when starting a new
+    /// column chunk.
+    pub(crate) fn trim(&mut self, data_cap_bytes: usize, staging_cap_bytes: usize) {
+        trim_vec_cap(&mut self.data, data_cap_bytes);
+        trim_vec_cap(&mut self.offsets, staging_cap_bytes);
+        trim_vec_cap(&mut self.sel_words, staging_cap_bytes);
+        trim_vec_cap(&mut self.out_words, staging_cap_bytes);
+    }
+}
+
+#[inline]
+fn trim_vec_cap<T>(vec: &mut Vec<T>, cap_bytes: usize) {
+    let cap_elems = cap_bytes / size_of::<T>();
+    if vec.capacity() > cap_elems.saturating_mul(2) {
+        vec.truncate(cap_elems);
+        vec.shrink_to(cap_elems);
+    }
+}
+
 /// Outcome of decoding a range of FRSE values into a caller's Arrow-layout byte and offset
 /// buffers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,37 +108,38 @@ pub(crate) struct FrseDecoder {
     offset: u32,
     /// Total uncompressed bytes of all values in this FRSE block.
     total_raw_bytes: u64,
-    /// `true` when the page values section was empty (0 bytes, 0 values).
-    is_empty_section: bool,
 }
 
-const _: () = assert!(size_of::<FrseDecoder>() <= 24);
+const _: () = assert!(size_of::<FrseDecoder>() <= 16);
 
 impl FrseDecoder {
-    /// Opens an `FRSE` values section in O(1) time and validates its compact header and
-    /// section directory.
+    /// Opens an `FRSE` values section and validates its header, section directory, and
+    /// internal invariants against untrusted input.
     ///
     /// An empty `section` holds zero values (an all-null page may store an empty values
     /// section).
     ///
     /// # Errors
     ///
-    /// Returns [`FrseError`] if the FRSE header or section directory is malformed.
+    /// Returns [`FrseError`] if the FRSE block is malformed or contains internal FRSE
+    /// nulls (Parquet encodes nulls in definition levels, never inside the FRSE payload).
     pub(crate) fn new(section: &[u8]) -> Result<Self, FrseError> {
         if section.is_empty() {
             return Ok(Self {
                 value_count: 0,
                 offset: 0,
                 total_raw_bytes: 0,
-                is_empty_section: true,
             });
         }
-        let page = FrsePage::open_trusted(section).map_err(map_frse_error)?;
+        let page =
+            FrsePage::open(section, &frse::DecodeOptions::default()).map_err(map_frse_error)?;
+        if page.has_nulls() {
+            return Err(FrseError::CorruptBlock);
+        }
         Ok(Self {
             value_count: page.row_count(),
             offset: 0,
             total_raw_bytes: u64::from(page.total_raw_bytes()),
-            is_empty_section: false,
         })
     }
 
@@ -176,7 +197,7 @@ impl FrseDecoder {
         section: &[u8],
         scratch: &mut FrseScratch,
     ) -> Result<u64, FrseError> {
-        if self.offset == self.value_count || self.is_empty_section {
+        if self.offset == self.value_count {
             return Ok(0);
         }
         if self.offset == 0 {
@@ -352,7 +373,13 @@ impl FrseDecoder {
         let mut bit = 0_usize;
         while bit < count_usize {
             let take = (count_usize - bit).min(64);
-            let raw = bits_at(sel_bytes, sel_bit_offset + bit);
+            let bit_pos = sel_bit_offset + bit;
+            let mut raw = bits_at(sel_bytes, bit_pos);
+            let shift = bit_pos & 7;
+            if shift != 0 && take > 64 - shift {
+                let next_byte = sel_bytes.get((bit_pos >> 3) + 8).copied().unwrap_or(0);
+                raw |= u64::from(next_byte) << (64 - shift);
+            }
             let mask = if take == 64 {
                 u64::MAX
             } else {
