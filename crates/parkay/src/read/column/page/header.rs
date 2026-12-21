@@ -42,6 +42,9 @@ pub(in crate::read::column) enum PageEncoding {
     /// `RLE` `BOOLEAN` values: a 4-byte little-endian length, then an RLE/bit-packed
     /// hybrid stream of bit width 1.
     RleBoolean,
+    /// `FRSE` `BYTE_ARRAY` values: a self-contained framed residual string encoding block.
+    #[cfg(feature = "frse")]
+    Frse { validate_utf8: bool },
 }
 
 /// How a page's body is laid out on disk: its version. Whether it has levels, and how
@@ -342,6 +345,17 @@ const fn page_encoding(encoding: Encoding, plan: ChunkPlan) -> Result<PageEncodi
             | TypeEncodings::DeltaByteArray
             | TypeEncodings::None => None,
         },
+        #[cfg(feature = "frse")]
+        Encoding::Frse => match plan.values_decode {
+            ValuesDecode::ByteArray { validate_utf8, .. } => {
+                Some(PageEncoding::Frse { validate_utf8 })
+            }
+            ValuesDecode::Fixed(_) | ValuesDecode::Converted(_) | ValuesDecode::Bits => None,
+        },
+        #[cfg(not(feature = "frse"))]
+        Encoding::Frse => {
+            return Err(PageReadError::Unsupported(Unsupported::Encoding(encoding)));
+        }
         Encoding::BitPacked => {
             return Err(PageReadError::Unsupported(Unsupported::Encoding(encoding)));
         }
@@ -425,6 +439,8 @@ pub(super) fn check_values_size(
         | PageEncoding::DeltaByteArray(_)
         | PageEncoding::Alp(_)
         | PageEncoding::RleBoolean => return Ok(()),
+        #[cfg(feature = "frse")]
+        PageEncoding::Frse { .. } => return Ok(()),
         PageEncoding::Plain | PageEncoding::ByteStreamSplit(_) => {}
     }
     match (page_values, stored_form) {

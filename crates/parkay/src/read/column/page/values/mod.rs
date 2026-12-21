@@ -8,10 +8,14 @@
 
 mod alp;
 mod delta;
+#[cfg(feature = "frse")]
+mod frse_values;
 mod plain;
 mod rle_boolean;
 mod split;
 
+#[cfg(feature = "frse")]
+pub(in crate::read::column) use crate::encoding::frse_codec::FrseScratch;
 pub(in crate::read::column) use delta::{
     DeltaByteArrayState, DeltaByteArrayValues, DeltaLengthValues, DeltaValues,
 };
@@ -33,6 +37,8 @@ use crate::read::column::layout::{
 use crate::read::column::selection::RowSelectionMut;
 use alp::AlpCursor;
 use delta::{DeltaCursor, DeltaLengthCursor};
+#[cfg(feature = "frse")]
+use frse_values::FrseCursor;
 use rle_boolean::RleBooleanCursor;
 use split::SplitCursor;
 
@@ -68,6 +74,9 @@ pub(super) enum ValuesState {
     Alp(AlpCursor),
     /// `RLE` `BOOLEAN` values: the stream's decoder.
     RleBoolean(RleBooleanCursor),
+    /// `FRSE` `BYTE_ARRAY` values: the block's cursor.
+    #[cfg(feature = "frse")]
+    Frse(FrseCursor),
 }
 
 /// Page-invariant value-section metadata passed alongside [`ValuesState`] during
@@ -93,6 +102,9 @@ pub(in crate::read::column) struct ValuesBuffers<'a> {
     pub(in crate::read::column) index_buf: &'a mut Option<Box<IndexBuf>>,
     /// Reusable scratch buffer for sorting unsorted ALP exception positions.
     pub(in crate::read::column) alp_unsorted_scratch: &'a mut Vec<u32>,
+    /// Reusable scratch buffers for FRSE decoding and compressed-domain filtering.
+    #[cfg(feature = "frse")]
+    pub(in crate::read::column) frse_scratch: &'a mut FrseScratch,
 }
 
 impl ValuesState {
@@ -150,6 +162,12 @@ impl ValuesState {
             PageEncoding::RleBoolean => {
                 let rle = RleBooleanCursor::begin(values, page_values, page_entry_count)?;
                 Ok(Self::RleBoolean(rle))
+            }
+            #[cfg(feature = "frse")]
+            PageEncoding::Frse { validate_utf8 } => {
+                let cursor =
+                    FrseCursor::begin(values, validate_utf8, page_values, page_entry_count)?;
+                Ok(Self::Frse(cursor))
             }
         }
     }
@@ -231,6 +249,10 @@ impl ValuesState {
                 buffers.alp_unsorted_scratch,
             ),
             Self::RleBoolean(rle) => rle.decode_step(values, slot_validity, target),
+            #[cfg(feature = "frse")]
+            Self::Frse(cursor) => {
+                cursor.decode_step(values, slot_validity, target, buffers.frse_scratch)
+            }
         }
     }
 
@@ -324,6 +346,14 @@ impl ValuesState {
                     selection,
                 )
             }
+            #[cfg(feature = "frse")]
+            (Self::Frse(cursor), EncodedFilter::Bytes(bytes_pred)) => cursor.eval_byte_arrays(
+                page.bytes,
+                bytes_pred,
+                context.frse_in_needles,
+                buffers.frse_scratch,
+                selection,
+            ),
             _ => {
                 debug_assert!(
                     false,
@@ -356,6 +386,8 @@ impl ValuesState {
             }
             Self::Alp(alp) => alp.skip(values, value_count),
             Self::RleBoolean(rle) => rle.skip(values, value_count),
+            #[cfg(feature = "frse")]
+            Self::Frse(cursor) => cursor.skip(value_count),
         }
     }
 
@@ -380,6 +412,8 @@ impl ValuesState {
             Self::DeltaByteArray(_) => delta_byte_array.check_page_end(values, page_entry_count),
             Self::Alp(alp) => alp.check_page_end(values, page_entry_count),
             Self::RleBoolean(rle) => rle.check_page_end(values, page_entry_count),
+            #[cfg(feature = "frse")]
+            Self::Frse(cursor) => cursor.check_page_end(),
         }
     }
 }

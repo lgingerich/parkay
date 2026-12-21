@@ -40,14 +40,15 @@ struct CrateSpec {
 }
 
 /// External crates confined to particular layers in `parkay`: Arrow-specific validation
-/// belongs in Layer 3, and cryptographic backends belong in Layer 1 `crypto/`.
-const PARKAY_GATED_CRATES: &[&str] = &["simdutf8", "aes", "aes_gcm", "ctr"];
+/// belongs in Layer 3, cryptographic backends belong in Layer 1 `crypto/`, and `frse`
+/// belongs in Layer 2 `encoding::frse_codec`.
+const PARKAY_GATED_CRATES: &[&str] = &["simdutf8", "aes", "aes_gcm", "ctr", "frse"];
 
 /// Allowed imports for every Layer 2 encoding: wire-level vocabulary, primitives, encoding
 /// errors, and the small helpers in `encoding/mod.rs`.
 const ENCODING_BASE: &[&str] = &[
     "types::**",
-    "errors::{RleError, DeltaError, DeltaByteArrayError, AlpError}",
+    "errors::{RleError, DeltaError, DeltaByteArrayError, AlpError, FrseError}",
     "primitives::**",
     "encoding::*",
 ];
@@ -173,6 +174,12 @@ const RULES: &[Rule] = &[
         isolate_children: false,
         allow: &[ENCODING_BASE, ENCODING_DELTA_LENGTHS],
         gated: &[],
+    },
+    Rule {
+        unit: "encoding::frse_codec",
+        isolate_children: false,
+        allow: &[ENCODING_BASE],
+        gated: &["frse"],
     },
     // Layer 3 (Read): public sans-I/O reading subsystems (acyclic: metadata -> pruning -> column).
     Rule {

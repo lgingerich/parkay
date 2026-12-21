@@ -4,7 +4,7 @@ use std::fmt;
 
 use thiserror::Error;
 
-use super::encoding::{AlpError, DeltaByteArrayError, DeltaError, RleError};
+use super::encoding::{AlpError, DeltaByteArrayError, DeltaError, FrseError, RleError};
 use super::page::PageError;
 use crate::types::{CompressionCodec, Encoding, LogicalType, PhysicalType};
 
@@ -127,6 +127,10 @@ pub enum PageReadError {
     /// the page's.
     #[error(transparent)]
     Alp(#[from] AlpError),
+    /// A page's `FRSE` values section is malformed, or its row count disagrees with the
+    /// page's.
+    #[error(transparent)]
+    Frse(#[from] FrseError),
     /// A `BYTE_ARRAY` page contains invalid UTF-8 when
     /// [`ReadOptions::validate_utf8`](crate::read::column::ReadOptions::validate_utf8) is enabled.
     #[error("contains invalid UTF-8")]

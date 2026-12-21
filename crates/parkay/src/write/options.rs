@@ -313,89 +313,112 @@ impl ResolvedColumnOptions {
             });
         }
         if let EncodingPolicy::Explicit(enc) = self.encoding {
-            match enc {
-                Encoding::Plain => {}
-                Encoding::PlainDictionary | Encoding::RleDictionary => {
-                    return Err(WriteError::UnsupportedEncoding {
-                        encoding: enc,
-                        physical_type,
-                        detail: "dictionary encoding is controlled via dictionary_enabled",
-                    });
-                }
-                Encoding::BitPacked => {
-                    return Err(WriteError::UnsupportedEncoding {
-                        encoding: enc,
-                        physical_type,
-                        detail: "deprecated BIT_PACKED encoding is not written",
-                    });
-                }
-                Encoding::Rle => {
-                    if physical_type != PhysicalType::Boolean {
-                        return Err(WriteError::UnsupportedEncoding {
-                            encoding: enc,
-                            physical_type,
-                            detail: "RLE value encoding is only valid for BOOLEAN",
-                        });
-                    }
-                }
-                Encoding::DeltaBinaryPacked => {
-                    if !matches!(physical_type, PhysicalType::Int32 | PhysicalType::Int64) {
-                        return Err(WriteError::UnsupportedEncoding {
-                            encoding: enc,
-                            physical_type,
-                            detail: "DELTA_BINARY_PACKED is only valid for INT32 and INT64",
-                        });
-                    }
-                }
-                Encoding::DeltaLengthByteArray => {
-                    if physical_type != PhysicalType::ByteArray {
-                        return Err(WriteError::UnsupportedEncoding {
-                            encoding: enc,
-                            physical_type,
-                            detail: "DELTA_LENGTH_BYTE_ARRAY is only valid for BYTE_ARRAY",
-                        });
-                    }
-                }
-                Encoding::DeltaByteArray => {
-                    if !matches!(
-                        physical_type,
-                        PhysicalType::ByteArray | PhysicalType::FixedLenByteArray
-                    ) {
-                        return Err(WriteError::UnsupportedEncoding {
-                            encoding: enc,
-                            physical_type,
-                            detail: "DELTA_BYTE_ARRAY is only valid for BYTE_ARRAY and FIXED_LEN_BYTE_ARRAY",
-                        });
-                    }
-                }
-                Encoding::ByteStreamSplit => {
-                    if !matches!(
-                        physical_type,
-                        PhysicalType::Int32
-                            | PhysicalType::Int64
-                            | PhysicalType::Float
-                            | PhysicalType::Double
-                            | PhysicalType::FixedLenByteArray
-                    ) {
-                        return Err(WriteError::UnsupportedEncoding {
-                            encoding: enc,
-                            physical_type,
-                            detail: "BYTE_STREAM_SPLIT is not valid for BOOLEAN, INT96, or BYTE_ARRAY",
-                        });
-                    }
-                }
-                Encoding::Alp => {
-                    if !matches!(physical_type, PhysicalType::Float | PhysicalType::Double) {
-                        return Err(WriteError::UnsupportedEncoding {
-                            encoding: enc,
-                            physical_type,
-                            detail: "ALP is only valid for FLOAT and DOUBLE",
-                        });
-                    }
-                }
-            }
+            validate_explicit_encoding(enc, physical_type)?;
         }
         Ok(())
+    }
+}
+
+/// Validates an explicit non-dictionary value encoding against `physical_type`.
+const fn validate_explicit_encoding(
+    enc: Encoding,
+    physical_type: PhysicalType,
+) -> Result<(), WriteError> {
+    match enc {
+        Encoding::Plain => Ok(()),
+        Encoding::PlainDictionary | Encoding::RleDictionary => {
+            Err(WriteError::UnsupportedEncoding {
+                encoding: enc,
+                physical_type,
+                detail: "dictionary encoding is controlled via dictionary_enabled",
+            })
+        }
+        Encoding::BitPacked => Err(WriteError::UnsupportedEncoding {
+            encoding: enc,
+            physical_type,
+            detail: "deprecated BIT_PACKED encoding is not written",
+        }),
+        Encoding::Rle => {
+            if matches!(physical_type, PhysicalType::Boolean) {
+                Ok(())
+            } else {
+                Err(WriteError::UnsupportedEncoding {
+                    encoding: enc,
+                    physical_type,
+                    detail: "RLE value encoding is only valid for BOOLEAN",
+                })
+            }
+        }
+        Encoding::DeltaBinaryPacked => {
+            if matches!(physical_type, PhysicalType::Int32 | PhysicalType::Int64) {
+                Ok(())
+            } else {
+                Err(WriteError::UnsupportedEncoding {
+                    encoding: enc,
+                    physical_type,
+                    detail: "DELTA_BINARY_PACKED is only valid for INT32 and INT64",
+                })
+            }
+        }
+        Encoding::DeltaLengthByteArray => {
+            if matches!(physical_type, PhysicalType::ByteArray) {
+                Ok(())
+            } else {
+                Err(WriteError::UnsupportedEncoding {
+                    encoding: enc,
+                    physical_type,
+                    detail: "DELTA_LENGTH_BYTE_ARRAY is only valid for BYTE_ARRAY",
+                })
+            }
+        }
+        Encoding::DeltaByteArray => {
+            if matches!(
+                physical_type,
+                PhysicalType::ByteArray | PhysicalType::FixedLenByteArray
+            ) {
+                Ok(())
+            } else {
+                Err(WriteError::UnsupportedEncoding {
+                    encoding: enc,
+                    physical_type,
+                    detail: "DELTA_BYTE_ARRAY is only valid for BYTE_ARRAY and FIXED_LEN_BYTE_ARRAY",
+                })
+            }
+        }
+        Encoding::ByteStreamSplit => {
+            if matches!(
+                physical_type,
+                PhysicalType::Int32
+                    | PhysicalType::Int64
+                    | PhysicalType::Float
+                    | PhysicalType::Double
+                    | PhysicalType::FixedLenByteArray
+            ) {
+                Ok(())
+            } else {
+                Err(WriteError::UnsupportedEncoding {
+                    encoding: enc,
+                    physical_type,
+                    detail: "BYTE_STREAM_SPLIT is not valid for BOOLEAN, INT96, or BYTE_ARRAY",
+                })
+            }
+        }
+        Encoding::Alp => {
+            if matches!(physical_type, PhysicalType::Float | PhysicalType::Double) {
+                Ok(())
+            } else {
+                Err(WriteError::UnsupportedEncoding {
+                    encoding: enc,
+                    physical_type,
+                    detail: "ALP is only valid for FLOAT and DOUBLE",
+                })
+            }
+        }
+        Encoding::Frse => Err(WriteError::UnsupportedEncoding {
+            encoding: enc,
+            physical_type,
+            detail: "FRSE encoding is read-only and not written",
+        }),
     }
 }
 

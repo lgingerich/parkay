@@ -26,6 +26,7 @@ lz4 = ["parkay/lz4"]
 zstd = ["parkay/zstd"]
 lzo = ["parkay/lzo"]
 encryption = ["parkay/encryption"]
+frse = ["parkay/frse"]
 
 [dependencies]
 arrow-array = { workspace = true }

@@ -492,7 +492,7 @@ mod tests {
                 field,
             );
             invalid(
-                data(i16::from(field), 11),
+                data(i16::from(field), 12),
                 PageStructure::DataPageHeader,
                 field,
             );

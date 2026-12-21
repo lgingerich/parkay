@@ -27,6 +27,9 @@ lz4 = ["dep:lzzzz"]
 zstd = ["dep:zstd"]
 lzo = ["dep:lzokay"]
 encryption = ["dep:aes", "dep:aes-gcm", "dep:ctr"]
+# Enable FRSE (Framed Residual String Encoding) BYTE_ARRAY page decoding and
+# compressed-domain predicate pushdown.
+frse = ["dep:frse"]
 # Makes internal modules public (and hidden from docs) so the fuzz targets and
 # benchmarks, which build as separate crates, can call them. Not a stable API.
 internals = []
@@ -39,6 +42,7 @@ crc32fast = { workspace = true }
 ctr = { workspace = true, optional = true }
 fearless_simd = "1.3.0"
 foldhash = "0.2.0"
+frse = { workspace = true, optional = true }
 hashbrown = { version = "0.17.2", default-features = false }
 libdeflater = { version = "1.26.1", optional = true }
 lzokay = { version = "2.0.1", default-features = false, features = ["decompress", "compress", "alloc"], optional = true }

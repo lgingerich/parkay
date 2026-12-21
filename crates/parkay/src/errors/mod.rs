@@ -11,7 +11,7 @@
 //! - `page.rs`: page framing, checksum, and codec errors ([`PageError`],
 //!   [`PageStructure`]).
 //! - `encoding.rs`: wire-level encoding decoder errors ([`RleError`], [`DeltaError`],
-//!   [`DeltaByteArrayError`], [`AlpError`]).
+//!   [`DeltaByteArrayError`], [`AlpError`], [`FrseError`]).
 //! - `column.rs`: column chunk and page read errors ([`ChunkError`], [`PageReadError`],
 //!   [`ReadError`], [`ColumnUnsupported`]).
 //! - `pruning.rs`: page index and Bloom filter errors ([`IndexError`],
@@ -31,7 +31,7 @@ pub use crate::thrift::{ThriftError, VarintTarget};
 pub use column::{ChunkError, ColumnUnsupported, PageReadError, ReadError};
 #[cfg(feature = "encryption")]
 pub use crypto::CryptoError;
-pub use encoding::{AlpError, DeltaByteArrayError, DeltaError, RleError};
+pub use encoding::{AlpError, DeltaByteArrayError, DeltaError, FrseError, RleError};
 pub use metadata::{
     ExtractError, FooterError, FooterUnsupported, OpenError, SchemaProblem, Structure,
 };

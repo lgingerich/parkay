@@ -408,6 +408,31 @@ impl RowGroupFilterMachine {
         }
     }
 
+    /// Returns `true` if `col_pos` should defer Stage 4 evaluation to batch-synchronous
+    /// Stage 4b (`RowGroupDecoder`) for the active row group.
+    ///
+    /// When `frse` and `encoded_pushdown` are enabled and the chunk uses `Encoding::Frse`,
+    /// keep evaluation in Stage 4a so FRSE compressed-domain predicate pushdown filters
+    /// rows before string materialization.
+    fn is_deferred_for_rg(&self, col_pos: usize) -> bool {
+        #[cfg(feature = "frse")]
+        if self.deferred[col_pos] && self.run_config.read_options.encoded_pushdown() {
+            let slot = ChunkSlot {
+                row_group: 0,
+                column: col_pos as u32,
+            };
+            if self
+                .scratch
+                .facts
+                .location(slot)
+                .is_some_and(|loc| loc.encodings().contains(parkay::types::Encoding::Frse))
+            {
+                return false;
+            }
+        }
+        self.deferred[col_pos]
+    }
+
     /// Replaces the compiled filter in place, preserving reusable scratch buffers.
     pub(crate) fn update_compiled(
         &mut self,
@@ -860,7 +885,7 @@ impl RowGroupFilterMachine {
 
                 if !has_may_match {
                     *state = PredicateState::Resolved;
-                } else if has_all_match && !self.deferred[col_pos] {
+                } else if has_all_match && !self.is_deferred_for_rg(col_pos) {
                     let may_mask = build_may_match_mask(
                         self.scratch.page_selection.results(),
                         &oi,
@@ -902,7 +927,7 @@ impl RowGroupFilterMachine {
             .iter()
             .enumerate()
             .filter_map(|(pred_idx, compiled)| {
-                (rg.states[pred_idx].needs_eval() && !self.deferred[compiled.column_pos])
+                (rg.states[pred_idx].needs_eval() && !self.is_deferred_for_rg(compiled.column_pos))
                     .then_some(pred_idx)
             })
             .collect();
@@ -945,7 +970,7 @@ impl RowGroupFilterMachine {
         while order_pos < rg.row_level_order.len() {
             let pred_idx = rg.row_level_order[order_pos];
             let compiled = &self.compiled.predicates[pred_idx];
-            if !rg.states[pred_idx].needs_eval() || self.deferred[compiled.column_pos] {
+            if !rg.states[pred_idx].needs_eval() || self.is_deferred_for_rg(compiled.column_pos) {
                 order_pos += 1;
                 continue;
             }
@@ -1045,7 +1070,11 @@ impl RowGroupFilterMachine {
 
     fn finish_row_level_plan(&self, mut rg: ActiveRg) -> Result<FilterStep, ArrowError> {
         let deferred_filters = if self.run_config.flags.row_level_filtering() {
-            collect_deferred_filters(&self.compiled, &self.deferred, &rg.states)
+            collect_deferred_filters(
+                &self.compiled,
+                |col_pos| self.is_deferred_for_rg(col_pos),
+                &rg.states,
+            )
         } else {
             Vec::new()
         };
@@ -1259,12 +1288,12 @@ fn eval_one_row_level_predicate(
 /// preserving predicate order.
 fn collect_deferred_filters(
     filter: &CompiledFilter,
-    deferred: &[bool],
+    is_deferred: impl Fn(usize) -> bool,
     states: &[PredicateState],
 ) -> Vec<(u32, Vec<DeferredPredicate>)> {
     let mut grouped: Vec<(u32, Vec<DeferredPredicate>)> = Vec::new();
     for (compiled, state) in filter.predicates.iter().zip(states) {
-        if !state.needs_eval() || !deferred[compiled.column_pos] {
+        if !state.needs_eval() || !is_deferred(compiled.column_pos) {
             continue;
         }
         let col_idx = filter.columns[compiled.column_pos].column_index;

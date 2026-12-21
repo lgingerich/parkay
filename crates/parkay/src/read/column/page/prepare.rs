@@ -582,6 +582,8 @@ mod tests {
         dense_staging: Vec<u8>,
         index_buf: Option<Box<IndexBuf>>,
         alp_unsorted_scratch: Vec<u32>,
+        #[cfg(feature = "frse")]
+        frse_scratch: crate::read::column::page::FrseScratch,
     }
 
     impl Buffers {
@@ -594,6 +596,8 @@ mod tests {
                 dense_staging: Vec::new(),
                 index_buf: None,
                 alp_unsorted_scratch: Vec::new(),
+                #[cfg(feature = "frse")]
+                frse_scratch: crate::read::column::page::FrseScratch::default(),
             }
         }
 
@@ -642,6 +646,8 @@ mod tests {
                     dense_staging: &mut self.dense_staging,
                     index_buf: &mut self.index_buf,
                     alp_unsorted_scratch: &mut self.alp_unsorted_scratch,
+                    #[cfg(feature = "frse")]
+                    frse_scratch: &mut self.frse_scratch,
                 },
                 #[cfg(feature = "encryption")]
                 decryptor: None,

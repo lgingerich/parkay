@@ -169,7 +169,6 @@ impl ColumnWriter {
         non_null_count: usize,
     ) -> (Encoding, bool, bool) {
         match target_enc {
-            Encoding::Plain => (Encoding::Plain, false, false),
             Encoding::Rle => {
                 let rle = self
                     .encoding_scratch
@@ -240,9 +239,11 @@ impl ColumnWriter {
                 (Encoding::DeltaByteArray, false, true)
             }
             Encoding::Alp => self.encode_alp_page_with_fallback(),
-            Encoding::PlainDictionary | Encoding::RleDictionary | Encoding::BitPacked => {
-                (Encoding::Plain, false, false)
-            }
+            Encoding::Plain
+            | Encoding::PlainDictionary
+            | Encoding::RleDictionary
+            | Encoding::BitPacked
+            | Encoding::Frse => (Encoding::Plain, false, false),
         }
     }
 

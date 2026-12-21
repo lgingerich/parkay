@@ -424,6 +424,8 @@ pub enum Encoding {
     ByteStreamSplit,
     /// Adaptive lossless floating-point encoding.
     Alp,
+    /// Framed Residual String Encoding (FRSE) for `BYTE_ARRAY` columns.
+    Frse,
 }
 
 impl Encoding {
@@ -441,6 +443,7 @@ impl Encoding {
             Self::RleDictionary => 8,
             Self::ByteStreamSplit => 9,
             Self::Alp => 10,
+            Self::Frse => 11,
         }
     }
 
@@ -457,6 +460,7 @@ impl Encoding {
             8 => Self::RleDictionary,
             9 => Self::ByteStreamSplit,
             10 => Self::Alp,
+            11 => Self::Frse,
             _ => return None,
         })
     }
@@ -468,7 +472,7 @@ impl Encoding {
 }
 
 /// The set of bits an [`Encodings`] may hold: one for each encoding the format defines.
-const ENCODINGS_ALL: u16 = 0b111_1111_1101;
+const ENCODINGS_ALL: u16 = 0b1111_1111_1101;
 
 // Every bit `0..16` of `ENCODINGS_ALL` must correspond to a recognized `Encoding` code
 // and round-trip through `Encoding::code`.

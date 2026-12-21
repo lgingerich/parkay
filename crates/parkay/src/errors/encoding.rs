@@ -246,3 +246,28 @@ pub enum AlpError {
 }
 
 const _: () = assert!(size_of::<AlpError>() <= 16);
+
+/// What went wrong decoding a Parquet `FRSE` values section of `BYTE_ARRAY` values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum FrseError {
+    /// The section ends before its header or payload finishes.
+    #[error("the FRSE values section is truncated")]
+    Truncated,
+    /// The FRSE block header magic, version, flags, or directory is invalid.
+    #[error("the FRSE values section has an invalid header")]
+    InvalidHeader,
+    /// The FRSE block payload failed structural, checksum, or bounds validation.
+    #[error("the FRSE values section is corrupt")]
+    CorruptBlock,
+    /// The FRSE block's row count disagrees with what its page reads.
+    #[error("the FRSE values section holds {value_count} values, and its page reads {read}")]
+    ValueCount {
+        /// The row count the FRSE header gives.
+        value_count: u32,
+        /// The values the page reads from it.
+        read: u64,
+    },
+}
+
+const _: () = assert!(size_of::<FrseError>() <= 16);
