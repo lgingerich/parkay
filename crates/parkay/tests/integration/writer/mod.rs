@@ -1090,3 +1090,144 @@ fn malformed_inputs_return_typed_errors_and_abort_chunk_recovers_buffer() {
     ));
     let _fw_arc = Arc::new(fw);
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "grouped Pass A regression suite covering schema limits, all-null, dict nulls, and FLBA stats"
+)]
+fn pass_a_correctness_regressions_all_null_flba_stats_and_limits() {
+    use parkay::errors::SchemaBuildError;
+    use parkay::schema::GroupSpec;
+
+    // 1. FixedLenByteArray type_length > i32::MAX rejected cleanly.
+    assert!(matches!(
+        SchemaBuilder::new("bad_len")
+            .add_leaf(
+                LeafSpec::new(
+                    "huge",
+                    PhysicalType::FixedLenByteArray,
+                    Repetition::Required
+                )
+                .with_type_length((i32::MAX as u32) + 1)
+            )
+            .build(),
+        Err(SchemaBuildError::InvalidFixedLen { .. })
+    ));
+
+    // 2. ValuesInput::Dictionary wrapping ValuesInput::AllNull with AllValid validity rejected (no panic).
+    let opt_i32_schema = SchemaBuilder::new("opt_i32")
+        .add_leaf(LeafSpec::new(
+            "x",
+            PhysicalType::Int32,
+            Repetition::Optional,
+        ))
+        .build()
+        .unwrap();
+    let mut cw = ColumnWriter::new(&opt_i32_schema, 0, &WriterOptions::new()).unwrap();
+    let mut comps = Compressors::new();
+    cw.begin_chunk(ChunkBuffer::new()).unwrap();
+    let keys = [0_u8, 0, 0, 0];
+    let dict_input = DictionaryValuesInput::new(&ValuesInput::AllNull, ValidityInput::AllValid, 1);
+    assert!(matches!(
+        cw.write_batch(
+            ColumnInput::nullable(
+                ValuesInput::Dictionary {
+                    keys: &keys,
+                    key_width: DictionaryKeyWidth::I32,
+                    dictionary: dict_input,
+                },
+                ValidityInput::AllValid,
+                1,
+            ),
+            &mut comps,
+        ),
+        Err(WriteError::InputTypeMismatch { .. })
+    ));
+
+    // 3. ColumnInput::nullable(ValuesInput::AllNull, ValidityInput::AllValid, n) rejected.
+    let buf = cw.abort_chunk().unwrap();
+    cw.begin_chunk(buf).unwrap();
+    assert!(matches!(
+        cw.write_batch(
+            ColumnInput::nullable(ValuesInput::AllNull, ValidityInput::AllValid, 3),
+            &mut comps,
+        ),
+        Err(WriteError::InputLengthMismatch {
+            expected: 3,
+            found: 0
+        })
+    ));
+
+    // 4. Null entry in DictionaryValuesInput rejected on `struct [OPTIONAL] -> leaf [REQUIRED]`.
+    let nested_req_schema = SchemaBuilder::new("nested_req")
+        .add_group(GroupSpec::new("s", Repetition::Optional), |g| {
+            g.add_leaf(LeafSpec::new(
+                "x",
+                PhysicalType::Int32,
+                Repetition::Required,
+            ));
+        })
+        .build()
+        .unwrap();
+    let mut ncw = ColumnWriter::new(&nested_req_schema, 0, &WriterOptions::new()).unwrap();
+    ncw.begin_chunk(ChunkBuffer::new()).unwrap();
+    let dict_vals = ValuesInput::Fixed {
+        values: &0_i32.to_le_bytes(),
+        value_size: 4,
+    };
+    let null_dict = DictionaryValuesInput::new(&dict_vals, ValidityInput::AllNull, 1);
+    assert!(matches!(
+        ncw.write_batch(
+            ColumnInput::nullable(
+                ValuesInput::Dictionary {
+                    keys: &keys,
+                    key_width: DictionaryKeyWidth::I32,
+                    dictionary: null_dict,
+                },
+                ValidityInput::AllValid,
+                1,
+            ),
+            &mut comps,
+        ),
+        Err(WriteError::UnexpectedValidity)
+    ));
+
+    // 5. FixedLenByteArray(80) statistics must NEVER be truncated below 80 bytes.
+    let flba_schema = SchemaBuilder::new("flba80")
+        .add_leaf(
+            LeafSpec::new("f", PhysicalType::FixedLenByteArray, Repetition::Required)
+                .with_type_length(80),
+        )
+        .build()
+        .unwrap();
+    let mut raw = Vec::with_capacity(160);
+    raw.extend_from_slice(&[b'a'; 80]);
+    raw.extend_from_slice(&[b'z'; 80]);
+    let flba_opts = WriterOptions::new()
+        .with_statistics_truncate_length(Some(16))
+        .with_column_index_truncate_length(Some(16));
+    let flba_inputs = [ColumnInput::required(
+        ValuesInput::Fixed {
+            values: &raw,
+            value_size: 80,
+        },
+        2,
+    )];
+    let flba_bytes = write_file(&flba_schema, &flba_opts, &[(&flba_inputs, 2)]).unwrap();
+    let (meta, _) = open_parkay(&flba_bytes);
+    let mut facts = ChunkFacts::new();
+    meta.extract(
+        &Request::new(Columns::All, 0..1).with_statistics(),
+        &mut facts,
+    )
+    .unwrap();
+    let st = facts
+        .statistics(ChunkSlot {
+            row_group: 0,
+            column: 0,
+        })
+        .unwrap();
+    assert_eq!(st.min(&meta, &facts).unwrap().len(), 80);
+    assert_eq!(st.max(&meta, &facts).unwrap().len(), 80);
+}

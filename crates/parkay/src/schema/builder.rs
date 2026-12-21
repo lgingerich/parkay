@@ -364,13 +364,20 @@ impl BuilderState {
 /// Validates a leaf specification's `physical_type`, `type_length`, `logical_type`, and `crs`.
 fn validate_leaf_spec(spec: &LeafSpec) -> Result<(), SchemaBuildError> {
     match spec.physical_type {
-        PhysicalType::FixedLenByteArray => {
-            if spec.type_length.is_none_or(|len| len == 0) {
+        PhysicalType::FixedLenByteArray => match spec.type_length {
+            None | Some(0) => {
                 return Err(SchemaBuildError::MissingFixedLen {
                     name: spec.name.clone(),
                 });
             }
-        }
+            Some(len) if len > i32::MAX as u32 => {
+                return Err(SchemaBuildError::InvalidFixedLen {
+                    name: spec.name.clone(),
+                    length: len,
+                });
+            }
+            Some(_) => {}
+        },
         other => {
             if spec.type_length.is_some() {
                 return Err(SchemaBuildError::UnexpectedFixedLen {

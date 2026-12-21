@@ -698,29 +698,7 @@ impl ColumnWriter {
         }
 
         let row_count = input.row_count() as usize;
-        let validity = if self.def_level_max == 0 {
-            if input.validity().is_some() {
-                return Err(WriteError::UnexpectedValidity);
-            }
-            if matches!(input.values(), ValuesInput::AllNull) && row_count > 0 {
-                return Err(WriteError::UnexpectedValidity);
-            }
-            ValidityInput::AllValid
-        } else {
-            let Some(val) = input.validity() else {
-                return Err(WriteError::MissingValidity);
-            };
-            if let ValidityInput::Bitmap(bits) = val
-                && bits.len() != row_count
-            {
-                return Err(WriteError::InputLengthMismatch {
-                    expected: row_count,
-                    found: bits.len(),
-                });
-            }
-            val
-        };
-
+        let validity = self.validate_flat_validity(input, row_count)?;
         validate_values_layout(
             input.values(),
             self.physical_type,
@@ -732,13 +710,22 @@ impl ColumnWriter {
         }
 
         // Fast path: all-null batch on an optional column.
-        if matches!(validity, ValidityInput::AllNull)
-            || matches!(input.values(), ValuesInput::AllNull)
-        {
+        let validity_is_all_null = match validity {
+            ValidityInput::AllNull => true,
+            ValidityInput::AllValid => false,
+            ValidityInput::Bitmap(bits) => bits.count_ones() == 0,
+        };
+        if validity_is_all_null {
             if self.def_level_max == 0 {
                 return Err(WriteError::UnexpectedValidity);
             }
             return self.write_all_null_rows(row_count, compressors);
+        }
+        if matches!(input.values(), ValuesInput::AllNull) {
+            return Err(WriteError::InputLengthMismatch {
+                expected: row_count,
+                found: 0,
+            });
         }
 
         match input.values() {
@@ -782,6 +769,34 @@ impl ColumnWriter {
                 self.write_byte_view_batch(views, buffers, validity, row_count, compressors)
             }
         }
+    }
+
+    fn validate_flat_validity<'a>(
+        &self,
+        input: ColumnInput<'a>,
+        row_count: usize,
+    ) -> Result<ValidityInput<'a>, WriteError> {
+        if self.def_level_max == 0 {
+            if input.validity().is_some() {
+                return Err(WriteError::UnexpectedValidity);
+            }
+            if matches!(input.values(), ValuesInput::AllNull) && row_count > 0 {
+                return Err(WriteError::UnexpectedValidity);
+            }
+            return Ok(ValidityInput::AllValid);
+        }
+        let Some(val) = input.validity() else {
+            return Err(WriteError::MissingValidity);
+        };
+        if let ValidityInput::Bitmap(bits) = val
+            && bits.len() != row_count
+        {
+            return Err(WriteError::InputLengthMismatch {
+                expected: row_count,
+                found: bits.len(),
+            });
+        }
+        Ok(val)
     }
 
     fn write_nested_batch(
@@ -853,6 +868,12 @@ impl ColumnWriter {
                 }
             }
 
+            if self.page_value_count >= i32::MAX as u32 {
+                return Err(WriteError::PageTooLarge {
+                    size: u64::from(self.page_value_count) + 1,
+                    limit: i32::MAX as u64,
+                });
+            }
             if def == self.def_level_max {
                 self.push_nested_value_slot(
                     input.values(),
@@ -1630,9 +1651,10 @@ impl ColumnWriter {
             if validity.is_valid(slot) {
                 let key = key_width.read_validated_key(keys, slot, dict_len)?;
                 // Arrow allows null entries inside `DictionaryArray::values()`. Fold them
-                // into logical nulls on optional columns; reject on required columns.
+                // into logical nulls when the leaf itself is optional; reject on required
+                // leaves (including `struct [OPTIONAL] -> leaf [REQUIRED]`).
                 if !dictionary.validity().is_valid(key as usize) {
-                    if self.def_level_max == 0 {
+                    if !self.level_geom.leaf_is_optional {
                         return Err(WriteError::UnexpectedValidity);
                     }
                     self.def_level_encoder.push(0);

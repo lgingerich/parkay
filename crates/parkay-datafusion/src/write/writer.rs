@@ -114,13 +114,16 @@ impl AsyncFileWriter for ObjectStoreWriter {
         Box::pin(async move {
             let remaining: PutPayload = std::mem::take(&mut self.buffer).into();
             if let Some(mut upload) = self.upload.take() {
-                if remaining.content_length() > 0 {
-                    upload
-                        .put_part(remaining)
-                        .await
-                        .map_err(object_store_err_to_arrow)?;
+                if remaining.content_length() > 0
+                    && let Err(err) = upload.put_part(remaining).await
+                {
+                    drop(upload.abort().await);
+                    return Err(object_store_err_to_arrow(err));
                 }
-                drop(upload.complete().await.map_err(object_store_err_to_arrow)?);
+                if let Err(err) = upload.complete().await {
+                    drop(upload.abort().await);
+                    return Err(object_store_err_to_arrow(err));
+                }
             } else {
                 drop(
                     self.store

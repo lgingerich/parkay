@@ -219,14 +219,10 @@ impl StatsAccumulator {
         {
             flags |= Self::FLAG_UTF8;
         }
-        let truncatable = match physical_type {
-            PhysicalType::ByteArray => !matches!(logical_type, Some(LogicalType::Decimal { .. })),
-            PhysicalType::FixedLenByteArray => !matches!(
-                logical_type,
-                Some(LogicalType::Decimal { .. } | LogicalType::Float16)
-            ),
-            _ => false,
-        };
+        // Only variable-length `BYTE_ARRAY` (excluding `Decimal`) may be truncated;
+        // `FIXED_LEN_BYTE_ARRAY` bounds must always keep their exact `type_length` bytes.
+        let truncatable = physical_type == PhysicalType::ByteArray
+            && !matches!(logical_type, Some(LogicalType::Decimal { .. }));
         if truncatable {
             flags |= Self::FLAG_TRUNCATABLE_BYTES;
         }

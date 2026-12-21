@@ -283,16 +283,23 @@ const fn is_nested_type(dt: &DataType) -> bool {
 }
 
 fn count_arrow_leaves(dt: &DataType) -> u32 {
-    match dt {
-        DataType::Struct(fields) => fields.iter().fold(0_u32, |acc, f| {
-            acc.saturating_add(count_arrow_leaves(f.data_type()))
-        }),
-        DataType::List(f)
-        | DataType::LargeList(f)
-        | DataType::FixedSizeList(f, _)
-        | DataType::ListView(f)
-        | DataType::LargeListView(f)
-        | DataType::Map(f, _) => count_arrow_leaves(f.data_type()),
-        _ => 1,
+    let mut stack = vec![dt];
+    let mut leaves = 0_u32;
+    while let Some(cur) = stack.pop() {
+        match cur {
+            DataType::Struct(fields) => {
+                for field in fields {
+                    stack.push(field.data_type());
+                }
+            }
+            DataType::List(f)
+            | DataType::LargeList(f)
+            | DataType::FixedSizeList(f, _)
+            | DataType::ListView(f)
+            | DataType::LargeListView(f)
+            | DataType::Map(f, _) => stack.push(f.data_type()),
+            _ => leaves = leaves.saturating_add(1),
+        }
     }
+    leaves
 }

@@ -29,6 +29,14 @@ pub enum SchemaBuildError {
         /// Column name.
         name: String,
     },
+    /// A `FIXED_LEN_BYTE_ARRAY` leaf specified a `type_length` exceeding `i32::MAX`.
+    #[error("fixed-length byte array column `{name}` type length {length} exceeds i32::MAX")]
+    InvalidFixedLen {
+        /// Column name.
+        name: String,
+        /// Invalid byte length.
+        length: u32,
+    },
     /// A non-`FIXED_LEN_BYTE_ARRAY` leaf specified a `type_length`.
     #[error("column `{name}` with physical type {physical_type:?} may not specify a type length")]
     UnexpectedFixedLen {

@@ -102,6 +102,11 @@ fn write_flat_leaf(
         return Ok(());
     }
 
+    if plan.def_max == 0 && array.null_count() > 0 {
+        return Err(ArrowError::Write(
+            parkay::errors::WriteError::UnexpectedValidity,
+        ));
+    }
     let validity = validity_from_nulls(array.nulls(), array.len())?;
 
     if plan.is_dictionary {
@@ -309,7 +314,8 @@ fn write_flat_non_dict(
             column_writer.write_batch(make_input!(values), compressors)?;
         }
         LeafValueKind::Date64ToDate32 => {
-            convert_date64(array, &plan.path, &mut scratch.converted)?;
+            let mask = slot_mask_for_leaf(nested_defs, plan);
+            convert_date64(array, mask, &plan.path, &mut scratch.converted)?;
             let values = ValuesInput::Fixed {
                 values: &scratch.converted,
                 value_size: 4,
@@ -317,7 +323,8 @@ fn write_flat_non_dict(
             column_writer.write_batch(make_input!(values), compressors)?;
         }
         LeafValueKind::Time32SecondToMillis => {
-            convert_time32_seconds(array, &plan.path, &mut scratch.converted)?;
+            let mask = slot_mask_for_leaf(nested_defs, plan);
+            convert_time32_seconds(array, mask, &plan.path, &mut scratch.converted)?;
             let values = ValuesInput::Fixed {
                 values: &scratch.converted,
                 value_size: 4,
@@ -325,7 +332,8 @@ fn write_flat_non_dict(
             column_writer.write_batch(make_input!(values), compressors)?;
         }
         LeafValueKind::TimestampSecondToMillis => {
-            convert_timestamp_seconds(array, &plan.path, &mut scratch.converted)?;
+            let mask = slot_mask_for_leaf(nested_defs, plan);
+            convert_timestamp_seconds(array, mask, &plan.path, &mut scratch.converted)?;
             let values = ValuesInput::Fixed {
                 values: &scratch.converted,
                 value_size: 8,
@@ -333,7 +341,8 @@ fn write_flat_non_dict(
             column_writer.write_batch(make_input!(values), compressors)?;
         }
         LeafValueKind::Interval(unit) => {
-            convert_interval(array, unit, &plan.path, &mut scratch.converted)?;
+            let mask = slot_mask_for_leaf(nested_defs, plan);
+            convert_interval(array, unit, mask, &plan.path, &mut scratch.converted)?;
             let values = ValuesInput::Fixed {
                 values: &scratch.converted,
                 value_size: 12,
@@ -657,7 +666,21 @@ fn write_typed_dictionary(
             )
         }
         LeafValueKind::Date64ToDate32 => {
-            convert_date64(dict_values, &plan.path, &mut scratch.converted)?;
+            let ref_bits = referenced_dict_slots(
+                keys_bytes,
+                key_width,
+                slot_count,
+                dict_len,
+                slot_nulls,
+                nested_defs,
+                plan,
+            );
+            convert_date64(
+                dict_values,
+                SlotMask::ReferencedBitmap(&ref_bits),
+                &plan.path,
+                &mut scratch.converted,
+            )?;
             emit_dict(
                 ValuesInput::Fixed {
                     values: &scratch.converted,
@@ -668,7 +691,21 @@ fn write_typed_dictionary(
             )
         }
         LeafValueKind::Time32SecondToMillis => {
-            convert_time32_seconds(dict_values, &plan.path, &mut scratch.converted)?;
+            let ref_bits = referenced_dict_slots(
+                keys_bytes,
+                key_width,
+                slot_count,
+                dict_len,
+                slot_nulls,
+                nested_defs,
+                plan,
+            );
+            convert_time32_seconds(
+                dict_values,
+                SlotMask::ReferencedBitmap(&ref_bits),
+                &plan.path,
+                &mut scratch.converted,
+            )?;
             emit_dict(
                 ValuesInput::Fixed {
                     values: &scratch.converted,
@@ -679,7 +716,21 @@ fn write_typed_dictionary(
             )
         }
         LeafValueKind::TimestampSecondToMillis => {
-            convert_timestamp_seconds(dict_values, &plan.path, &mut scratch.converted)?;
+            let ref_bits = referenced_dict_slots(
+                keys_bytes,
+                key_width,
+                slot_count,
+                dict_len,
+                slot_nulls,
+                nested_defs,
+                plan,
+            );
+            convert_timestamp_seconds(
+                dict_values,
+                SlotMask::ReferencedBitmap(&ref_bits),
+                &plan.path,
+                &mut scratch.converted,
+            )?;
             emit_dict(
                 ValuesInput::Fixed {
                     values: &scratch.converted,
@@ -690,7 +741,22 @@ fn write_typed_dictionary(
             )
         }
         LeafValueKind::Interval(unit) => {
-            convert_interval(dict_values, unit, &plan.path, &mut scratch.converted)?;
+            let ref_bits = referenced_dict_slots(
+                keys_bytes,
+                key_width,
+                slot_count,
+                dict_len,
+                slot_nulls,
+                nested_defs,
+                plan,
+            );
+            convert_interval(
+                dict_values,
+                unit,
+                SlotMask::ReferencedBitmap(&ref_bits),
+                &plan.path,
+                &mut scratch.converted,
+            )?;
             emit_dict(
                 ValuesInput::Fixed {
                     values: &scratch.converted,
@@ -797,8 +863,13 @@ fn write_nested_leaf(
             }
             scratch.live_indices.push(idx_u32);
 
-            let leaf_is_null = leaf_is_null_type
-                || (plan.leaf_is_optional && leaf_nulls.is_some_and(|n| n.is_null(idx)));
+            let raw_null = leaf_nulls.is_some_and(|n| n.is_null(idx));
+            if !plan.leaf_is_optional && !leaf_is_null_type && raw_null {
+                return Err(ArrowError::Write(
+                    parkay::errors::WriteError::UnexpectedValidity,
+                ));
+            }
+            let leaf_is_null = leaf_is_null_type || (plan.leaf_is_optional && raw_null);
             let def = if !plan.leaf_is_optional || leaf_is_null {
                 frame.def_before
             } else {
@@ -815,7 +886,12 @@ fn write_nested_leaf(
         let container = containers[frame.depth].as_ref();
         match *step {
             ContainerStep::Struct { is_nullable, .. } => {
-                if is_nullable && container.is_null(idx) {
+                if container.is_null(idx) {
+                    if !is_nullable {
+                        return Err(ArrowError::Write(
+                            parkay::errors::WriteError::UnexpectedValidity,
+                        ));
+                    }
                     if frame.def_before >= plan.leaf_slot_def_min {
                         let Ok(idx_u32) = u32::try_from(idx) else {
                             return Err(ArrowError::InvalidWriteState {
@@ -856,7 +932,12 @@ fn write_nested_leaf(
             | ContainerStep::ListView { is_nullable }
             | ContainerStep::LargeListView { is_nullable }
             | ContainerStep::Map { is_nullable, .. } => {
-                if is_nullable && container.is_null(idx) {
+                if container.is_null(idx) {
+                    if !is_nullable {
+                        return Err(ArrowError::Write(
+                            parkay::errors::WriteError::UnexpectedValidity,
+                        ));
+                    }
                     scratch.def_levels.push(frame.def_before);
                     if need_reps {
                         scratch.rep_levels.push(active_rep);
@@ -1233,14 +1314,170 @@ fn fixed_bytes_slice<'a>(
     Ok(bytes)
 }
 
-fn convert_date64(array: &dyn Array, path: &str, out: &mut Vec<u8>) -> Result<(), ArrowError> {
+#[derive(Clone, Copy)]
+enum SlotMask<'a> {
+    /// Flat non-dictionary array: `array.is_null(idx)` is the exact slot liveness.
+    ArrayNulls,
+    /// Nested leaf array: slot `k` aligns with the `k`-th `def >= leaf_slot_def_min`;
+    /// only entries with `def == def_max` are live (masked parent-struct nulls are skipped).
+    NestedDefs {
+        defs: &'a [u8],
+        def_max: u8,
+        leaf_slot_def_min: u8,
+    },
+    /// Dictionary values array: only slots with bit `idx` set are referenced by a live key.
+    ReferencedBitmap(&'a [u64]),
+}
+
+struct SlotMaskCursor<'a> {
+    mask: SlotMask<'a>,
+    def_pos: usize,
+}
+
+impl<'a> SlotMaskCursor<'a> {
+    const fn new(mask: SlotMask<'a>) -> Self {
+        Self { mask, def_pos: 0 }
+    }
+
+    #[inline]
+    fn is_live(&mut self, array: &dyn Array, idx: usize) -> bool {
+        if array.is_null(idx) {
+            // Still advance the nested def cursor so subsequent slots stay aligned.
+            if let SlotMask::NestedDefs {
+                defs,
+                leaf_slot_def_min,
+                ..
+            } = self.mask
+            {
+                while self.def_pos < defs.len() && defs[self.def_pos] < leaf_slot_def_min {
+                    self.def_pos += 1;
+                }
+                self.def_pos += usize::from(self.def_pos < defs.len());
+            }
+            return false;
+        }
+        match self.mask {
+            SlotMask::ArrayNulls => true,
+            SlotMask::NestedDefs {
+                defs,
+                def_max,
+                leaf_slot_def_min,
+            } => {
+                while self.def_pos < defs.len() && defs[self.def_pos] < leaf_slot_def_min {
+                    self.def_pos += 1;
+                }
+                if self.def_pos < defs.len() {
+                    let live = defs[self.def_pos] == def_max;
+                    self.def_pos += 1;
+                    live
+                } else {
+                    false
+                }
+            }
+            SlotMask::ReferencedBitmap(words) => {
+                let word = idx >> 6;
+                word < words.len() && ((words[word] >> (idx & 63)) & 1) != 0
+            }
+        }
+    }
+}
+
+const fn slot_mask_for_leaf<'a>(
+    nested_defs: Option<&'a [u8]>,
+    plan: &LeafWritePlan,
+) -> SlotMask<'a> {
+    match nested_defs {
+        Some(defs) => SlotMask::NestedDefs {
+            defs,
+            def_max: plan.def_max,
+            leaf_slot_def_min: plan.leaf_slot_def_min,
+        },
+        None => SlotMask::ArrayNulls,
+    }
+}
+
+/// Builds a bitset of dictionary value indices actually referenced by live key slots so
+/// unreferenced dictionary entries with extreme temporal/interval values are not rejected.
+fn referenced_dict_slots(
+    keys_bytes: &[u8],
+    key_width: DictionaryKeyWidth,
+    slot_count: usize,
+    dict_len: u32,
+    slot_nulls: Option<&NullBuffer>,
+    nested_defs: Option<&[u8]>,
+    plan: &LeafWritePlan,
+) -> Vec<u64> {
+    let mut words = vec![0_u64; (dict_len as usize).div_ceil(64)];
+    let mut def_pos = 0_usize;
+    for slot in 0..slot_count {
+        let live = if let Some(defs) = nested_defs {
+            while def_pos < defs.len() && defs[def_pos] < plan.leaf_slot_def_min {
+                def_pos += 1;
+            }
+            if def_pos < defs.len() {
+                let is_live = defs[def_pos] == plan.def_max;
+                def_pos += 1;
+                is_live
+            } else {
+                false
+            }
+        } else {
+            slot_nulls.is_none_or(|n| n.is_valid(slot))
+        };
+        if !live {
+            continue;
+        }
+        let key_opt: Option<usize> = match key_width {
+            DictionaryKeyWidth::I8 => keys_bytes
+                .get(slot)
+                .and_then(|&b| usize::try_from(b.cast_signed()).ok()),
+            DictionaryKeyWidth::I16 => keys_bytes
+                .get(slot * 2..slot * 2 + 2)
+                .and_then(|s| usize::try_from(i16::from_le_bytes([s[0], s[1]])).ok()),
+            DictionaryKeyWidth::I32 => keys_bytes
+                .get(slot * 4..slot * 4 + 4)
+                .and_then(|s| usize::try_from(i32::from_le_bytes([s[0], s[1], s[2], s[3]])).ok()),
+            DictionaryKeyWidth::I64 => keys_bytes.get(slot * 8..slot * 8 + 8).and_then(|s| {
+                usize::try_from(i64::from_le_bytes([
+                    s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+                ]))
+                .ok()
+            }),
+            DictionaryKeyWidth::U8 => keys_bytes.get(slot).map(|&b| usize::from(b)),
+            DictionaryKeyWidth::U16 => keys_bytes
+                .get(slot * 2..slot * 2 + 2)
+                .map(|s| usize::from(u16::from_le_bytes([s[0], s[1]]))),
+            DictionaryKeyWidth::U32 => keys_bytes
+                .get(slot * 4..slot * 4 + 4)
+                .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize),
+            DictionaryKeyWidth::U64 => keys_bytes.get(slot * 8..slot * 8 + 8).and_then(|s| {
+                usize::try_from(u64::from_le_bytes([
+                    s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+                ]))
+                .ok()
+            }),
+        };
+        if let Some(k) = key_opt
+            && k < dict_len as usize
+        {
+            words[k >> 6] |= 1_u64 << (k & 63);
+        }
+    }
+    words
+}
+
+fn convert_date64(
+    array: &dyn Array,
+    mask: SlotMask<'_>,
+    path: &str,
+    out: &mut Vec<u8>,
+) -> Result<(), ArrowError> {
     let arr = array.as_primitive::<Date64Type>();
+    let mut cursor = SlotMaskCursor::new(mask);
     out.clear();
     out.reserve(arr.len() * 4);
     for (idx, &ms) in arr.values().iter().enumerate() {
-        let days = if arr.is_null(idx) {
-            0_i32
-        } else {
+        let days = if cursor.is_live(array, idx) {
             let d = ms.div_euclid(86_400_000);
             let Ok(days_i32) = i32::try_from(d) else {
                 return Err(ArrowError::InvalidWriteState {
@@ -1250,6 +1487,8 @@ fn convert_date64(array: &dyn Array, path: &str, out: &mut Vec<u8>) -> Result<()
                 });
             };
             days_i32
+        } else {
+            0_i32
         };
         out.extend_from_slice(&days.to_le_bytes());
     }
@@ -1258,22 +1497,24 @@ fn convert_date64(array: &dyn Array, path: &str, out: &mut Vec<u8>) -> Result<()
 
 fn convert_time32_seconds(
     array: &dyn Array,
+    mask: SlotMask<'_>,
     path: &str,
     out: &mut Vec<u8>,
 ) -> Result<(), ArrowError> {
     let arr = array.as_primitive::<Time32SecondType>();
+    let mut cursor = SlotMaskCursor::new(mask);
     out.clear();
     out.reserve(arr.len() * 4);
     for (idx, &secs) in arr.values().iter().enumerate() {
-        let millis = if arr.is_null(idx) {
-            0_i32
-        } else {
+        let millis = if cursor.is_live(array, idx) {
             secs.checked_mul(1_000)
                 .ok_or_else(|| ArrowError::InvalidWriteState {
                     reason: format!(
                         "Time32(Second) value {secs} overflows millisecond conversion in `{path}`"
                     ),
                 })?
+        } else {
+            0_i32
         };
         out.extend_from_slice(&millis.to_le_bytes());
     }
@@ -1282,22 +1523,24 @@ fn convert_time32_seconds(
 
 fn convert_timestamp_seconds(
     array: &dyn Array,
+    mask: SlotMask<'_>,
     path: &str,
     out: &mut Vec<u8>,
 ) -> Result<(), ArrowError> {
     let arr = array.as_primitive::<TimestampSecondType>();
+    let mut cursor = SlotMaskCursor::new(mask);
     out.clear();
     out.reserve(arr.len() * 8);
     for (idx, &secs) in arr.values().iter().enumerate() {
-        let millis = if arr.is_null(idx) {
-            0_i64
-        } else {
+        let millis = if cursor.is_live(array, idx) {
             secs.checked_mul(1_000)
                 .ok_or_else(|| ArrowError::InvalidWriteState {
                     reason: format!(
                         "Timestamp(Second) value {secs} overflows millisecond conversion in `{path}`"
                     ),
                 })?
+        } else {
+            0_i64
         };
         out.extend_from_slice(&millis.to_le_bytes());
     }
@@ -1307,42 +1550,42 @@ fn convert_timestamp_seconds(
 fn convert_interval(
     array: &dyn Array,
     unit: IntervalUnit,
+    mask: SlotMask<'_>,
     path: &str,
     out: &mut Vec<u8>,
 ) -> Result<(), ArrowError> {
+    let mut cursor = SlotMaskCursor::new(mask);
     out.clear();
     out.reserve(array.len() * 12);
     match unit {
         IntervalUnit::YearMonth => {
             let arr = array.as_primitive::<IntervalYearMonthType>();
             for (idx, &months) in arr.values().iter().enumerate() {
-                if arr.is_null(idx) {
-                    out.extend_from_slice(&[0_u8; 12]);
-                } else {
+                if cursor.is_live(array, idx) {
                     out.extend_from_slice(&months.to_le_bytes());
                     out.extend_from_slice(&0_i32.to_le_bytes());
                     out.extend_from_slice(&0_i32.to_le_bytes());
+                } else {
+                    out.extend_from_slice(&[0_u8; 12]);
                 }
             }
         }
         IntervalUnit::DayTime => {
             let arr = array.as_primitive::<IntervalDayTimeType>();
             for (idx, val) in arr.values().iter().enumerate() {
-                if arr.is_null(idx) {
-                    out.extend_from_slice(&[0_u8; 12]);
-                } else {
+                if cursor.is_live(array, idx) {
                     out.extend_from_slice(&0_i32.to_le_bytes());
                     out.extend_from_slice(&val.days.to_le_bytes());
                     out.extend_from_slice(&val.milliseconds.to_le_bytes());
+                } else {
+                    out.extend_from_slice(&[0_u8; 12]);
                 }
             }
         }
         IntervalUnit::MonthDayNano => {
             let arr = array.as_primitive::<IntervalMonthDayNanoType>();
             for (idx, val) in arr.values().iter().enumerate() {
-                if arr.is_null(idx) {
-                    out.extend_from_slice(&[0_u8; 12]);
-                } else {
+                if cursor.is_live(array, idx) {
                     let millis_i64 = val.nanoseconds / 1_000_000;
                     let Ok(millis) = i32::try_from(millis_i64) else {
                         return Err(ArrowError::InvalidWriteState {
@@ -1355,6 +1598,8 @@ fn convert_interval(
                     out.extend_from_slice(&val.months.to_le_bytes());
                     out.extend_from_slice(&val.days.to_le_bytes());
                     out.extend_from_slice(&millis.to_le_bytes());
+                } else {
+                    out.extend_from_slice(&[0_u8; 12]);
                 }
             }
         }

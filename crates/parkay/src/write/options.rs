@@ -315,9 +315,14 @@ impl ResolvedColumnOptions {
                 detail: "data_page_size_target must be > 0",
             });
         }
-        if self.data_page_row_count_limit == 0 {
+        if self.data_page_row_count_limit == 0 || self.data_page_row_count_limit > i32::MAX as u32 {
             return Err(WriteError::InvalidOption {
-                detail: "data_page_row_count_limit must be > 0",
+                detail: "data_page_row_count_limit must be in 1..=i32::MAX",
+            });
+        }
+        if self.dictionary_entry_count_limit > i32::MAX as u32 {
+            return Err(WriteError::InvalidOption {
+                detail: "dictionary_entry_count_limit must be <= i32::MAX",
             });
         }
         if let EncodingPolicy::Explicit(enc) = self.encoding {

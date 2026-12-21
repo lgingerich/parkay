@@ -40,7 +40,7 @@ pub(crate) enum DictInsertOutcome {
 /// Pointer into geometric slabs for one `BYTE_ARRAY` or arbitrary-width `FLBA` dictionary entry.
 #[derive(Debug, Clone, Copy)]
 struct SlabRef {
-    slab_idx: u16,
+    slab_idx: u32,
     offset: u32,
     len: u32,
 }
@@ -75,20 +75,21 @@ impl ByteSlabs {
             let offset = slab.len() as u32;
             slab.extend_from_slice(bytes);
             return SlabRef {
-                slab_idx: self.active_slab as u16,
+                slab_idx: self.active_slab as u32,
                 offset,
                 len: len as u32,
             };
         }
-        // Advance to an existing pre-allocated slab if one fits, else allocate next geometric slab.
-        if self.active_slab + 1 < self.slabs.len() {
+        // Scan subsequent pre-allocated empty slabs until one fits, else allocate next
+        // geometric slab.
+        while self.active_slab + 1 < self.slabs.len() {
             self.active_slab += 1;
             if self.slabs[self.active_slab].capacity() >= len {
                 let slab = &mut self.slabs[self.active_slab];
                 debug_assert_eq!(slab.len(), 0);
                 slab.extend_from_slice(bytes);
                 return SlabRef {
-                    slab_idx: self.active_slab as u16,
+                    slab_idx: self.active_slab as u32,
                     offset: 0,
                     len: len as u32,
                 };
@@ -106,7 +107,7 @@ impl ByteSlabs {
         self.slabs.push(slab);
         self.active_slab = idx;
         SlabRef {
-            slab_idx: idx as u16,
+            slab_idx: idx as u32,
             offset: 0,
             len: len as u32,
         }
@@ -115,7 +116,7 @@ impl ByteSlabs {
     #[inline]
     fn get(&self, r: SlabRef) -> &[u8] {
         let start = r.offset as usize;
-        &self.slabs[usize::from(r.slab_idx)][start..start + r.len as usize]
+        &self.slabs[r.slab_idx as usize][start..start + r.len as usize]
     }
 }
 
@@ -393,7 +394,7 @@ impl DictionaryTable {
         {
             return DictInsertOutcome::LimitReached;
         }
-        if next_bytes > i32::MAX as u64 || next_id == u32::MAX {
+        if next_bytes > i32::MAX as u64 || next_id >= i32::MAX as u32 {
             return DictInsertOutcome::LimitReached;
         }
         let hasher = &self.hasher;
@@ -446,7 +447,7 @@ impl DictionaryTable {
         {
             return DictInsertOutcome::LimitReached;
         }
-        if next_bytes > i32::MAX as u64 || next_id == u32::MAX {
+        if next_bytes > i32::MAX as u64 || next_id >= i32::MAX as u32 {
             return DictInsertOutcome::LimitReached;
         }
         let hasher = &self.hasher;
@@ -510,7 +511,7 @@ impl DictionaryTable {
         {
             return DictInsertOutcome::LimitReached;
         }
-        if next_bytes > i32::MAX as u64 || next_id == u32::MAX {
+        if next_bytes > i32::MAX as u64 || next_id >= i32::MAX as u32 {
             return DictInsertOutcome::LimitReached;
         }
         let slab_ref = slabs.alloc(bytes);
@@ -652,6 +653,34 @@ impl DictionaryTable {
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_slabs_reuses_larger_later_slabs_across_row_groups() {
+        let mut slabs = ByteSlabs::default();
+        let small = vec![b'a'; 12 * 1024];
+        let med = vec![b'b'; 50 * 1024];
+        let large = vec![b'c'; 80 * 1024];
+        // Populate 3 geometric slabs: 16 KiB, 64 KiB, 256 KiB.
+        let _ = slabs.alloc(&small);
+        let _ = slabs.alloc(&med);
+        let _ = slabs.alloc(&large);
+        let initial_slab_count = slabs.slabs.len();
+        assert_eq!(initial_slab_count, 3);
+
+        // Across 10 row-group resets, allocating 80 KiB must scan past the 16 KiB and 64 KiB
+        // slabs and reuse slab[2] instead of leaking a new slab per row group.
+        for _ in 0..10 {
+            slabs.clear();
+            let r = slabs.alloc(&large);
+            assert_eq!(slabs.get(r), large.as_slice());
+            assert_eq!(slabs.slabs.len(), initial_slab_count);
         }
     }
 }

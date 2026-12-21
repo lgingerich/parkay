@@ -319,14 +319,24 @@ impl ArrowPushEncoder {
         };
         let mut rg = file_writer.begin_row_group(num_rows)?;
         let mut rg_buf = BytesMut::with_capacity(total_rg_bytes);
+        let mut add_err = None;
         for chunk in finished_chunks {
-            if let Some(dict) = chunk.dictionary_page_bytes() {
-                rg_buf.extend_from_slice(dict);
+            if add_err.is_none() {
+                if let Some(dict) = chunk.dictionary_page_bytes() {
+                    rg_buf.extend_from_slice(dict);
+                }
+                rg_buf.extend_from_slice(chunk.data_page_bytes());
             }
-            rg_buf.extend_from_slice(chunk.data_page_bytes());
             let (meta, buf) = chunk.into_parts();
             self.chunk_buffers.push(buf);
-            rg.add_column_chunk(meta)?;
+            if add_err.is_none()
+                && let Err(err) = rg.add_column_chunk(meta)
+            {
+                add_err = Some(err);
+            }
+        }
+        if let Some(err) = add_err {
+            return Err(ArrowError::Write(err));
         }
 
         self.bloom_scratch.clear();
@@ -392,9 +402,24 @@ impl ArrowPushEncoder {
         if self.row_group_open {
             return Ok(());
         }
-        for cw in &mut self.column_writers {
+        #[cfg(feature = "encryption")]
+        let next_rg_ordinal = self.file_writer.as_ref().map_or(0, |fw| {
+            u32::try_from(fw.row_group_count()).unwrap_or(u32::MAX)
+        });
+        for idx in 0..self.column_writers.len() {
             let buf = self.chunk_buffers.pop().unwrap_or_default();
-            cw.begin_chunk(buf)?;
+            #[cfg(feature = "encryption")]
+            let res = self.column_writers[idx].begin_chunk_for_row_group(buf, next_rg_ordinal);
+            #[cfg(not(feature = "encryption"))]
+            let res = self.column_writers[idx].begin_chunk(buf);
+            if let Err(err) = res {
+                for prev in &mut self.column_writers[..idx] {
+                    if let Some(b) = prev.abort_chunk() {
+                        self.chunk_buffers.push(b);
+                    }
+                }
+                return Err(ArrowError::Write(err));
+            }
         }
         self.row_group_open = true;
         Ok(())
@@ -443,10 +468,8 @@ fn validate_batch_schema(
                 ),
             });
         }
-        if !exp_f.is_nullable() && act_f.is_nullable() {
-            // Allow nullable batch field if actual array has zero nulls? Parquet requires
-            // non-null data for REQUIRED columns; ColumnWriter validates runtime nulls.
-        }
+        // Nullable batch fields for a REQUIRED writer schema field are validated at runtime
+        // by `write_flat_leaf` / `write_nested_leaf`, rejecting any actual nulls.
     }
     Ok(())
 }

@@ -84,34 +84,7 @@ impl<'a> BitSlice<'a> {
     /// Counts how many bits in `self` are set (`1`).
     #[must_use]
     pub fn count_ones(self) -> usize {
-        if self.len == 0 {
-            return 0;
-        }
-        let mut ones = 0_usize;
-        let mut bit = self.bit_offset;
-        let mut rem = self.len;
-        // Head unaligned bits.
-        let head = bit & 7;
-        if head != 0 {
-            let take = rem.min(8 - head);
-            let mask = ((1_u16 << take) - 1) as u8;
-            ones += ((self.bytes[bit >> 3] >> head) & mask).count_ones() as usize;
-            bit += take;
-            rem -= take;
-        }
-        // Full bytes.
-        let byte_start = bit >> 3;
-        let full_bytes = rem >> 3;
-        for &b in &self.bytes[byte_start..byte_start + full_bytes] {
-            ones += b.count_ones() as usize;
-        }
-        // Tail bits.
-        let tail = rem & 7;
-        if tail != 0 {
-            let mask = (1_u8 << tail) - 1;
-            ones += (self.bytes[byte_start + full_bytes] & mask).count_ones() as usize;
-        }
-        ones
+        crate::primitives::count_ones_bits(self.bytes, self.bit_offset, self.len) as usize
     }
 }
 
@@ -587,6 +560,15 @@ fn validate_dictionary_layout(
         return Err(WriteError::InputLengthMismatch {
             expected: dictionary.len() as usize,
             found: bits.len(),
+        });
+    }
+    if matches!(dictionary.values(), ValuesInput::AllNull)
+        && !dictionary.is_empty()
+        && !matches!(dictionary.validity(), ValidityInput::AllNull)
+    {
+        return Err(WriteError::InputTypeMismatch {
+            expected: physical_type,
+            detail: "Dictionary wrapping AllNull values requires AllNull dictionary validity",
         });
     }
     validate_values_layout(

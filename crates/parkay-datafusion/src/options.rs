@@ -595,7 +595,9 @@ fn apply_table_write_options(
         .with_write_batch_size(global.write_batch_size.max(1))
         .with_data_page_size_target(u32::try_from(global.data_pagesize_limit).unwrap_or(u32::MAX))
         .with_data_page_row_count_limit(
-            u32::try_from(global.data_page_row_count_limit).unwrap_or(u32::MAX),
+            u32::try_from(global.data_page_row_count_limit)
+                .unwrap_or(i32::MAX as u32)
+                .min(i32::MAX as u32),
         )
         .with_dictionary_page_size_limit(
             u32::try_from(global.dictionary_page_size_limit).unwrap_or(u32::MAX),

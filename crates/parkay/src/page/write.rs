@@ -109,6 +109,26 @@ fn check_uncompressed_page_size(size: usize, limits: &Limits) -> Result<u32, Wri
     Ok(size as u32)
 }
 
+fn check_header_count(count: u32) -> Result<(), WriteError> {
+    if count > i32::MAX as u32 {
+        return Err(WriteError::PageTooLarge {
+            size: u64::from(count),
+            limit: i32::MAX as u64,
+        });
+    }
+    Ok(())
+}
+
+fn check_v2_header_counts(
+    value_count: u32,
+    null_count: u32,
+    row_count: u32,
+) -> Result<(), WriteError> {
+    check_header_count(value_count)?;
+    check_header_count(null_count)?;
+    check_header_count(row_count)
+}
+
 /// Validates that `compressed_size` and `header_size + compressed_size` both fit in
 /// `i32::MAX` (required by `PageHeader.compressed_page_size` and
 /// `OffsetIndex::PageLocation.compressed_page_size`).
@@ -143,6 +163,7 @@ pub(crate) fn write_dictionary_page(
     #[cfg(feature = "encryption")] crypto: Option<PageCrypto<'_>>,
     out: &mut Vec<u8>,
 ) -> Result<WrittenPageMeta, WriteError> {
+    check_header_count(value_count)?;
     let uncompressed_body_size = check_uncompressed_page_size(values.len(), limits)?;
     let (stored_len, used_scratch) = if compression == Compression::Uncompressed {
         (values.len(), false)
@@ -290,6 +311,7 @@ pub(crate) fn write_v1_data_page(
     #[cfg(feature = "encryption")] crypto: Option<PageCrypto<'_>>,
     out: &mut Vec<u8>,
 ) -> Result<WrittenPageMeta, WriteError> {
+    check_header_count(value_count)?;
     let uncompressed_len = (if has_rep { 4 + rep_levels.len() } else { 0 })
         .saturating_add(if has_def { 4 + def_levels.len() } else { 0 })
         .saturating_add(values.len());
@@ -457,6 +479,7 @@ pub(crate) fn write_v2_data_page(
     #[cfg(feature = "encryption")] crypto: Option<PageCrypto<'_>>,
     out: &mut Vec<u8>,
 ) -> Result<WrittenPageMeta, WriteError> {
+    check_v2_header_counts(value_count, null_count, row_count)?;
     let levels_len = rep_levels.len().saturating_add(def_levels.len());
     let uncompressed_len = levels_len.saturating_add(values.len());
     let uncompressed_body_size = check_uncompressed_page_size(uncompressed_len, limits)?;
@@ -526,15 +549,13 @@ pub(crate) fn write_v2_data_page(
             limit: i32::MAX as u64,
         });
     };
-    let crc = if write_checksum {
+    let crc = write_checksum.then(|| {
         let mut hasher = crc32fast::Hasher::new();
         hasher.update(rep_levels);
         hasher.update(def_levels);
         hasher.update(stored_values);
-        Some(hasher.finalize())
-    } else {
-        None
-    };
+        hasher.finalize()
+    });
     let header = PageHeader {
         compressed_size: compressed_i32.cast_unsigned(),
         uncompressed_size: uncompressed_body_size,
@@ -596,6 +617,10 @@ mod tests {
         assert!(frame.header.crc.is_some());
 
         out.clear();
+        #[cfg(feature = "snappy")]
+        let v1_compression = Compression::Snappy;
+        #[cfg(not(feature = "snappy"))]
+        let v1_compression = Compression::Uncompressed;
         let v1_meta = write_v1_data_page(
             &[],
             &[2, 1],
@@ -604,7 +629,7 @@ mod tests {
             Encoding::Plain,
             false,
             true,
-            Compression::Snappy,
+            v1_compression,
             true,
             &limits,
             &mut compressors,
@@ -620,6 +645,10 @@ mod tests {
         assert_eq!(v1_frame.header.compressed_size, v1_meta.compressed_body_len);
 
         out.clear();
+        #[cfg(feature = "zstd")]
+        let v2_compression = Compression::Zstd(super::super::codec::ZstdLevel::DEFAULT);
+        #[cfg(not(feature = "zstd"))]
+        let v2_compression = Compression::Uncompressed;
         let v2_meta = write_v2_data_page(
             &[],
             &[2, 0],
@@ -628,7 +657,7 @@ mod tests {
             2,
             2,
             Encoding::Plain,
-            Compression::Zstd(super::super::codec::ZstdLevel::DEFAULT),
+            v2_compression,
             true,
             &limits,
             &mut compressors,

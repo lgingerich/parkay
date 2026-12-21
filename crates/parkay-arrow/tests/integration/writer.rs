@@ -1131,3 +1131,101 @@ fn encrypted_arrow_writer_pare_and_plaintext_footer_roundtrip() {
     let mixed_got = concat_batches(&schema, &mixed_batches).unwrap();
     assert_eq!(mixed_got, batch);
 }
+
+#[test]
+fn pass_a_arrow_regressions_unaligned_bools_required_nulls_and_masked_temporals() {
+    use arrow_array::{Date64Array, DictionaryArray, TimestampSecondArray};
+    use arrow_schema::TimeUnit;
+
+    // 1. Sliced BooleanArray with unaligned bit offset (`offset % 8 != 0`) and `len >= 64`.
+    let bool_schema = Arc::new(Schema::new(vec![Field::new("b", DataType::Boolean, false)]));
+    let bools: Vec<bool> = (0..180).map(|i| (i % 7 != 0) && (i % 5 != 2)).collect();
+    let full_bool = BooleanArray::from(bools);
+    for offset in [1_usize, 3, 5, 7, 11] {
+        let sliced = full_bool.slice(offset, 137);
+        let batch = RecordBatch::try_new(Arc::clone(&bool_schema), vec![Arc::new(sliced)]).unwrap();
+        let bytes = write_sync(std::slice::from_ref(&batch), ArrowWriterOptions::new());
+        assert_eq!(read_parkay_all(&bytes), batch, "parkay offset={offset}");
+        assert_eq!(read_arrow_rs_all(&bytes), batch, "arrow-rs offset={offset}");
+    }
+
+    // 2. Runtime nulls in a nullable RecordBatch written to a REQUIRED writer schema must fail
+    //    (both flat and nested Struct/List).
+    let req_schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, false)]));
+    let null_batch_schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, true)]));
+    let null_batch = RecordBatch::try_new(
+        null_batch_schema,
+        vec![Arc::new(Int32Array::from(vec![Some(1), None, Some(3)]))],
+    )
+    .unwrap();
+    let mut req_writer =
+        ArrowWriter::try_new(Vec::new(), req_schema, ArrowWriterOptions::new()).unwrap();
+    drop(req_writer.write(&null_batch).unwrap_err());
+
+    let req_struct_fields = Fields::from(vec![Field::new("a", DataType::Int32, false)]);
+    let req_struct_schema = Arc::new(Schema::new(vec![Field::new(
+        "s",
+        DataType::Struct(req_struct_fields.clone()),
+        false,
+    )]));
+    let null_struct = StructArray::try_new(
+        req_struct_fields,
+        vec![Arc::new(Int32Array::from(vec![10, 20]))],
+        Some(NullBuffer::from(vec![true, false])),
+    )
+    .unwrap();
+    let null_struct_batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new(
+            "s",
+            null_struct.data_type().clone(),
+            true,
+        )])),
+        vec![Arc::new(null_struct)],
+    )
+    .unwrap();
+    let mut struct_writer =
+        ArrowWriter::try_new(Vec::new(), req_struct_schema, ArrowWriterOptions::new()).unwrap();
+    drop(struct_writer.write(&null_struct_batch).unwrap_err());
+
+    // 3. Masked StructArray null holding `i64::MAX` in Timestamp(Second), plus unreferenced
+    //    DictionaryArray slot holding `i64::MAX` in Date64, must succeed without overflow error.
+    let ts_fields = Fields::from(vec![Field::new(
+        "ts",
+        DataType::Timestamp(TimeUnit::Second, None),
+        false,
+    )]);
+    let masked_struct = StructArray::try_new(
+        ts_fields.clone(),
+        vec![Arc::new(TimestampSecondArray::from(vec![
+            i64::MAX, // masked by parent struct null!
+            1_700_000_000,
+            i64::MIN, // masked by parent struct null!
+        ]))],
+        Some(NullBuffer::from(vec![false, true, false])),
+    )
+    .unwrap();
+    let dict_keys = Int32Array::from(vec![Some(1), None, Some(1)]);
+    let dict_vals = Arc::new(Date64Array::from(vec![
+        i64::MAX, // unreferenced slot!
+        86_400_000 * 19_000,
+    ]));
+    let dict_arr = DictionaryArray::try_new(dict_keys, dict_vals).unwrap();
+    let temporal_schema = Arc::new(Schema::new(vec![
+        Field::new("s", DataType::Struct(ts_fields), true),
+        Field::new("d", dict_arr.data_type().clone(), true),
+    ]));
+    let temporal_batch = RecordBatch::try_new(
+        Arc::clone(&temporal_schema),
+        vec![Arc::new(masked_struct), Arc::new(dict_arr)],
+    )
+    .unwrap();
+    let temporal_bytes = write_sync(&[temporal_batch], ArrowWriterOptions::new());
+    let decoded = read_parkay_all(&temporal_bytes);
+    assert_eq!(decoded.num_rows(), 3);
+    assert!(decoded.column(0).is_null(0));
+    assert!(decoded.column(0).is_valid(1));
+    assert!(decoded.column(0).is_null(2));
+    assert!(decoded.column(1).is_valid(0));
+    assert!(decoded.column(1).is_null(1));
+    assert!(decoded.column(1).is_valid(2));
+}
